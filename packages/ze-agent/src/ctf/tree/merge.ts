@@ -11,13 +11,16 @@
  *  - lineage: non-empty, rooted at the tree's root agent, every element an
  *    existing agent of the tree, forming the parent chain, ending at the
  *    author (unless the author is "main");
- *  - idea: fingerprint unique per tree, alive AND dead (§14.20); `parentStep`
+ *  - idea: fingerprint unique per tree, alive AND dead (§14.20), and must be
+ *    the real normalizeIdeaKey(title + prompt) — agent output is untrusted
+ *    (§4.1), a caller-supplied fingerprint would bypass dedup; `parentStep`
  *    must be the author's own step (forward-only, §2.3); new ideas are alive;
  *  - exhaustion: all four mandatory fields present (§5.1); rejected while the
  *    author's own idea record is alive (upward-report rule, §5.3);
  *  - record ID unique; `tree` matches; payload shape sane.
  */
 
+import { normalizeIdeaKey } from "./fingerprint.ts";
 import type { BlackboardRecord, ExhaustionPayload, IdeaPayload, Tree } from "./types.ts";
 
 /** Type-narrowing accessor for an idea record's payload. */
@@ -87,6 +90,12 @@ function validateIdea(
 	if (!isNonEmptyString(idea.title)) return "idea payload missing title";
 	if (!isNonEmptyString(idea.prompt)) return "idea payload missing prompt";
 	if (!isNonEmptyString(idea.fingerprint)) return "idea payload missing fingerprint";
+	// §4.1 untrusted pipeline: recompute, never trust the caller's value — a
+	// forged fingerprint would bypass dedup and re-tread dead ground.
+	const expected = normalizeIdeaKey(idea.title + idea.prompt);
+	if (idea.fingerprint !== expected) {
+		return `idea fingerprint "${idea.fingerprint}" does not match normalizeIdeaKey(title + prompt)`;
+	}
 	if (!isNonEmptyString(idea.parentStep) && record.author !== "main") {
 		return "idea payload missing parentStep";
 	}

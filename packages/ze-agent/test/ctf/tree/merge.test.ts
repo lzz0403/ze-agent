@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { childrenDead, ideaDead, killIdea } from "../../../src/ctf/tree/death.ts";
+import { normalizeIdeaKey } from "../../../src/ctf/tree/fingerprint.ts";
 import { mergeRecords, validateRecord } from "../../../src/ctf/tree/merge.ts";
 import type { BlackboardRecord } from "../../../src/ctf/tree/types.ts";
 import {
@@ -204,6 +205,22 @@ describe("mergeRecords — misc", () => {
 			status: "dead",
 		});
 		expect(validateRecord(tree, idea)).toMatch(/must be alive/);
+	});
+
+	it("rejects a forged fingerprint that does not match title+prompt (§4.1 untrusted pipeline)", () => {
+		const tree = makeTree();
+		// a buggy/adversarial agent supplying its own fingerprint could otherwise
+		// bypass dedup and re-propose dead ground under a random key
+		const forged = makeIdeaRecord("t1/r10", "t1/a1", ["t1/a0", "t1/a1"], CHILD_TITLE_1, "encoding bypass", {
+			fingerprint: "caller-supplied-random",
+		});
+		expect(validateRecord(tree, forged)).toMatch(/does not match normalizeIdeaKey/);
+		expect(mergeRecords(tree, [forged]).records["t1/r10"]).toBeUndefined();
+		// a forged fingerprint duplicating an existing one is caught either way
+		const forgedDupe = makeIdeaRecord("t1/r11", "t1/a1", ["t1/a0", "t1/a1"], CHILD_TITLE_1, "encoding bypass", {
+			fingerprint: normalizeIdeaKey(CHILD_TITLE_1 + "Execute: " + CHILD_TITLE_1),
+		});
+		expect(validateRecord(tree, forgedDupe)).toMatch(/(does not match normalizeIdeaKey|duplicate idea fingerprint)/);
 	});
 
 	it("validates the fingerprint against title+prompt, not title alone", () => {
