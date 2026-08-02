@@ -28,6 +28,7 @@ export interface ZeAgentConfig {
 	readonly mainModel?: string;
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
+	readonly webPort?: number;
 }
 
 /** All problems found while reading config, reported together. */
@@ -40,7 +41,7 @@ export class ConfigError extends Error {
 	}
 }
 
-const BUDGET_KEYS = Object.keys(DEFAULT_BUDGETS) as (keyof Budgets)[];
+export const BUDGET_KEYS = Object.keys(DEFAULT_BUDGETS) as (keyof Budgets)[];
 
 /** Writable view used while assembling overrides (Budgets fields are readonly). */
 type MutableBudgets = { -readonly [K in keyof Budgets]?: number };
@@ -70,7 +71,13 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		throw new ConfigError([`${origin}: top level must be an object`]);
 	}
 	const doc = raw as Record<string, unknown>;
-	const config: { budgets?: Partial<Budgets>; mainModel?: string; treeModel?: string; verifyModel?: string } = {};
+	const config: {
+		budgets?: Partial<Budgets>;
+		mainModel?: string;
+		treeModel?: string;
+		verifyModel?: string;
+		webPort?: number;
+	} = {};
 
 	if (doc.budgets !== undefined) {
 		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
@@ -101,6 +108,18 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			continue;
 		}
 		config[role] = value;
+	}
+	if (doc.webPort !== undefined) {
+		if (
+			typeof doc.webPort !== "number" ||
+			!Number.isInteger(doc.webPort) ||
+			doc.webPort < 1 ||
+			doc.webPort > 65_535
+		) {
+			problems.push(`${origin}: "webPort" must be an integer from 1 to 65535`);
+		} else {
+			config.webPort = doc.webPort;
+		}
 	}
 
 	if (problems.length > 0) throw new ConfigError(problems);
@@ -139,10 +158,29 @@ export interface ResolvedConfig {
 	readonly mainModel?: string;
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
+	readonly webPort?: number;
 	/** The full parsed config file (undefined when no file was found/given). */
 	readonly file?: ZeAgentConfig;
 	/** Where `file` came from. */
 	readonly filePath?: string;
+}
+
+export function parseBudgetOverrides(raw: Record<string, unknown>): {
+	budgets: Partial<Budgets>;
+	problems: string[];
+} {
+	const budgets: MutableBudgets = {};
+	const problems: string[] = [];
+	for (const [key, value] of Object.entries(raw)) {
+		if (!isBudgetKey(key)) {
+			problems.push(`unknown budget "${key}" (known: ${BUDGET_KEYS.join(", ")})`);
+			continue;
+		}
+		const problem = budgetValueProblem(key, value);
+		if (problem !== undefined) problems.push(problem);
+		else budgets[key] = value as number;
+	}
+	return { budgets, problems };
 }
 
 /** Parse one CLI `--budget key=value` entry. Returns problems instead of throwing. */
@@ -216,6 +254,7 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 		...(file?.mainModel !== undefined ? { mainModel: file.mainModel } : {}),
 		...(file?.treeModel !== undefined ? { treeModel: file.treeModel } : {}),
 		...(file?.verifyModel !== undefined ? { verifyModel: file.verifyModel } : {}),
+		...(file?.webPort !== undefined ? { webPort: file.webPort } : {}),
 		...(file !== undefined ? { file } : {}),
 		...(file !== undefined && filePath !== undefined ? { filePath } : {}),
 	};

@@ -6,7 +6,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigError, parseBudgetFlag, parseZeAgentConfig, resolveBudgets } from "../../src/ctf/config.ts";
+import {
+	ConfigError,
+	parseBudgetFlag,
+	parseBudgetOverrides,
+	parseZeAgentConfig,
+	resolveBudgets,
+} from "../../src/ctf/config.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 
 let cwd: string;
@@ -115,5 +121,14 @@ describe("validation", () => {
 		expect(resolved.mainModel).toBe("kimi/main");
 		expect(resolved.treeModel).toBe("kimi/tree");
 		expect(resolved.verifyModel).toBe("kimi/verify");
+	});
+
+	it("parses webPort and validates runtime budget overrides", async () => {
+		await writeConfig(JSON.stringify({ webPort: 8088 }));
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
+		expect(resolved.webPort).toBe(8088);
+		expect(parseBudgetOverrides({ maxTrees: 7 })).toEqual({ budgets: { maxTrees: 7 }, problems: [] });
+		expect(parseBudgetOverrides({ maxTrees: 0, nope: 1 }).problems).toHaveLength(2);
+		expect(() => parseZeAgentConfig(JSON.stringify({ webPort: 70_000 }), "t")).toThrow(ConfigError);
 	});
 });

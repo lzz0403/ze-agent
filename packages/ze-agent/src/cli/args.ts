@@ -6,6 +6,9 @@ export interface Args {
 	readonly budget?: readonly string[];
 	readonly config?: string;
 	readonly model?: string;
+	readonly web: boolean;
+	readonly webHost?: string;
+	readonly webToken?: string;
 	readonly help: boolean;
 	readonly version: boolean;
 	readonly diagnostics: readonly { readonly type: "error"; readonly message: string }[];
@@ -18,6 +21,9 @@ export function parseArgs(argv: readonly string[]): Args {
 	let model: string | undefined;
 	let help = false;
 	let version = false;
+	let web = false;
+	let webHost: string | undefined;
+	let webToken: string | undefined;
 	const budget: string[] = [];
 	const diagnostics: { type: "error"; message: string }[] = [];
 
@@ -31,12 +37,18 @@ export function parseArgs(argv: readonly string[]): Args {
 			version = true;
 			continue;
 		}
+		if (arg === "--web") {
+			web = true;
+			continue;
+		}
 		if (
 			arg === "--target" ||
 			arg === "--scope-file" ||
 			arg === "--budget" ||
 			arg === "--config" ||
-			arg === "--model"
+			arg === "--model" ||
+			arg === "--web-host" ||
+			arg === "--web-token"
 		) {
 			const value = argv[++index];
 			if (value === undefined || value.startsWith("-")) {
@@ -48,7 +60,9 @@ export function parseArgs(argv: readonly string[]): Args {
 			else if (arg === "--scope-file") scopeFile = value;
 			else if (arg === "--budget") budget.push(value);
 			else if (arg === "--config") config = value;
-			else model = value;
+			else if (arg === "--model") model = value;
+			else if (arg === "--web-host") webHost = value;
+			else webToken = value;
 			continue;
 		}
 		diagnostics.push({ type: "error", message: `unknown option: ${arg}` });
@@ -57,12 +71,15 @@ export function parseArgs(argv: readonly string[]): Args {
 	return {
 		help,
 		version,
+		web,
 		diagnostics,
 		...(target !== undefined ? { target } : {}),
 		...(scopeFile !== undefined ? { scopeFile } : {}),
 		...(budget.length > 0 ? { budget } : {}),
 		...(config !== undefined ? { config } : {}),
 		...(model !== undefined ? { model } : {}),
+		...(webHost !== undefined ? { webHost } : {}),
+		...(webToken !== undefined ? { webToken } : {}),
 	};
 }
 
@@ -78,6 +95,9 @@ Options:
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json
   --model <provider/model>  Default model for all roles
+  --web                    Drive intake from the browser
+  --web-host <host>        Bind web control plane (default 127.0.0.1)
+  --web-token <token>      Bearer token required for non-localhost binding
   --help, -h                Show this help
   --version, -v             Show version`);
 }

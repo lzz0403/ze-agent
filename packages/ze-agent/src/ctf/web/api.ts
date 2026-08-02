@@ -1,0 +1,380 @@
+import type { Dirent } from "node:fs";
+import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
+import type { BlackboardStore, RunInfo } from "../blackboard.ts";
+import { BlackboardStore as Store } from "../blackboard.ts";
+import { parseBudgetOverrides } from "../config.ts";
+import type { ConfirmedScope } from "../intake.ts";
+import { progressSnapshot } from "../progress.ts";
+import type { Budgets, Forest, Tree } from "../tree/types.ts";
+import type { WebEventBus } from "./events.ts";
+
+export interface IntakeView {
+	readonly runID: string;
+	readonly prompt?: string;
+	readonly messages: readonly string[];
+	readonly waiting: boolean;
+}
+
+export interface IntakeController {
+	view(): IntakeView;
+	answer(answer: string): { ok: boolean; error?: string };
+}
+
+export interface EngineControls {
+	readonly state: Forest;
+	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+	wake(agentID: string): Promise<{ ok: boolean; error?: string }>;
+	updateBudgets(budgets: Partial<Budgets>): Promise<{ ok: boolean; error?: string }>;
+}
+
+export interface ActiveRun {
+	readonly run: RunInfo;
+	readonly scope: ConfirmedScope;
+	readonly store: BlackboardStore;
+	readonly engine: EngineControls;
+	readonly abort: AbortController;
+}
+
+export interface ApiContext {
+	readonly worktree: string;
+	readonly events: WebEventBus;
+	readonly token?: string;
+	readonly intake?: IntakeController;
+	getActiveRun(): ActiveRun | undefined;
+}
+
+interface RunSummary {
+	readonly id: string;
+	readonly updatedAt: number;
+	readonly trees: number;
+	readonly liveTrees: number;
+	readonly deadTrees: number;
+	readonly agents: number;
+	readonly records: number;
+	readonly flag?: string;
+	readonly active: boolean;
+}
+
+const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+
+function json(value: unknown, status = 200): Response {
+	return new Response(JSON.stringify(value), { status, headers: JSON_HEADERS });
+}
+
+function error(message: string, status = 400): Response {
+	return json({ error: message }, status);
+}
+
+function bearer(request: Request): string | undefined {
+	const value = request.headers.get("authorization");
+	if (!value?.startsWith("Bearer ")) return undefined;
+	return value.slice(7);
+}
+
+async function readBody(request: Request): Promise<Record<string, unknown>> {
+	try {
+		const value: unknown = await request.json();
+		if (typeof value !== "object" || value === null || Array.isArray(value))
+			throw new Error("body must be an object");
+		return value as Record<string, unknown>;
+	} catch (cause) {
+		throw new Error(`invalid JSON body: ${(cause as Error).message}`);
+	}
+}
+
+function safeRunDir(worktree: string, runID: string): string | undefined {
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runID) || runID.includes("..")) return undefined;
+	const root = resolve(worktree, ".ctf");
+	const candidate = resolve(root, runID);
+	return candidate.startsWith(`${root}${sep}`) ? candidate : undefined;
+}
+
+async function loadForest(context: ApiContext, runID: string): Promise<Forest | undefined> {
+	const active = context.getActiveRun();
+	if (active?.run.runID === runID) return active.engine.state;
+	const runDir = safeRunDir(context.worktree, runID);
+	if (runDir === undefined) return undefined;
+	try {
+		return await Store.open(runDir).loadForest();
+	} catch {
+		return undefined;
+	}
+}
+
+async function listRuns(context: ApiContext): Promise<readonly RunSummary[]> {
+	const root = resolve(context.worktree, ".ctf");
+	let entries: Dirent[];
+	try {
+		entries = await readdir(root, { withFileTypes: true });
+	} catch (cause) {
+		if ((cause as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw cause;
+	}
+	const activeID = context.getActiveRun()?.run.runID;
+	const summaries = await Promise.all(
+		entries
+			.filter((entry) => entry.isDirectory())
+			.map(async (entry): Promise<RunSummary | undefined> => {
+				const forest = await loadForest(context, entry.name);
+				if (forest === undefined) return undefined;
+				const snapshot = progressSnapshot(forest);
+				const info = await stat(join(root, entry.name, "forest.json"));
+				return {
+					id: entry.name,
+					updatedAt: info.mtimeMs,
+					trees: Object.keys(forest.trees).length,
+					liveTrees: snapshot.liveTrees,
+					deadTrees: snapshot.deadTrees,
+					agents: snapshot.totalAgents,
+					records: snapshot.totalRecords,
+					...(forest.flag !== undefined ? { flag: forest.flag } : {}),
+					active: entry.name === activeID,
+				};
+			}),
+	);
+	return summaries
+		.filter((summary): summary is RunSummary => summary !== undefined)
+		.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function forestView(forest: Forest): Record<string, unknown> {
+	return {
+		runID: forest.runID,
+		budgets: forest.budgets,
+		flag: forest.flag,
+		leftoverSeeds: forest.leftoverSeeds ?? [],
+		snapshot: progressSnapshot(forest),
+		trees: Object.values(forest.trees).map((tree) => ({
+			root: tree.root,
+			seedIdea: tree.seedIdea,
+			dead: tree.dead,
+			archived: tree.archived === true,
+			agents: Object.keys(tree.agents).length,
+			records: Object.keys(tree.records).length,
+			activeAgents: Object.values(tree.agents).filter((agent) => agent.state === "active").length,
+			seed: tree.records[tree.seedIdea]?.payload,
+		})),
+	};
+}
+
+async function findSessionFiles(root: string): Promise<string[]> {
+	const files: string[] = [];
+	async function walk(path: string): Promise<void> {
+		let entries: Dirent[];
+		try {
+			entries = await readdir(path, { withFileTypes: true });
+		} catch (cause) {
+			if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+			throw cause;
+		}
+		for (const entry of entries) {
+			const child = join(path, entry.name);
+			if (entry.isDirectory()) await walk(child);
+			else if (entry.isFile() && extname(entry.name) === ".jsonl") files.push(child);
+		}
+	}
+	await walk(root);
+	return files;
+}
+
+async function transcript(runDir: string, tree: Tree, agentID: string): Promise<Record<string, unknown>> {
+	if (tree.agents[agentID] === undefined) throw new Error(`unknown agent ${agentID}`);
+	const sessionsRoot = join(runDir, "trees", tree.root, "sessions");
+	const files = await findSessionFiles(sessionsRoot);
+	const matches: { path: string; entries: unknown[] }[] = [];
+	for (const path of files) {
+		const lines = (await readFile(path, "utf8")).split(/\r?\n/).filter(Boolean);
+		const entries: unknown[] = [];
+		let belongs = basename(path).includes(agentID);
+		for (const line of lines) {
+			try {
+				const entry: unknown = JSON.parse(line);
+				entries.push(entry);
+				if (typeof entry === "object" && entry !== null) {
+					const metadata = (entry as { metadata?: unknown }).metadata;
+					if (
+						typeof metadata === "object" &&
+						metadata !== null &&
+						(metadata as { agentID?: unknown }).agentID === agentID
+					) {
+						belongs = true;
+					}
+				}
+			} catch {
+				entries.push({ type: "invalid", raw: line });
+			}
+		}
+		if (belongs) matches.push({ path: relative(runDir, path).replaceAll("\\", "/"), entries });
+	}
+	return { agent: tree.agents[agentID], sessions: matches };
+}
+
+const ARTIFACT_ROOTS = ["exploit", "mirror", "source", "local-lab"] as const;
+
+async function listArtifacts(runDir: string): Promise<readonly Record<string, unknown>[]> {
+	const items: Record<string, unknown>[] = [];
+	async function walk(rootName: string, path: string): Promise<void> {
+		let entries: Dirent[];
+		try {
+			entries = await readdir(path, { withFileTypes: true });
+		} catch (cause) {
+			if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+			throw cause;
+		}
+		for (const entry of entries) {
+			const child = join(path, entry.name);
+			if (entry.isDirectory()) await walk(rootName, child);
+			else if (entry.isFile()) {
+				const info = await stat(child);
+				items.push({
+					path: `${rootName}/${relative(join(runDir, rootName), child).replaceAll("\\", "/")}`,
+					size: info.size,
+					updatedAt: info.mtimeMs,
+				});
+			}
+		}
+	}
+	for (const root of ARTIFACT_ROOTS) await walk(root, join(runDir, root));
+	try {
+		const info = await stat(join(runDir, "writeup.md"));
+		items.unshift({ path: "writeup.md", size: info.size, updatedAt: info.mtimeMs });
+	} catch (cause) {
+		if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+	}
+	return items;
+}
+
+function artifactPath(runDir: string, requested: string): string | undefined {
+	const normalized = requested.replaceAll("\\", "/");
+	if (normalized === "writeup.md") return join(runDir, normalized);
+	if (!ARTIFACT_ROOTS.some((root) => normalized === root || normalized.startsWith(`${root}/`))) return undefined;
+	const candidate = resolve(runDir, normalized);
+	const root = resolve(runDir);
+	return candidate.startsWith(`${root}${sep}`) ? candidate : undefined;
+}
+
+function runPath(pathname: string): { runID: string; rest: string[] } | undefined {
+	const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+	if (parts[0] !== "api" || parts[1] !== "runs" || parts[2] === undefined) return undefined;
+	return { runID: parts[2], rest: parts.slice(3) };
+}
+
+export async function handleApi(request: Request, context: ApiContext): Promise<Response | undefined> {
+	const url = new URL(request.url);
+	if (!url.pathname.startsWith("/api/")) return undefined;
+	if (context.token !== undefined && bearer(request) !== context.token) return error("unauthorized", 401);
+
+	if (request.method === "GET" && url.pathname === "/api/runs")
+		return json({ runs: await listRuns(context), intake: context.intake?.view() });
+	if (request.method === "GET" && url.pathname === "/api/intake")
+		return json(context.intake?.view() ?? { waiting: false, messages: [] });
+	if (request.method === "POST" && url.pathname === "/api/intake/confirm") {
+		if (context.intake === undefined) return error("intake is not available", 409);
+		const body = await readBody(request);
+		const answer = typeof body.answer === "string" ? body.answer : "yes";
+		const result = context.intake.answer(answer);
+		return result.ok ? json({ ok: true }) : error(result.error ?? "intake answer rejected", 409);
+	}
+
+	const parsed = runPath(url.pathname);
+	if (parsed === undefined) return error("not found", 404);
+	const { runID, rest } = parsed;
+	if (request.method === "POST" && rest.join("/") === "intake/confirm") {
+		if (context.intake === undefined || context.intake.view().runID !== runID)
+			return error("intake is not waiting for this run", 409);
+		const body = await readBody(request);
+		const answer = typeof body.answer === "string" ? body.answer : "yes";
+		const result = context.intake.answer(answer);
+		return result.ok ? json({ ok: true }) : error(result.error ?? "intake answer rejected", 409);
+	}
+	const forest = await loadForest(context, runID);
+	if (forest === undefined) return error(`run not found: ${runID}`, 404);
+	const runDir = safeRunDir(context.worktree, runID)!;
+	const active = context.getActiveRun();
+	const controls = active?.run.runID === runID ? active : undefined;
+
+	if (request.method === "GET" && rest.length === 1 && rest[0] === "forest") return json(forestView(forest));
+	if (request.method === "GET" && rest.length === 2 && rest[0] === "trees") {
+		const tree = forest.trees[rest[1]];
+		if (tree === undefined) return error(`tree not found: ${rest[1]}`, 404);
+		return json({ tree });
+	}
+	if (
+		request.method === "GET" &&
+		rest.length === 5 &&
+		rest[0] === "trees" &&
+		rest[2] === "agents" &&
+		rest[4] === "transcript"
+	) {
+		const tree = forest.trees[rest[1]];
+		if (tree === undefined) return error(`tree not found: ${rest[1]}`, 404);
+		try {
+			return json(await transcript(runDir, tree, rest[3]));
+		} catch (cause) {
+			return error((cause as Error).message, 404);
+		}
+	}
+	if (request.method === "GET" && rest.length === 1 && rest[0] === "artifacts")
+		return json({ artifacts: await listArtifacts(runDir) });
+	if (request.method === "GET" && rest[0] === "artifacts" && rest.length > 1) {
+		const requested = rest.slice(1).join("/");
+		const path = artifactPath(runDir, requested);
+		if (path === undefined) return error("artifact path is outside the allowed run artifact roots", 403);
+		try {
+			await access(path);
+			const realRunDir = await realpath(runDir);
+			const realArtifact = await realpath(path);
+			const artifactRoot = requested === "writeup.md" ? undefined : requested.split("/")[0];
+			const allowed =
+				artifactRoot === undefined
+					? realArtifact === join(realRunDir, "writeup.md")
+					: realArtifact.startsWith(`${await realpath(join(runDir, artifactRoot))}${sep}`);
+			if (!allowed) {
+				return error("artifact symlink escapes the run directory", 403);
+			}
+			return new Response(await readFile(realArtifact), {
+				headers: {
+					"content-type":
+						requested.endsWith(".md") || requested.endsWith(".txt")
+							? "text/plain; charset=utf-8"
+							: "application/octet-stream",
+				},
+			});
+		} catch {
+			return error("artifact not found", 404);
+		}
+	}
+	if (request.method === "GET" && rest.length === 1 && rest[0] === "events") return undefined;
+	if (request.method !== "POST") return error("not found", 404);
+	if (controls === undefined) return error("run is not active", 409);
+
+	if (rest.length === 1 && rest[0] === "abort") {
+		controls.abort.abort();
+		context.events.publish({ type: "abort", message: "run aborted from web control plane", runID });
+		return json({ ok: true });
+	}
+	if (rest.length === 1 && rest[0] === "revive") {
+		const body = await readBody(request);
+		if (typeof body.recordID !== "string" || typeof body.reason !== "string" || body.reason.trim() === "")
+			return error("recordID and reason are required");
+		const result = await controls.engine.revive(body.recordID, body.reason.trim());
+		return result.ok ? json(result) : error(result.error ?? "revive rejected", 409);
+	}
+	if (rest.length === 1 && rest[0] === "wake") {
+		const body = await readBody(request);
+		if (typeof body.agentID !== "string") return error("agentID is required");
+		const result = await controls.engine.wake(body.agentID);
+		return result.ok ? json(result) : error(result.error ?? "wake rejected", 409);
+	}
+	if (rest.length === 1 && rest[0] === "budgets") {
+		const body = await readBody(request);
+		const parsedBudgets = parseBudgetOverrides(body);
+		if (parsedBudgets.problems.length > 0) return error(parsedBudgets.problems.join("; "));
+		const result = await controls.engine.updateBudgets(parsedBudgets.budgets);
+		return result.ok
+			? json({ ...result, budgets: controls.engine.state.budgets })
+			: error(result.error ?? "budget update rejected", 409);
+	}
+	return error("not found", 404);
+}

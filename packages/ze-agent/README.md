@@ -14,6 +14,27 @@ npx tsx src/cli.ts --target http://127.0.0.1:8080
 The intake confirms the target, additional scope, constraints, and budgets
 before creating `.ctf/<runID>/`.
 
+## Web control plane
+
+The embedded control plane starts with the process and binds to
+`127.0.0.1:4317` by default. Open the printed URL to browse runs, watch the
+forest event stream, inspect trees and agent transcripts, browse artifacts,
+revive dead ideas, wake stalled agents, adjust budgets, or abort the run.
+
+Use browser-driven intake when the scope confirmation should happen in the
+web UI:
+
+```bash
+npx tsx src/cli.ts --web --target http://127.0.0.1:8080
+```
+
+Binding outside localhost is intentionally explicit and requires a bearer
+token of at least 16 characters:
+
+```bash
+npx tsx src/cli.ts --web --web-host 0.0.0.0 --web-token <strong-random-token> --target <authorized-target>
+```
+
 ## Configuration
 
 `ze-agent.json` may define budgets and role models:
@@ -34,7 +55,8 @@ before creating `.ctf/<runID>/`.
   },
   "mainModel": "kimi/k3",
   "treeModel": "kimi/k3",
-  "verifyModel": "kimi/k3"
+  "verifyModel": "kimi/k3",
+  "webPort": 4317
 }
 ```
 

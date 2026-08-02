@@ -116,10 +116,12 @@ export class Engine {
 	private pokeWaiter: (() => void) | undefined;
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
+	private budgets: Budgets;
 
 	private constructor(forest: Forest, deps: EngineDeps) {
 		this.forest = forest;
 		this.deps = deps;
+		this.budgets = deps.budgets;
 		this.now = deps.now ?? (() => Date.now());
 	}
 
@@ -149,7 +151,7 @@ export class Engine {
 	 */
 	async plantSeed(seed: Seed): Promise<string | undefined> {
 		return this.apply(async () => {
-			const budgets = this.deps.budgets;
+			const budgets = this.budgets;
 			const liveTrees = Object.values(this.forest.trees).filter((tree) => !tree.dead).length;
 			if (liveTrees >= budgets.maxTrees) return undefined;
 			let total = 0;
@@ -230,7 +232,7 @@ export class Engine {
 	}
 
 	private pump(): void {
-		while (!this.halted && this.running.size < this.deps.budgets.maxConcurrentAgents) {
+		while (!this.halted && this.running.size < this.budgets.maxConcurrentAgents) {
 			// First queued turn whose agent is free. A turn waiting on a running
 			// agent (e.g. a §7 wake queued mid-turn) must not block other agents'
 			// turns — the per-agent mutex still holds because each agent queues at
@@ -328,7 +330,7 @@ export class Engine {
 		readonly tickDelayMs?: number;
 	}): Promise<EngineResult> {
 		const { mainAgent, signal, askUser } = options;
-		const tickDelayMs = options.tickDelayMs ?? this.deps.budgets.patrolIntervalSec * 1000;
+		const tickDelayMs = options.tickDelayMs ?? this.budgets.patrolIntervalSec * 1000;
 		let end: RunEnd = "finished";
 		try {
 			if (!this.forest.flag && Object.keys(this.forest.trees).length === 0) {
@@ -369,7 +371,7 @@ export class Engine {
 			const seeds = generated?.seeds ?? [];
 			for (const note of generated?.rejected ?? []) this.emit("seeds", `seed rejected: ${note}`);
 			if (seeds.length > 0) {
-				const { winners, leftovers } = selectSeeds(seeds, this.deps.budgets.maxTrees);
+				const { winners, leftovers } = selectSeeds(seeds, this.budgets.maxTrees);
 				let planted = 0;
 				for (const seed of winners) {
 					const root = await this.plantSeed(seed);
@@ -414,7 +416,7 @@ export class Engine {
 		if (this.halted || this.forest.flag !== undefined) return;
 		if (Object.keys(this.forest.trees).length === 0) return;
 
-		const digest = forestDigest(this.forest, this.now(), this.deps.budgets.patrolIntervalSec);
+		const digest = forestDigest(this.forest, this.now(), this.budgets.patrolIntervalSec);
 		const parsed = await mainAgent.patrolDecision(digest);
 		if (parsed === undefined) {
 			this.emit("patrol", "main-agent patrol turn failed — tick skipped (§5.5: not evidence)");
@@ -569,6 +571,38 @@ export class Engine {
 		return { ok: true };
 	}
 
+	/** Queue the same wake turn used by patrol, attributed to a manual action. */
+	async wake(agentID: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — wake is no longer possible" };
+		const tree = Object.values(this.forest.trees).find((candidate) => candidate.agents[agentID] !== undefined);
+		const agent = tree?.agents[agentID];
+		if (!tree || !agent) return { ok: false, error: `unknown agent "${agentID}"` };
+		if (tree.dead || agent.state === "dead") return { ok: false, error: `${agentID} is dead` };
+		if (this.running.has(agentID)) return { ok: false, error: `${agentID} is currently running` };
+		this.schedule(tree.root, agentID, "wake", "Manual wake requested from the web control plane.");
+		this.emit("wake", `manually waking ${agentID}`);
+		this.poke();
+		return { ok: true };
+	}
+
+	/** Apply runtime budget overrides to subsequent admission and scheduling decisions. */
+	async updateBudgets(overrides: Partial<Budgets>): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — budgets are read-only" };
+		const budgets = { ...this.budgets, ...overrides };
+		if (budgets.maxNodesPerTree > budgets.maxTotalNodes) {
+			return { ok: false, error: "maxNodesPerTree cannot exceed maxTotalNodes" };
+		}
+		this.budgets = budgets;
+		await this.apply(async () => {
+			this.forest = { ...this.forest, budgets };
+			await this.deps.store.saveForest(this.forest);
+		});
+		this.emit("patrol", "runtime budgets updated from the web control plane");
+		this.pump();
+		this.poke();
+		return { ok: true };
+	}
+
 	// -- turn execution ---------------------------------------------------------
 
 	private async executeTurn(turn: ScheduledTurn): Promise<void> {
@@ -586,12 +620,12 @@ export class Engine {
 			stepTitle: step?.title ?? agent.ideaRecord,
 			stepPrompt: step?.prompt ?? "",
 			projection,
-			depthLeft: this.deps.budgets.maxDepth - agent.lineage.length,
-			ideasPerTurn: this.deps.budgets.maxIdeasPerTurn,
+			depthLeft: this.budgets.maxDepth - agent.lineage.length,
+			ideasPerTurn: this.budgets.maxIdeasPerTurn,
 		};
 		const promptText =
 			turn.kind === "refill"
-				? renderRefillTurn(ctx, this.deps.budgets.maxRefillsPerIdea - agent.refills)
+				? renderRefillTurn(ctx, this.budgets.maxRefillsPerIdea - agent.refills)
 				: turn.kind === "wake"
 					? renderWakeTurn(ctx, turn.note ?? "Your chain stalled — no new records within the patrol window.")
 					: turn.kind === "revive"
@@ -696,7 +730,7 @@ export class Engine {
 				before.records[record.id] === undefined &&
 				ideaOf(record)?.status === "alive",
 		);
-		for (const idea of acceptedIdeas.slice(0, this.deps.budgets.maxIdeasPerTurn)) {
+		for (const idea of acceptedIdeas.slice(0, this.budgets.maxIdeasPerTurn)) {
 			const childID = this.admitChild(next, agent, idea);
 			if (childID === undefined) continue; // refused: stays on the blackboard untried
 			const child: TreeAgent = {
@@ -773,7 +807,7 @@ export class Engine {
 
 	/** §14.7 spawn-time admission: depth / per-tree / total budgets. */
 	private admitChild(tree: Tree, parent: TreeAgent, _idea: BlackboardRecord): string | undefined {
-		const budgets = this.deps.budgets;
+		const budgets = this.budgets;
 		if (parent.lineage.length + 1 > budgets.maxDepth) return undefined;
 		if (Object.keys(tree.agents).length >= budgets.maxNodesPerTree) return undefined;
 		let total = 0;
@@ -821,20 +855,20 @@ export class Engine {
 			if (ideaDead(tree, current) || !childrenDead(tree, current)) return;
 			const owner = ownerOfIdea(tree, current);
 			if (!owner || owner.state === "failed") return; // blocked ideas wait for the main agent (§14.14)
-			if (owner.refills < this.deps.budgets.maxRefillsPerIdea) {
+			if (owner.refills < this.budgets.maxRefillsPerIdea) {
 				const refilled: TreeAgent = { ...owner, refills: owner.refills + 1 };
 				tree = { ...tree, agents: { ...tree.agents, [owner.id]: refilled } };
 				this.forest = { ...this.forest, trees: { ...this.forest.trees, [tree.root]: tree } };
 				this.schedule(tree.root, owner.id, "refill");
 				this.emit(
 					"refill",
-					`${owner.id} asked refill ${refilled.refills}/${this.deps.budgets.maxRefillsPerIdea} for ${current}`,
+					`${owner.id} asked refill ${refilled.refills}/${this.budgets.maxRefillsPerIdea} for ${current}`,
 				);
 				return;
 			}
 			const evidence = this.deathEvidence(tree, current);
 			tree = killIdea(tree, current, {
-				reason: `no new idea after ${this.deps.budgets.maxRefillsPerIdea} refill questions (§14.21)`,
+				reason: `no new idea after ${this.budgets.maxRefillsPerIdea} refill questions (§14.21)`,
 				evidence,
 				at: this.now(),
 			});

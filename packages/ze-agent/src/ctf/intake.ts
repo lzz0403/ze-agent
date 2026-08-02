@@ -40,6 +40,7 @@ import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
 import { discoverUserSkills } from "./skills.ts";
 import type { Budgets } from "./tree/types.ts";
+import { startWebControlPlane } from "./web/server.ts";
 
 export const ZE_BANNER = [
 	"┌──────────────────────────────────────────────┐",
@@ -336,7 +337,28 @@ function createReadlineIo(): IntakeIo & { nextLine(): Promise<string | undefined
 export async function runCtfIntake(parsed: Args): Promise<void> {
 	printZeBanner();
 	const io = createReadlineIo();
-	const result = await runIntake(io, {
+	let webConfig: ResolvedConfig;
+	try {
+		webConfig = await resolveBudgets({
+			cliBudgets: parsed.budget,
+			configPath: parsed.config,
+			cwd: process.cwd(),
+		});
+	} catch (error) {
+		io.close();
+		console.error(error instanceof Error ? error.message : String(error));
+		return;
+	}
+	const controlPlane = await startWebControlPlane({
+		worktree: process.cwd(),
+		host: parsed.webHost,
+		port: webConfig.webPort,
+		allowRemote: parsed.webHost !== undefined,
+		token: parsed.webToken,
+	});
+	console.log(chalk.cyan(`web control plane: ${controlPlane.url}${parsed.web ? " (browser intake enabled)" : ""}`));
+	const intakeIo = parsed.web ? controlPlane.intake : io;
+	const result = await runIntake(intakeIo, {
 		worktree: process.cwd(),
 		target: parsed.target,
 		scopeFile: parsed.scopeFile,
@@ -346,6 +368,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 
 	if (result.outcome === "aborted") {
 		io.close();
+		await controlPlane.close();
 		console.log(chalk.dim(`\nintake aborted${result.reason ? ` — ${result.reason}` : ""}`));
 		return;
 	}
@@ -372,8 +395,10 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 			skills: skills ?? [],
 			nextLine: () => io.nextLine(),
 			print: (text) => io.print(text),
+			controlPlane,
 		});
 	} finally {
 		io.close();
+		await controlPlane.close();
 	}
 }

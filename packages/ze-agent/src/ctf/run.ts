@@ -38,6 +38,7 @@ import {
 import { renderProgress } from "./progress.ts";
 import { runTerminalPhase } from "./terminal.ts";
 import type { Budgets } from "./tree/types.ts";
+import type { WebControlPlane } from "./web/server.ts";
 
 // ---------------------------------------------------------------------------
 // The §14.19 revive command line
@@ -270,6 +271,7 @@ export interface ExecuteRunOptions {
 	readonly nextLine: () => Promise<string | undefined>;
 	readonly print: (text: string) => void;
 	readonly roleModels?: RoleModelNames;
+	readonly controlPlane?: WebControlPlane;
 	/** Model injection point (tests/offline); defaults to the environment. */
 	readonly live?: LiveRoleModels | { models: Models; model: Model<Api> };
 }
@@ -338,8 +340,12 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		runner,
 		budgets,
 		scope,
-		onEvent: (event) => print(renderProgress(event, engine.state, budgets)),
+		onEvent: (event) => {
+			print(renderProgress(event, engine.state, engine.state.budgets));
+			options.controlPlane?.publishEngineEvent(run.runID, event);
+		},
 	});
+	options.controlPlane?.attachRun({ run, scope, store, engine, abort: ctl });
 
 	const onSigint = () => ctl.abort();
 	process.once("SIGINT", onSigint);
@@ -372,6 +378,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		return finalResult;
 	} finally {
 		ctl.abort(); // ends the input loop; idempotent after a normal end
+		options.controlPlane?.detachRun();
 		process.removeListener("SIGINT", onSigint);
 		await consoleDone;
 	}
