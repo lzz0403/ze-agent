@@ -38,6 +38,22 @@ export interface ScriptedModels {
 }
 
 const AGENT_ID_PATTERN = /agent (t\d+\/a\d+)/;
+const MAIN_AGENT_PATTERN = /the main agent/;
+
+/** The last user message's text (the turn prompt) from a model call context. */
+export function lastPromptText(ctx: ScriptContext): string {
+	const last = ctx.messages[ctx.messages.length - 1] as { content?: unknown } | undefined;
+	const content = last?.content;
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.map((part) =>
+				typeof part === "object" && part !== null ? String((part as { text?: unknown }).text ?? "") : "",
+			)
+			.join("\n");
+	}
+	return "";
+}
 
 export function createScriptedModels(scripts: Record<string, ScriptStep[]>): ScriptedModels {
 	const queues = new Map(Object.entries(scripts).map(([id, steps]) => [id, [...steps]]));
@@ -45,7 +61,9 @@ export function createScriptedModels(scripts: Record<string, ScriptStep[]>): Scr
 	const leftovers = new Map<string, number>();
 
 	function route(_model: unknown, context: ScriptContext) {
-		const agentID = AGENT_ID_PATTERN.exec(context.systemPrompt ?? "")?.[1] ?? "unknown";
+		const systemPrompt = context.systemPrompt ?? "";
+		const agentID =
+			AGENT_ID_PATTERN.exec(systemPrompt)?.[1] ?? (MAIN_AGENT_PATTERN.test(systemPrompt) ? "main" : "unknown");
 		const list = calls.get(agentID) ?? [];
 		list.push(context);
 		calls.set(agentID, list);
@@ -96,10 +114,10 @@ export function createScriptedModels(scripts: Record<string, ScriptStep[]>): Scr
 	return { models, model, calls, leftovers };
 }
 
-/** Convenience: a step that ends the turn via submit_turn_result. */
-export function submit(details: Record<string, unknown>): ScriptStep {
+/** Convenience: a step that ends the turn via a structured-output tool call. */
+export function submit(details: Record<string, unknown>, toolName = "submit_turn_result"): ScriptStep {
 	return () =>
-		fauxAssistantMessage(fauxToolCall("submit_turn_result", details, { id: `call-${Math.random()}` }), {
+		fauxAssistantMessage(fauxToolCall(toolName, details, { id: `call-${Math.random()}` }), {
 			stopReason: "toolUse",
 		});
 }

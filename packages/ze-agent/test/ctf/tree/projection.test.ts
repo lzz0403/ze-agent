@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { killIdea } from "../../../src/ctf/tree/death.ts";
 import { mergeRecords } from "../../../src/ctf/tree/merge.ts";
-import { projectionFor, stalledTrees } from "../../../src/ctf/tree/projection.ts";
+import { projectionFor, stalledTrees, wakeTarget } from "../../../src/ctf/tree/projection.ts";
 import {
 	type BlackboardRecord,
 	DEFAULT_BUDGETS,
@@ -140,5 +140,33 @@ describe("stalledTrees (§7)", () => {
 		tree = killIdea(tree, "t1/r3", { reason: "x", evidence: [], at: 2 });
 		tree = killIdea(tree, "t1/r1", { reason: "x", evidence: [], at: 3 });
 		expect(stalledTrees(makeForest(tree), 1000 + 9999 * 1000, 120)).toEqual([]);
+	});
+});
+
+describe("wakeTarget (§7 confirmed rule)", () => {
+	it("picks the deepest waiting agent whose idea is alive; ties break to the newer branch", () => {
+		// makeTree: root (depth 1) plus t1/a1 and t1/a2 (depth 2), all waiting
+		expect(wakeTarget(makeTree())).toBe("t1/a2");
+	});
+
+	it("skips failed agents and agents whose idea is dead", () => {
+		let tree = makeTree();
+		tree = killIdea(tree, "t1/r2", { reason: "x", evidence: [], at: 1 }); // t1/a1's idea dead
+		tree = {
+			...tree,
+			agents: { ...tree.agents, "t1/a2": { ...tree.agents["t1/a2"], state: "failed" } },
+		};
+		expect(wakeTarget(tree)).toBe("t1/a0"); // root is the only wakeable agent
+	});
+
+	it("falls back to the root agent when nobody is waiting", () => {
+		let tree = makeTree();
+		tree = {
+			...tree,
+			agents: Object.fromEntries(
+				Object.entries(tree.agents).map(([id, agent]) => [id, { ...agent, state: "failed" as const }]),
+			),
+		};
+		expect(wakeTarget(tree)).toBe("t1/a0");
 	});
 });

@@ -29,7 +29,7 @@
 import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { safeArtifactPath } from "./tree/paths.ts";
-import { type Budgets, DEFAULT_BUDGETS, type Forest, type Tree } from "./tree/types.ts";
+import { type Budgets, DEFAULT_BUDGETS, type Forest, type SeedProposal, type Tree } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
 // On-disk shapes
@@ -42,6 +42,8 @@ export interface ForestManifest {
 	readonly flag?: string;
 	/** roots of all trees in the run (each has trees/<root>/blackboard.json) */
 	readonly trees: readonly string[];
+	/** §3.1: seeds that lost the priority truncation, kept for later planting. */
+	readonly leftoverSeeds?: readonly SeedProposal[];
 }
 
 /** A handle on `<worktree>/.ctf/<runID>/`. */
@@ -249,7 +251,12 @@ export class BlackboardStore {
 				const tree = await this.session.loadTree(root);
 				if (tree) trees[root] = tree;
 			}
-			const forest: Forest = { runID: manifest.runID, trees, budgets: manifest.budgets };
+			const forest: Forest = {
+				runID: manifest.runID,
+				trees,
+				budgets: manifest.budgets,
+				...(manifest.leftoverSeeds !== undefined ? { leftoverSeeds: manifest.leftoverSeeds } : {}),
+			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
 			return forest;
 		},
@@ -258,6 +265,7 @@ export class BlackboardStore {
 				runID: forest.runID,
 				budgets: forest.budgets,
 				...(forest.flag !== undefined ? { flag: forest.flag } : {}),
+				...(forest.leftoverSeeds !== undefined ? { leftoverSeeds: forest.leftoverSeeds } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};
 			await writeJsonAtomic(this.forestPath, manifest);

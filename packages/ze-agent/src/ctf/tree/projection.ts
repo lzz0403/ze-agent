@@ -94,3 +94,25 @@ export function stalledTrees(forest: Forest, now: number, windowSec: number): st
 	}
 	return stalled;
 }
+
+/**
+ * §7 wake target (confirmed rule): the deepest agent on the stalled chain
+ * that still has untried ideas — an agent still `waiting` whose own idea
+ * record is alive — with the root agent as fallback. "Deepest" is the
+ * longest lineage; ties break toward the higher agent sequence (newest
+ * branch first), keeping the choice deterministic. Failed agents are not
+ * suggested here: they are highlighted in the patrol digest as blocked and
+ * the main agent may name them explicitly (§14.14).
+ */
+export function wakeTarget(tree: Tree): string {
+	let best: { id: string; depth: number; seq: number } | undefined;
+	for (const agent of Object.values(tree.agents)) {
+		if (agent.state !== "waiting") continue;
+		if (ideaPayloadOf(tree.records[agent.ideaRecord])?.status !== "alive") continue;
+		const seq = Number(agent.id.split("/a")[1] ?? 0);
+		if (!best || agent.lineage.length > best.depth || (agent.lineage.length === best.depth && seq > best.seq)) {
+			best = { id: agent.id, depth: agent.lineage.length, seq };
+		}
+	}
+	return best?.id ?? tree.root;
+}

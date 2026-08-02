@@ -116,6 +116,7 @@ export function reviveIdea(tree: Tree, ideaID: string, reason: string, at: numbe
 	};
 	const owner = ownerOfIdea(next, ideaID);
 	if (owner) next = withAgentState(next, owner.id, "active");
-	if (ideaID === next.seedIdea) next = { ...next, dead: false };
+	// §5.6: reviving the seed idea un-archives the tree; patrol coverage resumes.
+	if (ideaID === next.seedIdea) next = { ...next, dead: false, archived: false };
 	return next;
 }

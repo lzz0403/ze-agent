@@ -1,0 +1,303 @@
+/**
+ * run.ts — the engine's interactive run session (§14.19, §16/F4).
+ *
+ * After the intake confirms a scope, `executeRun` assembles the live engine
+ * stack (store → AgentRunner → MainAgent → Engine) and drives it:
+ *
+ * - the INPUT LAYER (`InteractiveConsole`) owns the user's line stream for
+ *   the whole run. It intercepts `revive <recordID> <reason>` BEFORE any
+ *   prompt dispatch (§14.19): the line is validated and applied through
+ *   `Engine.revive` → `reviveIdea` → the owner is woken (§5.6); unknown or
+ *   alive records are rejected with an explanation. `quit` aborts via the
+ *   root AbortController (§7). Anything else gets a usage hint — tree
+ *   agents never take direct user prompts.
+ * - the §14.17 empty-seed path asks the user THROUGH the same console, so a
+ *   pending question always wins the next line over command dispatch.
+ * - live models come from the environment (ZE_* first, the P0/F3 smoke's
+ *   SPIKE_* as fallback); the full pi model-registry wiring lands with the
+ *   F5 configuration pass (§12.1, §14.18).
+ */
+
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { AgentRunner } from "./agent-runner.ts";
+import { BlackboardStore, type RunInfo } from "./blackboard.ts";
+import { Engine, type EngineResult } from "./engine.ts";
+import type { ConfirmedScope } from "./intake.ts";
+import { MainAgent } from "./main-agent.ts";
+import { anthropicMessagesApi, createModels, createProvider, type Model, type Models, type Skill } from "./pi.ts";
+import type { Budgets } from "./tree/types.ts";
+
+// ---------------------------------------------------------------------------
+// The §14.19 revive command line
+// ---------------------------------------------------------------------------
+
+export type ReviveCommand = { readonly recordID: string; readonly reason: string };
+
+/**
+ * Parse one input line. Returns the command, "invalid" for a malformed
+ * `revive` line, or undefined when the line is not a revive command.
+ */
+export function parseReviveCommand(line: string): ReviveCommand | "invalid" | undefined {
+	const trimmed = line.trim();
+	if (!/^revive(?:\s|$)/i.test(trimmed)) return undefined;
+	const match = /^revive\s+(\S+)\s+(\S.*)$/i.exec(trimmed);
+	if (!match) return "invalid";
+	return { recordID: match[1], reason: match[2].trim() };
+}
+
+/** The revival entry the input layer dispatches to (satisfied by Engine). */
+export interface ReviveTarget {
+	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+}
+
+/**
+ * The engine's input layer during a run. One instance owns the line stream;
+ * a pending `ask` (the §14.17 user-direction question) always consumes the
+ * next line before command dispatch — the question and its answer can never
+ * be stolen by the command path.
+ */
+export class InteractiveConsole {
+	private pendingAsk?: (line: string) => void;
+	private readonly nextLine: () => Promise<string | undefined>;
+	private readonly engine: ReviveTarget;
+	private readonly ctl: AbortController;
+	private readonly print: (text: string) => void;
+
+	constructor(
+		nextLine: () => Promise<string | undefined>,
+		engine: ReviveTarget,
+		ctl: AbortController,
+		print: (text: string) => void,
+	) {
+		this.nextLine = nextLine;
+		this.engine = engine;
+		this.ctl = ctl;
+		this.print = print;
+	}
+
+	/** §14.17: route the engine's question to the user; the next line answers it. */
+	ask(question: string): Promise<string> {
+		this.print(question);
+		return new Promise((resolve) => {
+			if (this.ctl.signal.aborted) {
+				resolve("");
+				return;
+			}
+			const onAbort = () => {
+				this.pendingAsk = undefined;
+				resolve(""); // an empty answer aborts the seed phase (§14.17)
+			};
+			this.ctl.signal.addEventListener("abort", onAbort, { once: true });
+			this.pendingAsk = (line: string) => {
+				this.ctl.signal.removeEventListener("abort", onAbort);
+				resolve(line);
+			};
+		});
+	}
+
+	/** Consume lines until EOF or abort. Returns when the loop ends. */
+	async run(): Promise<void> {
+		const signal = this.ctl.signal;
+		let onAbort: () => void = () => undefined;
+		const aborted = new Promise<undefined>((resolve) => {
+			onAbort = () => resolve(undefined);
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		try {
+			for (;;) {
+				if (signal.aborted) return;
+				const line = await Promise.race([this.nextLine(), aborted]);
+				if (line === undefined || signal.aborted) return;
+				if (this.pendingAsk !== undefined) {
+					const answer = this.pendingAsk;
+					this.pendingAsk = undefined;
+					answer(line);
+					continue;
+				}
+				const reviveCommand = parseReviveCommand(line);
+				if (reviveCommand === "invalid") {
+					this.print("usage: revive <recordID> <reason> — e.g. revive t2/r7 a WAF bypass exists");
+					continue;
+				}
+				if (reviveCommand !== undefined) {
+					const result = await this.engine.revive(reviveCommand.recordID, reviveCommand.reason);
+					this.print(
+						result.ok
+							? `revived ${reviveCommand.recordID} — the owner resumes with your reason.`
+							: `revival rejected: ${result.error ?? "unknown error"}`,
+					);
+					continue;
+				}
+				const command = line.trim().toLowerCase();
+				if (command === "") continue;
+				if (command === "quit" || command === "exit" || command === "abort" || command === "q") {
+					this.print("aborting the run — agent sessions stay on disk (§14.16)…");
+					this.ctl.abort();
+					return;
+				}
+				this.print(
+					'unrecognized input. Commands: "revive <recordID> <reason>", "quit". Tree agents take no direct prompts.',
+				);
+			}
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Live model wiring (environment-based until the F5 config pass)
+// ---------------------------------------------------------------------------
+
+function loadAccessToken(): string | undefined {
+	const direct = process.env.ZE_KIMI_TOKEN ?? process.env.SPIKE_KIMI_TOKEN;
+	if (direct) return direct;
+	const credPath =
+		process.env.ZE_KIMI_CREDENTIALS ??
+		process.env.SPIKE_KIMI_CREDENTIALS ??
+		join(homedir(), ".kimi-code", "credentials", "kimi-code.json");
+	try {
+		const cred = JSON.parse(readFileSync(credPath, "utf8")) as { access_token?: string; expires_at?: number };
+		if (!cred.access_token) return undefined;
+		if (cred.expires_at && cred.expires_at * 1000 < Date.now()) return undefined;
+		return cred.access_token;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Build the live Models registry from the environment (ZE_BASE_URL /
+ * ZE_MODEL / ZE_KIMI_TOKEN / ZE_KIMI_CREDENTIALS, SPIKE_* fallbacks).
+ * Returns undefined when no credential is configured.
+ */
+export function createLiveModelsFromEnv(): { models: Models; model: Model<"anthropic-messages"> } | undefined {
+	const token = loadAccessToken();
+	if (token === undefined) return undefined;
+	const baseUrl = process.env.ZE_BASE_URL ?? process.env.SPIKE_BASE_URL ?? "https://api.kimi.com/coding";
+	const modelId = process.env.ZE_MODEL ?? process.env.SPIKE_MODEL ?? "k3";
+	const model: Model<"anthropic-messages"> = {
+		id: modelId,
+		name: `${modelId} (ze-agent live)`,
+		api: "anthropic-messages",
+		provider: "kimi",
+		baseUrl,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 262_144,
+		maxTokens: 8_192,
+	};
+	const models = createModels();
+	models.setProvider(
+		createProvider({
+			id: "kimi",
+			name: "Kimi coding endpoint (ze-agent live)",
+			baseUrl,
+			auth: {
+				apiKey: {
+					name: "kimi access token",
+					resolve: async () => ({ auth: { headers: { Authorization: `Bearer ${token}` } }, source: "env" }),
+				},
+			},
+			models: [model],
+			api: anthropicMessagesApi(),
+		}),
+	);
+	return { models, model };
+}
+
+// ---------------------------------------------------------------------------
+// The run itself
+// ---------------------------------------------------------------------------
+
+export interface ExecuteRunOptions {
+	readonly run: RunInfo;
+	readonly scope: ConfirmedScope;
+	readonly budgets: Budgets;
+	readonly skills: readonly Skill[];
+	readonly nextLine: () => Promise<string | undefined>;
+	readonly print: (text: string) => void;
+	/** Model injection point (tests/offline); defaults to the environment. */
+	readonly live?: { models: Models; model: Model<any> };
+}
+
+function renderResult(result: EngineResult, runDir: string): string {
+	const lines = [
+		"",
+		`run ended: ${result.end ?? "unknown"}`,
+		...(result.flag !== undefined ? [`  flag: ${result.flag}`] : []),
+		...Object.entries(result.trees).map(
+			([root, tree]) =>
+				`  ${root}: ${tree.dead ? "dead" : "alive"} — ${tree.agents} agents, ${tree.records} records`,
+		),
+		`  artifacts: ${runDir} (blackboards, agent sessions)`,
+	];
+	return lines.join("\n");
+}
+
+/**
+ * Assemble the engine stack over an intake-created run directory and drive
+ * it to its end (flag / exhausted / aborted). Ctrl+C and `quit` abort via
+ * the root AbortController (§7, §14.16).
+ */
+export async function executeRun(options: ExecuteRunOptions): Promise<EngineResult | undefined> {
+	const { run, scope, budgets, skills, nextLine, print } = options;
+	const live = options.live ?? createLiveModelsFromEnv();
+	if (live === undefined) {
+		print(
+			"no live model configured — set ZE_KIMI_TOKEN (or ZE_KIMI_CREDENTIALS); " +
+				"optional overrides: ZE_BASE_URL, ZE_MODEL. The run directory is kept for inspection.",
+		);
+		return undefined;
+	}
+
+	const store = BlackboardStore.open(run.runDir);
+	const runner = new AgentRunner({
+		worktree: run.worktree,
+		runDir: run.runDir,
+		scope,
+		skills,
+		models: live.models,
+		model: live.model,
+		budgets,
+	});
+	const mainAgent = new MainAgent({
+		worktree: run.worktree,
+		runDir: run.runDir,
+		scope,
+		skills,
+		models: live.models,
+		model: live.model,
+		budgets,
+	});
+	const ctl = new AbortController();
+	const engine = await Engine.open({
+		store,
+		runner,
+		budgets,
+		scope,
+		onEvent: (event) => print(`  [${event.type}] ${event.message}`),
+	});
+
+	const onSigint = () => ctl.abort();
+	process.once("SIGINT", onSigint);
+	const inputConsole = new InteractiveConsole(nextLine, engine, ctl, print);
+	print('the forest is running. Commands: "revive <recordID> <reason>", "quit". Ctrl+C aborts.');
+	const consoleDone = inputConsole.run();
+	try {
+		const result = await engine.runForest({
+			mainAgent,
+			signal: ctl.signal,
+			askUser: (question) => inputConsole.ask(question),
+		});
+		print(renderResult(result, run.runDir));
+		return result;
+	} finally {
+		ctl.abort(); // ends the input loop; idempotent after a normal end
+		process.removeListener("SIGINT", onSigint);
+		await consoleDone;
+	}
+}

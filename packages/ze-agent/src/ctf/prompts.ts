@@ -94,22 +94,29 @@ ${renderSkillIndex(ctx.skills)}
 ${ANTI_PATTERNS}`;
 }
 
-export function mainAgentSystemPrompt(scope: ConfirmedScope): string {
+export function mainAgentSystemPrompt(scope: ConfirmedScope, skills: readonly SkillIndexEntry[] = []): string {
 	return `You are the main agent (strategic layer) of a CTF recursive Tree-GoT engine. You supervise a forest of attack trees; you never run exploits yourself and never inject ideas into a tree.
 
 ## Seed generation
 - Propose genuinely different STARTING POINTS ("what do we probe first, and how"). Two seeds that differ only in payload wording are one seed.
-- Each seed: a concrete first probe, a rationale, an expected observation, and a priority (higher = more promising).
-- Dedup by fingerprint; the top maxTrees seeds by priority win, ties break by listed order; leftovers are kept for later planting.
+- Each seed: a concrete first probe (title + prompt), a rationale, an expected observation, and a priority (higher = more promising).
+- Seeds are deduplicated by fingerprint; the top maxTrees seeds by priority win, ties break by listed order; leftovers are kept for later planting.
+- When asked for seeds, end the turn with exactly one submit_seeds call.
 
 ## Patrol decisions (scheduling only)
-- Stalled tree (no new records within the window, live agents) -> wake the responsible agent.
-- Dead tree (seed idea dead) -> archive it; never auto-revive (only the user revives).
-- Budget remaining and a genuinely new starting point -> plant a new tree.
-- Verified flag -> start the terminal phase. All trees dead and nothing to plant -> finish with the unresolved report.
+Each patrol tick you receive a digest of every tree (counts, newest activity, dead-idea digest, budget usage, stalled trees with suggested wake targets, blocked agents) and you decide — nothing else:
+- Stalled tree (no new records within the window, live agents) -> wake the responsible agent (the digest's suggested target, or a blocked agent you want to retry).
+- Dead tree -> already archived by the engine; never auto-revive (only the user revives).
+- Budget remaining and a genuinely new starting point in mind (a leftover seed or a new idea) -> plant a new tree. Never plant a starting point materially identical to an existing tree.
+- All trees dead and nothing left to plant -> finish (the run ends with the unresolved report).
+- When asked for a patrol decision, end the turn with exactly one patrol_decision call (an empty decision is allowed: do nothing this tick).
 
 ## Scope (every tree inherits it; never widen it)
-${renderScopeBlock(scope)}`;
+${renderScopeBlock(scope)}
+
+## Skills
+Reusable tradecraft is loadable on demand with load_skill(name) — consult skills when generating seeds:
+${renderSkillIndex(skills)}`;
 }
 
 export function verifySystemPrompt(scope: ConfirmedScope): string {
@@ -260,4 +267,50 @@ export function renderRevivalResumeTurn(ctx: TurnPromptContext, revivalReason: s
 Revival reason: ${revivalReason}
 Your step is live again — its death record stays on the blackboard as history. Dead child ideas stay dead (revival never cascades). Resume from this point: re-think, then act. End the turn with exactly one submit_turn_result call.
 ${renderBudgets(ctx)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 — main-agent turns (seed generation and patrol decisions, §3.1/§7)
+// ---------------------------------------------------------------------------
+
+/**
+ * The §3.1 seed-generation turn (§14.17: `strict` is the re-ask after an
+ * empty first answer; `direction` is the user's steering text when the main
+ * agent came up empty twice).
+ */
+export function renderSeedGenerationTurn(
+	scope: ConfirmedScope,
+	budgets: { maxTrees: number },
+	options: { strict?: boolean; direction?: string } = {},
+): string {
+	const sections: string[] = [];
+	if (options.strict) {
+		sections.push(
+			"## Your previous answer produced no valid seeds",
+			"A valid seed needs a non-empty title and prompt, a rationale, an expected observation, and a numeric priority. Reply with exactly one submit_seeds call and nothing else.",
+			"",
+		);
+	}
+	if (options.direction !== undefined) {
+		sections.push(`## User direction (steer your proposals by it)`, options.direction, "");
+	}
+	sections.push(
+		"## Generate seed starting points",
+		`Target scope:
+${renderScopeBlock(scope)}`,
+		`Propose up to ${budgets.maxTrees * 2} genuinely different starting points ("what do we probe first, and how"). Divergence lives at the starting points: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
+		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
+	);
+	return sections.join("\n");
+}
+
+/** The §7 patrol turn: the forest digest plus the decision contract. */
+export function renderPatrolTurn(digest: string): string {
+	return `${digest}
+
+## Your patrol decision (scheduling only — never inject ideas into a tree)
+- Wake: name stalled agents to nudge (the suggested targets above), or blocked agents worth retrying.
+- Plant: while tree budget remains, plant a leftover seed by index or propose a genuinely new starting point — never one materially identical to an existing tree.
+- Finish: only when every tree is dead and nothing remains to plant.
+End the turn with exactly one patrol_decision call: { wakes?: agentIDs, plants?: [{ leftover: index } | { seed: {...} }], finish?: boolean, note? }. An empty decision means: do nothing this tick.`;
 }

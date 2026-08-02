@@ -14,8 +14,9 @@
  *   starts the run (§17: only user-authorized targets).
  * - run: resolve budgets (CLI > ze-agent.json > §9 defaults), create
  *   `<worktree>/.ctf/<runID>/` with a zero-tree `forest.json`, discover the
- *   user's skill library (§13.7), and hand control to the engine (stub
- *   until F3).
+ *   user's skill library (§13.7), and hand control to the engine's
+ *   interactive run session (run.ts: the main-agent loop plus the §14.19
+ *   revive-intercepting input layer).
  *
  * Scope file format (--scope-file, JSON):
  *   {
@@ -36,6 +37,7 @@ import { VERSION } from "../config.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
 import { ConfigError, resolveBudgets } from "./config.ts";
 import type { Skill } from "./pi.ts";
+import { executeRun } from "./run.ts";
 import { discoverUserSkills } from "./skills.ts";
 import type { Budgets } from "./tree/types.ts";
 
@@ -325,11 +327,13 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 // ---------------------------------------------------------------------------
 
 /** readline-backed IntakeIo; input lines are buffered (piped stdin works),
- *  and a closed stdin answers "q" (aborts cleanly). */
-function createReadlineIo(): IntakeIo {
+ *  and a closed stdin answers "q" (aborts cleanly). The same line stream is
+ *  reused by the run phase (nextLine/close) so intake and the engine's
+ *  interactive session never attach two interfaces to stdin. */
+function createReadlineIo(): IntakeIo & { nextLine(): Promise<string | undefined>; close(): void } {
 	const rl = createInterface({ input: process.stdin });
 	const buffered: string[] = [];
-	const waiters: ((line: string) => void)[] = [];
+	const waiters: ((line: string | undefined) => void)[] = [];
 	let closed = false;
 	rl.on("line", (line) => {
 		const waiter = waiters.shift();
@@ -338,23 +342,29 @@ function createReadlineIo(): IntakeIo {
 	});
 	rl.on("close", () => {
 		closed = true;
-		for (const waiter of waiters.splice(0)) waiter("q");
+		for (const waiter of waiters.splice(0)) waiter(undefined);
 	});
 	return {
 		ask(question: string): Promise<string> {
 			process.stdout.write(`${question} `);
+			return this.nextLine().then((line) => line ?? "q");
+		},
+		nextLine(): Promise<string | undefined> {
 			const line = buffered.shift();
 			if (line !== undefined) return Promise.resolve(line);
-			if (closed) return Promise.resolve("q");
+			if (closed) return Promise.resolve(undefined);
 			return new Promise((resolve) => waiters.push(resolve));
 		},
 		print(text: string): void {
 			console.log(text);
 		},
+		close(): void {
+			rl.close();
+		},
 	};
 }
 
-/** CLI entry: run the intake interactively, then report the outcome. */
+/** CLI entry: run the intake interactively, then drive the run (F4). */
 export async function runCtfIntake(parsed: Args): Promise<void> {
 	printZeBanner();
 	const io = createReadlineIo();
@@ -367,21 +377,29 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 	});
 
 	if (result.outcome === "aborted") {
+		io.close();
 		console.log(chalk.dim(`\nintake aborted${result.reason ? ` — ${result.reason}` : ""}`));
 		return;
 	}
 
-	const { run, budgets, skills } = result;
+	const { run, scope, budgets, skills } = result;
 	console.log(chalk.green(`\nrun created: ${run!.runDir}`));
-	console.log(`  forest.json:  ${run!.runDir}/forest.json (zero trees — the main agent plants seeds in F4)`);
-	console.log(
-		`  budgets:      maxTrees=${budgets!.maxTrees} maxDepth=${budgets!.maxDepth} maxTotalNodes=${budgets!.maxTotalNodes} patrol=${budgets!.patrolIntervalSec}s`,
-	);
 	if (skills && skills.length > 0) {
-		console.log(`  skills:       ${skills.length} discovered in your library:`);
+		console.log(`  skills: ${skills.length} discovered in your library:`);
 		for (const skill of skills) console.log(`    - ${skill.name}: ${skill.description}`);
 	} else {
-		console.log("  skills:       none found (~/.ze-agent/skills/ is empty — see packages/ze-agent/skills/README.md)");
+		console.log("  skills: none found (~/.ze-agent/skills/ is empty — see packages/ze-agent/skills/README.md)");
 	}
-	console.log(chalk.dim("\nengine stub: the Tree-GoT scheduler lands in F3; the run directory is ready."));
+	try {
+		await executeRun({
+			run: run!,
+			scope: scope!,
+			budgets: budgets!,
+			skills: skills ?? [],
+			nextLine: () => io.nextLine(),
+			print: (text) => io.print(text),
+		});
+	} finally {
+		io.close();
+	}
 }

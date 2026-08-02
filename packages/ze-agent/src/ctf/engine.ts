@@ -1,6 +1,6 @@
 /**
- * engine.ts — the F3 orchestrator: scheduler, percolation driver, seed flow
- * (§5, §7, §9, §13.2, §14.7, §14.13, §14.14).
+ * engine.ts — the F3/F4 orchestrator: scheduler, percolation driver, seed
+ * flow, patrol loop (§3.1, §5, §7, §9, §13.2, §14.7, §14.13, §14.14).
  *
  * The engine holds the in-memory Forest (authoritative) and mirrors every
  * mutation to disk through the store's merge queue (§14.13). All in-memory
@@ -9,9 +9,9 @@
  *
  * Scheduler (§7): a priority queue — refill turns first (they are on the
  * death path), then newly spawned agents in FIFO spawn order, then wake
- * turns — drained by a worker pool of `maxConcurrentAgents`, with a
- * per-agent mutex (one turn in flight per agent; the harness `busy`
- * semantics are the backstop, §14.1).
+ * turns (revival resumes ride the wake tier) — drained by a worker pool of
+ * `maxConcurrentAgents`, with a per-agent mutex (one turn in flight per
+ * agent; the harness `busy` semantics are the backstop, §14.1).
  *
  * Percolation driver (§5): death is an AND over the subtree, evaluated with
  * the tree module's pure functions. `driveDeath` runs when an idea's child
@@ -19,23 +19,27 @@
  * idea and recurse upward. A valid exhaustion report doubles as a "no new
  * idea" answer and flips the reporter's idea immediately (§5.1).
  *
- * The main agent does not exist yet (F4): seeds are hand-written via
- * `plantSeed`, and `runUntilQuiescent` drains the queue — the minimal seed
- * flow of §19.7.
+ * Main-agent loop (F4, §3.1/§7): `runForest` runs the seed phase (proposals
+ * → §3.1 priority truncation → plant winners, keep leftovers) and then the
+ * patrol loop — archive dead trees, build the digest, ask the main agent
+ * for a patrol decision (wakes / leftover planting / finish), sleep an
+ * abort-aware interval. The §14.17 empty-seed path re-asks once, then asks
+ * the user. `revive` is the §5.6 user-revival entry.
  */
 
 import type { AgentRunner, TurnOutcome } from "./agent-runner.ts";
 import type { BlackboardStore } from "./blackboard.ts";
 import type { ConfirmedScope } from "./intake.ts";
+import { forestDigest, type MainAgent, type PatrolDecision, selectSeeds } from "./main-agent.ts";
 import { normalizeTurnOutput } from "./output.ts";
-import { renderRefillTurn, renderTaskTurn, renderWakeTurn } from "./prompts.ts";
-import { childrenDead, ideaDead, killIdea, ownerOfIdea } from "./tree/death.ts";
+import { renderRefillTurn, renderRevivalResumeTurn, renderTaskTurn, renderWakeTurn } from "./prompts.ts";
+import { childrenDead, ideaDead, killIdea, ownerOfIdea, reviveIdea } from "./tree/death.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { verifiedRemoteFlag } from "./tree/flag.ts";
-import { agentId, parseAgentId, recordId } from "./tree/ids.ts";
+import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
 import { mergeRecords } from "./tree/merge.ts";
 import { projectionFor } from "./tree/projection.ts";
-import type { BlackboardRecord, Budgets, Forest, IdeaPayload, Tree, TreeAgent } from "./tree/types.ts";
+import type { BlackboardRecord, Budgets, Forest, IdeaPayload, SeedProposal, Tree, TreeAgent } from "./tree/types.ts";
 import { DEFAULT_PROJECTION_CAPS } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -47,14 +51,15 @@ export interface Seed {
 	readonly prompt: string;
 }
 
-export type TurnKind = "task" | "refill" | "wake";
+export type TurnKind = "task" | "refill" | "wake" | "revive";
 
 interface ScheduledTurn {
 	readonly agentID: string;
 	readonly tree: string;
 	readonly kind: TurnKind;
-	readonly priority: number; // 0 refill (death path) > 1 spawn FIFO > 2 wake (§7)
+	readonly priority: number; // 0 refill (death path) > 1 spawn FIFO > 2 wake/revive (§7)
 	readonly seq: number;
+	readonly note?: string; // wake reason / revival reason rendered into the turn prompt
 }
 
 export interface EngineDeps {
@@ -63,14 +68,25 @@ export interface EngineDeps {
 	readonly budgets: Budgets;
 	readonly scope: ConfirmedScope;
 	readonly now?: () => number;
+	/** Progress/events (§14.22 minimal form; the F5 renderer consumes the same feed). */
+	readonly onEvent?: (event: EngineEvent) => void;
 }
+
+export interface EngineEvent {
+	readonly type: "seeds" | "plant" | "archive" | "wake" | "patrol" | "revive" | "finish" | "error";
+	readonly message: string;
+}
+
+export type RunEnd = "flag" | "finished" | "aborted" | "no-seeds";
 
 export interface EngineResult {
 	readonly flag?: string;
 	readonly trees: Record<string, { dead: boolean; agents: number; records: number }>;
+	/** Why `runForest` returned (absent for `runUntilQuiescent`). */
+	readonly end?: RunEnd;
 }
 
-const PRIORITY: Record<TurnKind, number> = { refill: 0, task: 1, wake: 2 };
+const PRIORITY: Record<TurnKind, number> = { refill: 0, task: 1, wake: 2, revive: 2 };
 
 function ideaOf(record: BlackboardRecord | undefined): IdeaPayload | undefined {
 	return record?.kind === "idea" ? (record.payload as unknown as IdeaPayload) : undefined;
@@ -83,8 +99,10 @@ export class Engine {
 	private readonly queuedAgents = new Set<string>();
 	private seq = 0;
 	private halted = false;
+	private finished = false;
 	private applyChain: Promise<unknown> = Promise.resolve();
 	private quiescenceWaiters: (() => void)[] = [];
+	private pokeWaiter: (() => void) | undefined;
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
 
@@ -103,17 +121,38 @@ export class Engine {
 		return this.forest;
 	}
 
-	// -- seeds (hand-written until the main agent lands in F4) -----------------
+	private emit(type: EngineEvent["type"], message: string): void {
+		this.deps.onEvent?.({ type, message });
+	}
+
+	// -- seeds ------------------------------------------------------------------
 
 	/**
 	 * Plant one seed as a new tree: root agent + seed idea record + blackboard,
 	 * then schedule the root's first turn. Returns the root agent ID, or
-	 * undefined when maxTrees is already reached (§9: plantings count too).
+	 * undefined when the planting is refused — the live-tree budget
+	 * (`maxTrees` counts live trees; a dead tree frees its slot so leftovers
+	 * can replace it, §3.1/§11) or `maxTotalNodes` is reached, or a starting
+	 * point materially identical to an existing tree (§2.1 fingerprint dedup
+	 * across trees).
 	 */
 	async plantSeed(seed: Seed): Promise<string | undefined> {
 		return this.apply(async () => {
 			const budgets = this.deps.budgets;
-			if (Object.keys(this.forest.trees).length >= budgets.maxTrees) return undefined;
+			const liveTrees = Object.values(this.forest.trees).filter((tree) => !tree.dead).length;
+			if (liveTrees >= budgets.maxTrees) return undefined;
+			let total = 0;
+			for (const tree of Object.values(this.forest.trees)) {
+				total += Object.keys(tree.agents).length;
+			}
+			if (total >= budgets.maxTotalNodes) return undefined;
+			const fingerprint = normalizeIdeaKey(seed.title + seed.prompt);
+			for (const tree of Object.values(this.forest.trees)) {
+				const seedIdea = tree.records[tree.seedIdea];
+				if (seedIdea && (seedIdea.payload as unknown as IdeaPayload).fingerprint === fingerprint) {
+					return undefined; // §2.1: never two trees with the same starting point
+				}
+			}
 			let treeSeq = 0;
 			for (const root of Object.keys(this.forest.trees)) {
 				treeSeq = Math.max(treeSeq, parseAgentId(root)?.treeSeq ?? 0);
@@ -167,14 +206,14 @@ export class Engine {
 
 	// -- scheduling (§7) --------------------------------------------------------
 
-	private schedule(tree: string, agentID: string, kind: TurnKind): void {
+	private schedule(tree: string, agentID: string, kind: TurnKind, note?: string): void {
 		if (this.halted) return;
 		if (this.queuedAgents.has(agentID)) return; // one queued turn per agent
 		// A turn for a RUNNING agent may still be queued (e.g. the refill
 		// re-evaluation in applyOutcome): pump holds it until the agent's
 		// in-flight turn settles (per-agent mutex, §14.1).
 		this.queuedAgents.add(agentID);
-		this.queue.push({ agentID, tree, kind, priority: PRIORITY[kind], seq: this.seq++ });
+		this.queue.push({ agentID, tree, kind, priority: PRIORITY[kind], seq: this.seq++, ...(note ? { note } : {}) });
 		this.queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
 		this.pump();
 	}
@@ -233,8 +272,290 @@ export class Engine {
 	async shutdown(): Promise<void> {
 		this.halted = true;
 		this.queue.length = 0;
+		this.poke();
 		await this.deps.runner.shutdownAll();
 		this.checkQuiescence();
+	}
+
+	// -- the main-agent loop (§3.1, §7) ------------------------------------------
+
+	/** Wake the patrol sleeper early (revival, shutdown, external events). */
+	private poke(): void {
+		const waiter = this.pokeWaiter;
+		this.pokeWaiter = undefined;
+		waiter?.();
+	}
+
+	/** Abort-aware, poke-able patrol sleep (§14.5); timers are always cleaned up. */
+	private patrolSleep(ms: number, signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) return Promise.resolve();
+		return new Promise((resolve) => {
+			const done = () => {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", done);
+				if (this.pokeWaiter === done) this.pokeWaiter = undefined;
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			this.pokeWaiter = done;
+			signal?.addEventListener("abort", done, { once: true });
+		});
+	}
+
+	/**
+	 * The F4 run: seed phase (§3.1.1) then the patrol loop (§7) until a
+	 * verified flag, the main agent's finish decision (§14.11), or abort.
+	 * Ends with `shutdown()` either way — every harness is aborted and every
+	 * session stays on disk (§14.16).
+	 */
+	async runForest(options: {
+		readonly mainAgent: MainAgent;
+		readonly signal?: AbortSignal;
+		/** §14.17: ask the user for direction when the main agent comes up empty. */
+		readonly askUser?: (question: string) => Promise<string>;
+		/** Patrol cadence override (tests); defaults to budgets.patrolIntervalSec. */
+		readonly tickDelayMs?: number;
+	}): Promise<EngineResult> {
+		const { mainAgent, signal, askUser } = options;
+		const tickDelayMs = options.tickDelayMs ?? this.deps.budgets.patrolIntervalSec * 1000;
+		let end: RunEnd = "finished";
+		try {
+			if (!this.forest.flag && Object.keys(this.forest.trees).length === 0) {
+				if (!(await this.seedPhase(mainAgent, askUser, signal))) {
+					return { ...this.result(), end: "no-seeds" };
+				}
+			}
+			while (!this.halted && !this.finished && !signal?.aborted) {
+				await this.patrolTick(mainAgent);
+				if (this.halted || this.finished || signal?.aborted) break;
+				await this.patrolSleep(tickDelayMs, signal);
+			}
+			end = this.forest.flag !== undefined ? "flag" : signal?.aborted ? "aborted" : "finished";
+			return { ...this.result(), end };
+		} finally {
+			await this.shutdown();
+			await mainAgent.shutdown();
+		}
+	}
+
+	/**
+	 * The §3.1.1 seed phase with the §14.17 failure path: an empty answer is
+	 * re-asked once with a stricter prompt; still empty → the user is asked
+	 * for direction; still empty → the run does not start.
+	 */
+	private async seedPhase(
+		mainAgent: MainAgent,
+		askUser: ((question: string) => Promise<string>) | undefined,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		let direction: string | undefined;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			if (signal?.aborted) return false;
+			const generated = await mainAgent.generateSeeds({
+				strict: attempt > 0,
+				...(direction !== undefined ? { direction } : {}),
+			});
+			const seeds = generated?.seeds ?? [];
+			for (const note of generated?.rejected ?? []) this.emit("seeds", `seed rejected: ${note}`);
+			if (seeds.length > 0) {
+				const { winners, leftovers } = selectSeeds(seeds, this.deps.budgets.maxTrees);
+				let planted = 0;
+				for (const seed of winners) {
+					const root = await this.plantSeed(seed);
+					if (root !== undefined) planted++;
+					else this.emit("seeds", `seed refused at planting (budget or duplicate): "${seed.title}"`);
+				}
+				await this.setLeftoverSeeds(leftovers);
+				this.emit(
+					"seeds",
+					`planted ${planted}/${winners.length} winning seeds; ${leftovers.length} leftovers kept for later planting`,
+				);
+				if (planted > 0) return true;
+				// every winner was refused — fall through as a failed attempt
+			}
+			if (attempt === 1) {
+				if (askUser === undefined) return false;
+				const answer = await askUser(
+					"The main agent produced no valid seeds twice. Describe a starting point to steer it (empty aborts the run):",
+				);
+				if (answer.trim() === "") return false;
+				direction = answer.trim();
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * One §7 patrol tick: archive dead trees (read-only flip), then hand the
+	 * digest to the main agent and apply its decision (wakes / plants /
+	 * finish). A failed main-agent turn is a no-op tick, never evidence.
+	 */
+	private async patrolTick(mainAgent: MainAgent): Promise<void> {
+		await this.apply(async () => {
+			for (const tree of Object.values(this.forest.trees)) {
+				if (!tree.dead || tree.archived === true) continue;
+				const archived: Tree = { ...tree, archived: true };
+				this.forest = { ...this.forest, trees: { ...this.forest.trees, [tree.root]: archived } };
+				await this.persist(archived);
+				this.emit("archive", `tree ${tree.root} archived (seed idea dead; blackboard read-only, §5.4)`);
+			}
+		});
+		if (this.halted || this.forest.flag !== undefined) return;
+		if (Object.keys(this.forest.trees).length === 0) return;
+
+		const digest = forestDigest(this.forest, this.now(), this.deps.budgets.patrolIntervalSec);
+		const parsed = await mainAgent.patrolDecision(digest);
+		if (parsed === undefined) {
+			this.emit("patrol", "main-agent patrol turn failed — tick skipped (§5.5: not evidence)");
+			return;
+		}
+		for (const note of parsed.rejected) this.emit("patrol", `patrol decision entry rejected: ${note}`);
+		await this.applyDecision(parsed.decision);
+	}
+
+	/** Every tree dead and no turn queued or running — the §14.11 end barrier. */
+	private allTreesDeadAndQuiet(): boolean {
+		return (
+			Object.values(this.forest.trees).every((tree) => tree.dead) &&
+			this.queue.length === 0 &&
+			this.running.size === 0
+		);
+	}
+
+	/**
+	 * Apply the main agent's patrol decision. Wakes are validated (live tree,
+	 * non-dead agent, never a running agent — §7); plants go through
+	 * `plantSeed` admission; finish is honored only at the §14.11 barrier.
+	 * An all-dead-and-quiet forest with nothing planted is the main agent
+	 * declining to plant — the forest ends (§14.11).
+	 */
+	private async applyDecision(decision: PatrolDecision): Promise<void> {
+		for (const agentID of decision.wakes) {
+			const treeSeq = parseAgentId(agentID)?.treeSeq;
+			const tree = Object.values(this.forest.trees).find(
+				(candidate) => parseAgentId(candidate.root)?.treeSeq === treeSeq,
+			);
+			const agent = tree?.agents[agentID];
+			if (!tree || !agent) {
+				this.emit("wake", `wake skipped: unknown agent ${agentID}`);
+				continue;
+			}
+			if (tree.dead || agent.state === "dead") {
+				this.emit("wake", `wake skipped: ${agentID} is dead`);
+				continue;
+			}
+			if (this.running.has(agentID)) {
+				this.emit("wake", `wake skipped: ${agentID} is currently running (§7)`);
+				continue;
+			}
+			this.emit("wake", `waking ${agentID}`);
+			this.schedule(tree.root, agentID, "wake");
+		}
+
+		let planted = 0;
+		for (const plant of decision.plants) {
+			if (plant.kind === "leftover") {
+				const seed = this.forest.leftoverSeeds?.[plant.index];
+				if (seed === undefined) {
+					this.emit("plant", `plant skipped: no leftover seed at index ${plant.index}`);
+					continue;
+				}
+				const root = await this.plantSeed(seed);
+				if (root === undefined) {
+					this.emit("plant", `leftover [${plant.index}] "${seed.title}" refused (live-tree budget or duplicate)`);
+					continue;
+				}
+				await this.removeLeftoverSeed(plant.index);
+				planted++;
+				this.emit("plant", `planted leftover [${plant.index}] as tree ${root}: "${seed.title}"`);
+			} else {
+				const root = await this.plantSeed(plant.seed);
+				if (root === undefined) {
+					this.emit("plant", `new seed "${plant.seed.title}" refused (live-tree budget or duplicate)`);
+					continue;
+				}
+				planted++;
+				this.emit("plant", `planted new seed as tree ${root}: "${plant.seed.title}"`);
+			}
+		}
+
+		if (decision.finish) {
+			if (this.allTreesDeadAndQuiet()) {
+				this.finished = true;
+				this.emit("finish", "main agent declines to plant more — the forest is exhausted (§14.11)");
+			} else {
+				this.emit("finish", "finish ignored: trees are still alive (§14.11)");
+			}
+		} else if (planted === 0 && this.allTreesDeadAndQuiet()) {
+			this.finished = true;
+			this.emit("finish", "all trees dead and nothing planted — the forest is exhausted (§14.11)");
+		}
+		if (decision.note) this.emit("patrol", `main-agent note: ${decision.note}`);
+	}
+
+	/** Persist the leftover-seed list (the run record's planting backlog, §3.1). */
+	private async setLeftoverSeeds(leftovers: readonly SeedProposal[]): Promise<void> {
+		await this.apply(async () => {
+			this.forest = { ...this.forest, leftoverSeeds: leftovers };
+			await this.deps.store.saveForest(this.forest);
+		});
+	}
+
+	private async removeLeftoverSeed(index: number): Promise<void> {
+		await this.apply(async () => {
+			const leftovers = this.forest.leftoverSeeds ?? [];
+			this.forest = { ...this.forest, leftoverSeeds: leftovers.filter((_, i) => i !== index) };
+			await this.deps.store.saveForest(this.forest);
+		});
+	}
+
+	// -- user-initiated revival (§5.6, §14.19) -------------------------------------
+
+	/**
+	 * The §5.6 user revival entry (the input layer's `revive <recordID>
+	 * <reason>` lands here, §14.19): validate against the record, flip it back
+	 * to alive through `reviveIdea`, and wake the owner with a revival-resume
+	 * turn. Seed-idea revival un-archives the tree and resumes patrol
+	 * coverage. Unknown or alive records are rejected with an explanation.
+	 */
+	async revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — revival is no longer possible" };
+		const treeSeq = parseRecordId(recordID)?.treeSeq;
+		const tree = Object.values(this.forest.trees).find(
+			(candidate) => parseAgentId(candidate.root)?.treeSeq === treeSeq,
+		);
+		if (!tree || treeSeq === undefined) {
+			return { ok: false, error: `unknown record "${recordID}" — no tree carries it` };
+		}
+		const owner = ownerOfIdea(tree, recordID);
+		let revivedTree: Tree | undefined;
+		try {
+			await this.apply(async () => {
+				// revive the CURRENT tree state, not the pre-apply snapshot
+				const current = this.forest.trees[tree.root] ?? tree;
+				const next = reviveIdea(current, recordID, reason, this.now());
+				this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
+				await this.persist(next);
+				revivedTree = next;
+			});
+		} catch (error) {
+			return { ok: false, error: (error as Error).message };
+		}
+		if (owner) {
+			if ((revivedTree ?? tree).dead) {
+				this.emit(
+					"revive",
+					`${recordID} revived; tree ${tree.root} stays archived — revive its seed idea ${tree.seedIdea} to resume the tree (§5.6)`,
+				);
+			} else {
+				this.schedule(tree.root, owner.id, "revive", reason);
+				this.emit("revive", `${recordID} revived (reason: ${reason}); ${owner.id} woken to resume the chain`);
+			}
+		} else {
+			this.emit("revive", `${recordID} revived (reason: ${reason}); no live agent owns it — nothing to wake`);
+		}
+		this.poke();
+		return { ok: true };
 	}
 
 	// -- turn execution ---------------------------------------------------------
@@ -242,7 +563,10 @@ export class Engine {
 	private async executeTurn(turn: ScheduledTurn): Promise<void> {
 		const tree = this.forest.trees[turn.tree];
 		const agent = tree?.agents[turn.agentID];
-		if (!tree || !agent || tree.dead || agent.state === "dead" || agent.state === "failed") return;
+		if (!tree || !agent || tree.dead || agent.state === "dead") return;
+		// Failed agents are only eligible for wake/revive turns (§14.14: the
+		// main agent may wake a blocked agent; the wake resets it to active).
+		if (agent.state === "failed" && turn.kind !== "wake" && turn.kind !== "revive") return;
 
 		const step = ideaOf(tree.records[agent.ideaRecord]);
 		const projection = projectionFor(tree, agent.id, DEFAULT_PROJECTION_CAPS);
@@ -258,8 +582,10 @@ export class Engine {
 			turn.kind === "refill"
 				? renderRefillTurn(ctx, this.deps.budgets.maxRefillsPerIdea - agent.refills)
 				: turn.kind === "wake"
-					? renderWakeTurn(ctx, "Your chain stalled — no new records within the patrol window.")
-					: renderTaskTurn(ctx);
+					? renderWakeTurn(ctx, turn.note ?? "Your chain stalled — no new records within the patrol window.")
+					: turn.kind === "revive"
+						? renderRevivalResumeTurn(ctx, turn.note ?? "the user revived your step")
+						: renderTaskTurn(ctx);
 
 		await this.apply(async () => {
 			await this.updateAgent(turn.tree, turn.agentID, { state: "active", lastTurnAt: this.now() });

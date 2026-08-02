@@ -119,6 +119,27 @@ export interface Tree {
 	readonly agents: Record<string, TreeAgent>;
 	readonly records: Record<string, BlackboardRecord>;
 	readonly dead: boolean;
+	/**
+	 * Set by the patrol when it files a dead tree away (§3.1, §16/F4): the
+	 * blackboard flips read-only — no wakes, no new children, no further
+	 * patrol attention beyond the digest's archived list. Only a user
+	 * revival of the seed idea un-archives (§5.6). Undefined means active.
+	 */
+	readonly archived?: boolean;
+}
+
+/**
+ * A main-agent seed proposal (§3.1): a concrete first probe with a rationale,
+ * an expected observation, and a priority (higher = more promising). The top
+ * `maxTrees` unique proposals win; the rest are kept on the run record as
+ * `Forest.leftoverSeeds` for later planting decisions.
+ */
+export interface SeedProposal {
+	readonly title: string;
+	readonly prompt: string;
+	readonly rationale: string;
+	readonly expectedObservation: string;
+	readonly priority: number;
 }
 
 export interface Forest {
@@ -126,6 +147,8 @@ export interface Forest {
 	readonly trees: Record<string, Tree>;
 	readonly budgets: Budgets;
 	readonly flag?: string;
+	/** Seeds that lost the §3.1 priority truncation, kept for later planting. */
+	readonly leftoverSeeds?: readonly SeedProposal[];
 }
 
 // ---------------------------------------------------------------------------
