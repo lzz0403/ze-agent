@@ -1,0 +1,191 @@
+/**
+ * types.ts — the §10 data model plus §4.2 record model and §9 budgets.
+ *
+ * Pure types and constants only: no pi imports, no runtime dependencies.
+ * Everything here is serializable — the orchestrator state (Forest) and every
+ * tree blackboard can be persisted to JSON and restored losslessly.
+ */
+
+// ---------------------------------------------------------------------------
+// Blackboard record model (§4.2)
+// ---------------------------------------------------------------------------
+
+/** Agent IDs, root first, self last. The full chain from the tree's root. */
+export type Lineage = readonly string[];
+
+export type RecordKind =
+	| "observation" // concrete thing an agent saw (local | remote | artifact | tool)
+	| "claim" // belief: statement, status, evidence refs, assumptions
+	| "idea" // proposed next step: title, prompt, fingerprint, status
+	| "exhaustion" // agent -> parent: blockedAt, progress, missing, tried
+	| "flag" // candidate flag with remote proof fields
+	| "note"; // free-form, low-priority
+
+export interface BlackboardRecord {
+	readonly id: string;
+	readonly tree: string; // root agent ID
+	readonly lineage: Lineage;
+	readonly author: string; // agent ID ("main" for main-agent records)
+	readonly kind: RecordKind;
+	readonly ts: number;
+	readonly refs: readonly string[];
+	readonly payload: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// Kind-specific payloads (§4.2)
+// ---------------------------------------------------------------------------
+
+export type IdeaStatus = "alive" | "dead";
+
+export interface IdeaDeath {
+	readonly reason: string;
+	readonly evidence: readonly string[]; // record IDs: child deaths + exhaustion reports
+	readonly at: number;
+}
+
+export interface IdeaRevival {
+	readonly reason: string;
+	readonly by: "user"; // revival only ever comes from an explicit user action (§5.6)
+	readonly at: number;
+}
+
+/** payload of an "idea" record. */
+export interface IdeaPayload {
+	readonly title: string;
+	readonly prompt: string;
+	readonly fingerprint: string; // normalizeIdeaKey(title + prompt), per-tree dedup
+	readonly parentStep: string; // the step this idea extends; must be the author's own step (§2.3)
+	readonly status: IdeaStatus;
+	readonly death?: IdeaDeath;
+	readonly revival?: IdeaRevival;
+}
+
+/** payload of an "exhaustion" record. All four fields are mandatory (§5.1). */
+export interface ExhaustionPayload {
+	readonly blockedAt: string; // where the agent is stuck
+	readonly progress: string; // how far it got
+	readonly missing: string; // what plausibly remains that could unblock the chain
+	readonly tried: readonly { readonly idea: string; readonly result: string }[];
+}
+
+/** payload of a "claim" record. */
+export interface ClaimPayload {
+	readonly statement: string;
+	readonly status: "proposed" | "supported" | "verified" | "refuted";
+	readonly evidence?: readonly string[];
+	readonly assumptions?: readonly string[];
+}
+
+/** payload of an "observation" record. */
+export interface ObservationPayload {
+	readonly summary: string;
+	readonly source: "local" | "remote" | "artifact" | "tool";
+	readonly target?: string;
+}
+
+/** payload of a "flag" record — the remote-proof shape (§6). */
+export interface FlagPayload {
+	readonly status: string; // "verified" required by verifiedRemoteFlag
+	readonly target: string; // the remote target the command ran against
+	readonly command: string; // the executed command
+	readonly candidateFlag: string;
+	readonly observation?: string; // nested flag evidence; must agree with candidateFlag
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator state (§10)
+// ---------------------------------------------------------------------------
+
+export type AgentState = "active" | "waiting" | "exhausted" | "dead" | "failed";
+
+export interface TreeAgent {
+	readonly id: string;
+	readonly tree: string;
+	readonly lineage: Lineage;
+	readonly parent?: string;
+	readonly ideaRecord: string; // blackboard record this agent was spawned for
+	readonly sessionFile?: string; // path to the agent's JSONL harness session
+	readonly children: readonly string[];
+	readonly refills: number;
+	readonly respawns: number;
+	readonly state: AgentState;
+	readonly lastTurnAt: number;
+}
+
+export interface Tree {
+	readonly root: string;
+	readonly seedIdea: string; // seed idea record ID
+	readonly agents: Record<string, TreeAgent>;
+	readonly records: Record<string, BlackboardRecord>;
+	readonly dead: boolean;
+}
+
+export interface Forest {
+	readonly runID: string;
+	readonly trees: Record<string, Tree>;
+	readonly budgets: Budgets;
+	readonly flag?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Budgets (§9)
+// ---------------------------------------------------------------------------
+
+export interface Budgets {
+	readonly maxTrees: number; // seed trees (plus later plantings count too)
+	readonly maxDepth: number; // max lineage length in a tree
+	readonly maxNodesPerTree: number; // agents per tree
+	readonly maxTotalNodes: number; // agents across the forest
+	readonly maxIdeasPerTurn: number; // decomposition fan-out per agent turn
+	readonly maxRefillsPerIdea: number; // refill questions per idea before forced death
+	readonly maxConcurrentAgents: number; // agent turns running at once across the forest
+	readonly agentTurnTimeoutSec: number; // per-turn timeout; a timeout is execution failure
+	readonly maxAgentRespawns: number; // harness respawns for infrastructure failures
+	readonly patrolIntervalSec: number; // main agent patrol cadence
+}
+
+export const DEFAULT_BUDGETS: Budgets = {
+	maxTrees: 4,
+	maxDepth: 5,
+	maxNodesPerTree: 16,
+	maxTotalNodes: 48,
+	maxIdeasPerTurn: 3,
+	maxRefillsPerIdea: 2,
+	maxConcurrentAgents: 3,
+	agentTurnTimeoutSec: 600,
+	maxAgentRespawns: 2,
+	patrolIntervalSec: 120,
+};
+
+// ---------------------------------------------------------------------------
+// Projection (§4.3)
+// ---------------------------------------------------------------------------
+
+export interface ProjectionCaps {
+	readonly observations: number; // tree-wide observations, newest first (§4.3: ≤16)
+	readonly claims: number; // verified/supported claims (§4.3: ≤12)
+	readonly deadIdeas: number; // dead idea records with death reasons (§4.3: ≤12)
+}
+
+export const DEFAULT_PROJECTION_CAPS: ProjectionCaps = {
+	observations: 16,
+	claims: 12,
+	deadIdeas: 12,
+};
+
+/**
+ * An agent's prompt context (§4.3). Contains exactly the agent's own lineage
+ * chain (uncapped), capped tree-wide evidence and dead records, and — for
+ * refill turns — the children's exhaustion reports. Never another tree's
+ * records, never the main agent's global reasoning.
+ */
+export interface Projection {
+	/** idea records of every agent on the chain, root first, self last — uncapped. */
+	readonly lineage: readonly BlackboardRecord[];
+	readonly observations: readonly BlackboardRecord[];
+	readonly claims: readonly BlackboardRecord[];
+	readonly deadIdeas: readonly BlackboardRecord[];
+	/** exhaustion records authored by the agent's children (refill raw material, §4.3.4). */
+	readonly childExhaustions: readonly BlackboardRecord[];
+}
