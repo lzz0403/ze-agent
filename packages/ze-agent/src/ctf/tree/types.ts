@@ -97,7 +97,7 @@ export interface FlagPayload {
 // Orchestrator state (§10)
 // ---------------------------------------------------------------------------
 
-export type AgentState = "active" | "waiting" | "exhausted" | "dead" | "failed";
+export type AgentState = "active" | "waiting" | "dead" | "failed";
 
 export interface TreeAgent {
 	readonly id: string;
