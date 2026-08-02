@@ -108,4 +108,12 @@ describe("validation", () => {
 		expect(config.treeModel).toBe("anthropic/claude");
 		expect(() => parseZeAgentConfig(JSON.stringify({ mainModel: 42 }), "t")).toThrow(ConfigError);
 	});
+
+	it("propagates per-role model overrides through resolved config", async () => {
+		await writeConfig(JSON.stringify({ mainModel: "kimi/main", treeModel: "kimi/tree", verifyModel: "kimi/verify" }));
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
+		expect(resolved.mainModel).toBe("kimi/main");
+		expect(resolved.treeModel).toBe("kimi/tree");
+		expect(resolved.verifyModel).toBe("kimi/verify");
+	});
 });

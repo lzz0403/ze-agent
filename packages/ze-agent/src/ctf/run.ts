@@ -26,7 +26,17 @@ import { BlackboardStore, type RunInfo } from "./blackboard.ts";
 import { Engine, type EngineResult } from "./engine.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { MainAgent } from "./main-agent.ts";
-import { anthropicMessagesApi, createModels, createProvider, type Model, type Models, type Skill } from "./pi.ts";
+import {
+	type Api,
+	anthropicMessagesApi,
+	createModels,
+	createProvider,
+	type Model,
+	type Models,
+	type Skill,
+} from "./pi.ts";
+import { renderProgress } from "./progress.ts";
+import { runTerminalPhase } from "./terminal.ts";
 import type { Budgets } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -148,7 +158,7 @@ export class InteractiveConsole {
 }
 
 // ---------------------------------------------------------------------------
-// Live model wiring (environment-based until the F5 config pass)
+// Live model wiring
 // ---------------------------------------------------------------------------
 
 function loadAccessToken(): string | undefined {
@@ -169,27 +179,61 @@ function loadAccessToken(): string | undefined {
 }
 
 /**
- * Build the live Models registry from the environment (ZE_BASE_URL /
- * ZE_MODEL / ZE_KIMI_TOKEN / ZE_KIMI_CREDENTIALS, SPIKE_* fallbacks).
- * Returns undefined when no credential is configured.
+ * Build the live Models registry from the Kimi-compatible endpoint configured
+ * through ZE_BASE_URL / ZE_MODEL / ZE_KIMI_TOKEN / ZE_KIMI_CREDENTIALS.
+ * `ze-agent.json` role overrides currently support `kimi/<model>` only; a
+ * provider-neutral credential/model registry is deferred until a provider
+ * other than the shipped endpoint is enabled.
  */
-export function createLiveModelsFromEnv(): { models: Models; model: Model<"anthropic-messages"> } | undefined {
+export interface RoleModelNames {
+	readonly default?: string;
+	readonly main?: string;
+	readonly tree?: string;
+	readonly verify?: string;
+}
+
+export interface LiveRoleModels {
+	readonly models: Models;
+	readonly mainModel: Model<Api>;
+	readonly treeModel: Model<Api>;
+	readonly verifyModel: Model<Api>;
+}
+
+function splitModelName(value: string | undefined, fallback: string): { provider: string; id: string } {
+	const selected = value ?? fallback;
+	const slash = selected.indexOf("/");
+	return slash === -1
+		? { provider: "kimi", id: selected }
+		: { provider: selected.slice(0, slash), id: selected.slice(slash + 1) };
+}
+
+export function createLiveModelsFromEnv(roleModels: RoleModelNames = {}): LiveRoleModels | undefined {
 	const token = loadAccessToken();
 	if (token === undefined) return undefined;
 	const baseUrl = process.env.ZE_BASE_URL ?? process.env.SPIKE_BASE_URL ?? "https://api.kimi.com/coding";
-	const modelId = process.env.ZE_MODEL ?? process.env.SPIKE_MODEL ?? "k3";
-	const model: Model<"anthropic-messages"> = {
-		id: modelId,
-		name: `${modelId} (ze-agent live)`,
-		api: "anthropic-messages",
-		provider: "kimi",
-		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 262_144,
-		maxTokens: 8_192,
+	const fallback = roleModels.default ?? process.env.ZE_MODEL ?? process.env.SPIKE_MODEL ?? "k3";
+	const selected = {
+		main: splitModelName(roleModels.main, fallback),
+		tree: splitModelName(roleModels.tree, fallback),
+		verify: splitModelName(roleModels.verify, fallback),
 	};
+	if (Object.values(selected).some(({ provider }) => provider !== "kimi")) return undefined;
+	const modelById = new Map<string, Model<"anthropic-messages">>();
+	for (const { id } of Object.values(selected)) {
+		if (id === "") return undefined;
+		modelById.set(id, {
+			id,
+			name: `${id} (ze-agent live)`,
+			api: "anthropic-messages",
+			provider: "kimi",
+			baseUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 262_144,
+			maxTokens: 8_192,
+		});
+	}
 	const models = createModels();
 	models.setProvider(
 		createProvider({
@@ -202,11 +246,16 @@ export function createLiveModelsFromEnv(): { models: Models; model: Model<"anthr
 					resolve: async () => ({ auth: { headers: { Authorization: `Bearer ${token}` } }, source: "env" }),
 				},
 			},
-			models: [model],
+			models: [...modelById.values()],
 			api: anthropicMessagesApi(),
 		}),
 	);
-	return { models, model };
+	return {
+		models,
+		mainModel: modelById.get(selected.main.id)!,
+		treeModel: modelById.get(selected.tree.id)!,
+		verifyModel: modelById.get(selected.verify.id)!,
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -220,8 +269,17 @@ export interface ExecuteRunOptions {
 	readonly skills: readonly Skill[];
 	readonly nextLine: () => Promise<string | undefined>;
 	readonly print: (text: string) => void;
+	readonly roleModels?: RoleModelNames;
 	/** Model injection point (tests/offline); defaults to the environment. */
-	readonly live?: { models: Models; model: Model<any> };
+	readonly live?: LiveRoleModels | { models: Models; model: Model<Api> };
+}
+
+function normalizeLiveModels(live: ExecuteRunOptions["live"]): LiveRoleModels | undefined {
+	if (live === undefined) return undefined;
+	if ("model" in live) {
+		return { models: live.models, mainModel: live.model, treeModel: live.model, verifyModel: live.model };
+	}
+	return live;
 }
 
 function renderResult(result: EngineResult, runDir: string): string {
@@ -245,7 +303,7 @@ function renderResult(result: EngineResult, runDir: string): string {
  */
 export async function executeRun(options: ExecuteRunOptions): Promise<EngineResult | undefined> {
 	const { run, scope, budgets, skills, nextLine, print } = options;
-	const live = options.live ?? createLiveModelsFromEnv();
+	const live = normalizeLiveModels(options.live) ?? createLiveModelsFromEnv(options.roleModels);
 	if (live === undefined) {
 		print(
 			"no live model configured — set ZE_KIMI_TOKEN (or ZE_KIMI_CREDENTIALS); " +
@@ -261,7 +319,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		scope,
 		skills,
 		models: live.models,
-		model: live.model,
+		model: live.treeModel,
 		budgets,
 	});
 	const mainAgent = new MainAgent({
@@ -270,16 +328,17 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		scope,
 		skills,
 		models: live.models,
-		model: live.model,
+		model: live.mainModel,
 		budgets,
 	});
 	const ctl = new AbortController();
-	const engine = await Engine.open({
+	let engine: Engine;
+	engine = await Engine.open({
 		store,
 		runner,
 		budgets,
 		scope,
-		onEvent: (event) => print(`  [${event.type}] ${event.message}`),
+		onEvent: (event) => print(renderProgress(event, engine.state, budgets)),
 	});
 
 	const onSigint = () => ctl.abort();
@@ -293,8 +352,24 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			signal: ctl.signal,
 			askUser: (question) => inputConsole.ask(question),
 		});
-		print(renderResult(result, run.runDir));
-		return result;
+		print("terminal phase: verifying evidence and writing the final report…");
+		const terminal = await runTerminalPhase({
+			worktree: run.worktree,
+			runDir: run.runDir,
+			scope,
+			skills,
+			models: live.models,
+			model: live.verifyModel,
+			budgets,
+			forest: engine.state,
+		});
+		print(`terminal verdict: ${terminal.verification.verdict}; writeup: ${terminal.writeupPath}`);
+		const finalResult: EngineResult =
+			terminal.verification.verdict === "remote-verified"
+				? result
+				: { trees: result.trees, end: result.end === "flag" ? "finished" : result.end };
+		print(renderResult(finalResult, run.runDir));
+		return finalResult;
 	} finally {
 		ctl.abort(); // ends the input loop; idempotent after a normal end
 		process.removeListener("SIGINT", onSigint);

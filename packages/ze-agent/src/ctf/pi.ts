@@ -22,10 +22,8 @@
  *                       cwd comes from toolContext.env = NodeExecutionEnv)
  * - Models/Model        createModels() (pi-ai root, models.ts:529) +
  *                       createProvider (models.ts:556) + per-API lazy streams
- *                       (api/anthropic-messages.lazy.ts). coding-agent builds
- *                       its registry the same way in core/model-runtime.ts
- *                       (createModels({credentials, modelsStore}) + builtin
- *                       providers). NOTE: builtinProvider() factories import
+ *                       (api/anthropic-messages.lazy.ts). NOTE:
+ *                       builtinProvider() factories import
  *                       the generated model catalog (providers/data/*.json),
  *                       which is NOT committed; engines without catalog access
  *                       must hand-build Model objects and register a
@@ -101,6 +99,7 @@ export { NodeExecutionEnv } from "@earendil-works/pi-agent-core/node";
 // ---------------------------------------------------------------------------
 
 export type {
+	Api,
 	ApiKeyAuth,
 	AssistantMessage,
 	AuthResult,

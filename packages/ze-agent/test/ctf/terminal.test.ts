@@ -1,0 +1,184 @@
+import { describe, expect, it } from "vitest";
+import {
+	deterministicWriteup,
+	resolveVerification,
+	resolveWriteup,
+	type VerificationResult,
+} from "../../src/ctf/terminal.ts";
+import { DEFAULT_BUDGETS, type Forest } from "../../src/ctf/tree/types.ts";
+
+describe("terminal unresolved report (§8/F5)", () => {
+	it("lists blocked agents, refused ideas, dead reasons, and revivals", () => {
+		const forest: Forest = {
+			runID: "run-test",
+			budgets: DEFAULT_BUDGETS,
+			trees: {
+				"t1/a0": {
+					root: "t1/a0",
+					seedIdea: "t1/r1",
+					dead: false,
+					agents: {
+						"t1/a0": {
+							id: "t1/a0",
+							tree: "t1/a0",
+							lineage: ["t1/a0"],
+							ideaRecord: "t1/r1",
+							children: [],
+							refills: 0,
+							respawns: 2,
+							state: "failed",
+							lastTurnAt: 1,
+						},
+					},
+					records: {
+						"t1/r1": {
+							id: "t1/r1",
+							tree: "t1/a0",
+							lineage: ["t1/a0"],
+							author: "main",
+							kind: "idea",
+							ts: 1,
+							refs: [],
+							payload: {
+								title: "seed",
+								prompt: "seed",
+								fingerprint: "seed",
+								parentStep: "",
+								status: "alive",
+								revival: { by: "user", reason: "new clue", at: 2 },
+							},
+						},
+						"t1/r2": {
+							id: "t1/r2",
+							tree: "t1/a0",
+							lineage: ["t1/a0"],
+							author: "t1/a0",
+							kind: "idea",
+							ts: 2,
+							refs: [],
+							payload: {
+								title: "budget-refused",
+								prompt: "x",
+								fingerprint: "x",
+								parentStep: "seed",
+								status: "alive",
+							},
+						},
+						"t1/r3": {
+							id: "t1/r3",
+							tree: "t1/a0",
+							lineage: ["t1/a0"],
+							author: "t1/a0",
+							kind: "idea",
+							ts: 3,
+							refs: [],
+							payload: {
+								title: "dead-end",
+								prompt: "x",
+								fingerprint: "dead",
+								parentStep: "seed",
+								status: "dead",
+								death: { reason: "blocked", evidence: [], at: 3 },
+							},
+						},
+					},
+				},
+			},
+		};
+		const verification: VerificationResult = {
+			verdict: "unresolved",
+			reason: "no verified flag",
+			evidence: [],
+		};
+		const report = deterministicWriteup(
+			forest,
+			{ target: "lab.local", allowed: [], constraints: ["no brute force"] },
+			verification,
+		);
+		expect(report).toContain("budget-refused");
+		expect(report).toContain("dead-end: blocked");
+		expect(report).toContain("t1/a0: seed");
+		expect(report).toContain("new clue");
+	});
+});
+
+function verifiedForest(): Forest {
+	return {
+		runID: "run-verified",
+		budgets: DEFAULT_BUDGETS,
+		flag: "CTF{remote-proof}",
+		trees: {
+			"t1/a0": {
+				root: "t1/a0",
+				seedIdea: "t1/r1",
+				dead: false,
+				agents: {},
+				records: {
+					"t1/r1": {
+						id: "t1/r1",
+						tree: "t1/a0",
+						lineage: ["t1/a0"],
+						author: "main",
+						kind: "idea",
+						ts: 1,
+						refs: [],
+						payload: { title: "seed", prompt: "seed", fingerprint: "seed", parentStep: "", status: "alive" },
+					},
+					"t1/r2": {
+						id: "t1/r2",
+						tree: "t1/a0",
+						lineage: ["t1/a0"],
+						author: "t1/a0",
+						kind: "observation",
+						ts: 2,
+						refs: [],
+						payload: { source: "remote", summary: "response contained CTF{remote-proof}" },
+					},
+					"t1/r3": {
+						id: "t1/r3",
+						tree: "t1/a0",
+						lineage: ["t1/a0"],
+						author: "t1/a0",
+						kind: "flag",
+						ts: 3,
+						refs: ["t1/r2"],
+						payload: {
+							status: "verified",
+							target: "http://lab.local/flag",
+							command: "curl http://lab.local/flag",
+							candidateFlag: "CTF{remote-proof}",
+							observation: "response contained CTF{remote-proof}",
+						},
+					},
+				},
+			},
+		},
+	};
+}
+
+describe("terminal safety fallbacks", () => {
+	it("falls back to the deterministic gate when the verify session fails", () => {
+		expect(resolveVerification(undefined, verifiedForest())).toMatchObject({
+			verdict: "remote-verified",
+			acceptedFlag: "CTF{remote-proof}",
+		});
+	});
+
+	it("rejects a verify result whose accepted flag does not match", () => {
+		const result = resolveVerification(
+			{ verdict: "remote-verified", acceptedFlag: "CTF{wrong}", reason: "looks good", evidence: [] },
+			verifiedForest(),
+		);
+		expect(result.verdict).toBe("unresolved");
+		expect(result).not.toHaveProperty("acceptedFlag");
+	});
+
+	it("uses the deterministic report when the writeup session returns garbage", () => {
+		expect(resolveWriteup({ markdown: 42 }, "# fallback")).toBe("# fallback");
+		expect(resolveWriteup(undefined, "# fallback")).toBe("# fallback");
+	});
+
+	it("accepts a non-empty structured writeup", () => {
+		expect(resolveWriteup({ markdown: "  # model report  " }, "# fallback")).toBe("# model report");
+	});
+});

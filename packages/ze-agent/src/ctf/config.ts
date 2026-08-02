@@ -136,6 +136,9 @@ export interface ResolveBudgetsOptions {
 
 export interface ResolvedConfig {
 	readonly budgets: Budgets;
+	readonly mainModel?: string;
+	readonly treeModel?: string;
+	readonly verifyModel?: string;
 	/** The full parsed config file (undefined when no file was found/given). */
 	readonly file?: ZeAgentConfig;
 	/** Where `file` came from. */
@@ -210,6 +213,9 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 	if (problems.length > 0) throw new ConfigError(problems);
 	return {
 		budgets: { ...DEFAULT_BUDGETS, ...file?.budgets, ...cli },
+		...(file?.mainModel !== undefined ? { mainModel: file.mainModel } : {}),
+		...(file?.treeModel !== undefined ? { treeModel: file.treeModel } : {}),
+		...(file?.verifyModel !== undefined ? { verifyModel: file.verifyModel } : {}),
 		...(file !== undefined ? { file } : {}),
 		...(file !== undefined && filePath !== undefined ? { filePath } : {}),
 	};

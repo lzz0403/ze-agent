@@ -73,7 +73,18 @@ export interface EngineDeps {
 }
 
 export interface EngineEvent {
-	readonly type: "seeds" | "plant" | "archive" | "wake" | "patrol" | "revive" | "finish" | "error";
+	readonly type:
+		| "seeds"
+		| "plant"
+		| "archive"
+		| "wake"
+		| "patrol"
+		| "revive"
+		| "turn"
+		| "refill"
+		| "flag"
+		| "finish"
+		| "error";
 	readonly message: string;
 }
 
@@ -719,6 +730,7 @@ export class Engine {
 				if (verifiedRemoteFlag(record.payload, observation)) {
 					const flag = String((record.payload as { candidateFlag?: unknown }).candidateFlag);
 					this.forest = { ...this.forest, flag };
+					this.emit("flag", `${record.id} passed the deterministic remote flag gate`);
 					this.halted = true;
 					this.queue.length = 0;
 					void this.deps.runner.shutdownAll();
@@ -741,6 +753,7 @@ export class Engine {
 		};
 		this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
 		await this.persist(next);
+		this.emit("turn", `${agentID} merged ${normalized.records.length} records (${normalized.action})`);
 
 		// schedule spawns only now: the child agents must be visible in
 		// this.forest before their turns execute (schedule → pump runs eagerly)
@@ -813,6 +826,10 @@ export class Engine {
 				tree = { ...tree, agents: { ...tree.agents, [owner.id]: refilled } };
 				this.forest = { ...this.forest, trees: { ...this.forest.trees, [tree.root]: tree } };
 				this.schedule(tree.root, owner.id, "refill");
+				this.emit(
+					"refill",
+					`${owner.id} asked refill ${refilled.refills}/${this.deps.budgets.maxRefillsPerIdea} for ${current}`,
+				);
 				return;
 			}
 			const evidence = this.deathEvidence(tree, current);

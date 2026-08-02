@@ -35,7 +35,7 @@ import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
 import { VERSION } from "../config.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
-import { ConfigError, resolveBudgets } from "./config.ts";
+import { ConfigError, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
 import { discoverUserSkills } from "./skills.ts";
@@ -44,44 +44,12 @@ import type { Budgets } from "./tree/types.ts";
 export const ZE_BANNER = [
 	"┌──────────────────────────────────────────────┐",
 	"│  澤agent — CTF recursive Tree-GoT engine     │",
-	`${`│  ze-agent v${VERSION} · fork of pi coding-agent`.padEnd(47)}│`,
+	`${`│  ze-agent v${VERSION} · dedicated CTF agent`.padEnd(47)}│`,
 	"└──────────────────────────────────────────────┘",
 ].join("\n");
 
 export function printZeBanner(): void {
 	console.log(chalk.bold(ZE_BANNER));
-}
-
-/**
- * True when the invocation belongs to the CTF engine: any engine flag
- * (--target/--scope-file/--budget/--config), or the bare default invocation
- * (no inherited coding-agent command/mode/message), which used to boot the
- * coding REPL and now boots the intake (§13.1).
- */
-export function isCtfInvocation(parsed: Args): boolean {
-	if (
-		parsed.target !== undefined ||
-		parsed.scopeFile !== undefined ||
-		parsed.budget !== undefined ||
-		parsed.config !== undefined
-	) {
-		return true;
-	}
-	return (
-		!parsed.help &&
-		!parsed.version &&
-		!parsed.print &&
-		parsed.listModels === undefined &&
-		parsed.mode === undefined &&
-		parsed.export === undefined &&
-		!parsed.continue &&
-		!parsed.resume &&
-		parsed.session === undefined &&
-		parsed.sessionId === undefined &&
-		parsed.fork === undefined &&
-		parsed.messages.length === 0 &&
-		parsed.fileArgs.length === 0
-	);
 }
 
 // ---------------------------------------------------------------------------
@@ -128,6 +96,7 @@ export interface IntakeResult {
 	readonly budgets?: Budgets;
 	readonly run?: RunInfo;
 	readonly skills?: readonly Skill[];
+	readonly config?: ResolvedConfig;
 	/** Human-readable reason when outcome is "aborted". */
 	readonly reason?: string;
 }
@@ -277,21 +246,20 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 		scope = { target, allowed, constraints };
 
 		// ---- confirm -----------------------------------------------------------
-		let budgets: Budgets;
+		let resolvedConfig: ResolvedConfig;
 		try {
-			budgets = (
-				await resolveBudgets({
-					cliBudgets: options.budgetFlags,
-					configPath: options.configPath,
-					cwd: options.worktree,
-					includeUserConfig: options.includeUserConfig,
-				})
-			).budgets;
+			resolvedConfig = await resolveBudgets({
+				cliBudgets: options.budgetFlags,
+				configPath: options.configPath,
+				cwd: options.worktree,
+				includeUserConfig: options.includeUserConfig,
+			});
 		} catch (error) {
 			if (error instanceof ConfigError) return { outcome: "aborted", reason: error.message };
 			throw error;
 		}
 
+		const budgets = resolvedConfig.budgets;
 		io.print(renderScope(scope, budgets));
 		const confirm = await io.ask("Confirm this scope and start the run? [yes/no/edit, empty aborts]");
 		if (isYes(confirm)) {
@@ -304,7 +272,7 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 				const runID = generateRunID(now(), random);
 				try {
 					const store = await BlackboardStore.createRun(options.worktree, runID, budgets);
-					return { outcome: "run", scope, budgets, run: store.run, skills: skills.skills };
+					return { outcome: "run", scope, budgets, run: store.run, skills: skills.skills, config: resolvedConfig };
 				} catch (error) {
 					// Same-second collision on the run directory: mint a new ID and retry.
 					if (attempt < 3 && error instanceof Error && error.message.includes("already exists")) continue;
@@ -382,7 +350,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 		return;
 	}
 
-	const { run, scope, budgets, skills } = result;
+	const { run, scope, budgets, skills, config } = result;
 	console.log(chalk.green(`\nrun created: ${run!.runDir}`));
 	if (skills && skills.length > 0) {
 		console.log(`  skills: ${skills.length} discovered in your library:`);
@@ -395,6 +363,12 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 			run: run!,
 			scope: scope!,
 			budgets: budgets!,
+			roleModels: {
+				default: parsed.model,
+				main: config?.mainModel,
+				tree: config?.treeModel,
+				verify: config?.verifyModel,
+			},
 			skills: skills ?? [],
 			nextLine: () => io.nextLine(),
 			print: (text) => io.print(text),
