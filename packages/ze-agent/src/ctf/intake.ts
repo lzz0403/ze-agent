@@ -40,7 +40,7 @@ import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
 import { discoverUserSkills } from "./skills.ts";
 import type { Budgets } from "./tree/types.ts";
-import { startWebControlPlane } from "./web/server.ts";
+import { startWebControlPlane, type WebControlPlane } from "./web/server.ts";
 
 export const ZE_BANNER = [
 	"┌──────────────────────────────────────────────┐",
@@ -337,27 +337,37 @@ function createReadlineIo(): IntakeIo & { nextLine(): Promise<string | undefined
 export async function runCtfIntake(parsed: Args): Promise<void> {
 	printZeBanner();
 	const io = createReadlineIo();
-	let webConfig: ResolvedConfig;
-	try {
-		webConfig = await resolveBudgets({
-			cliBudgets: parsed.budget,
-			configPath: parsed.config,
-			cwd: process.cwd(),
+	// The control plane is opt-in (--web / --web-intake / --web-host, with
+	// implications resolved in args.ts): an always-on listener would collide
+	// on the default port when a second ze-agent runs on the same machine.
+	// Budgets are resolved here only when the plane starts (webPort lookup);
+	// runIntake resolves them again for the run itself.
+	let controlPlane: WebControlPlane | undefined;
+	if (parsed.web) {
+		let webConfig: ResolvedConfig;
+		try {
+			webConfig = await resolveBudgets({
+				cliBudgets: parsed.budget,
+				configPath: parsed.config,
+				cwd: process.cwd(),
+			});
+		} catch (error) {
+			io.close();
+			console.error(error instanceof Error ? error.message : String(error));
+			return;
+		}
+		controlPlane = await startWebControlPlane({
+			worktree: process.cwd(),
+			host: parsed.webHost,
+			port: webConfig.webPort,
+			allowRemote: parsed.webHost !== undefined,
+			token: parsed.webToken,
 		});
-	} catch (error) {
-		io.close();
-		console.error(error instanceof Error ? error.message : String(error));
-		return;
+		console.log(
+			chalk.cyan(`web control plane: ${controlPlane.url}${parsed.webIntake ? " (browser intake enabled)" : ""}`),
+		);
 	}
-	const controlPlane = await startWebControlPlane({
-		worktree: process.cwd(),
-		host: parsed.webHost,
-		port: webConfig.webPort,
-		allowRemote: parsed.webHost !== undefined,
-		token: parsed.webToken,
-	});
-	console.log(chalk.cyan(`web control plane: ${controlPlane.url}${parsed.web ? " (browser intake enabled)" : ""}`));
-	const intakeIo = parsed.web ? controlPlane.intake : io;
+	const intakeIo = parsed.webIntake && controlPlane !== undefined ? controlPlane.intake : io;
 	const result = await runIntake(intakeIo, {
 		worktree: process.cwd(),
 		target: parsed.target,
@@ -368,7 +378,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 
 	if (result.outcome === "aborted") {
 		io.close();
-		await controlPlane.close();
+		await controlPlane?.close();
 		console.log(chalk.dim(`\nintake aborted${result.reason ? ` — ${result.reason}` : ""}`));
 		return;
 	}
@@ -399,6 +409,6 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 		});
 	} finally {
 		io.close();
-		await controlPlane.close();
+		await controlPlane?.close();
 	}
 }

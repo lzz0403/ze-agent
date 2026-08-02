@@ -16,23 +16,29 @@ before creating `.ctf/<runID>/`.
 
 ## Web control plane
 
-The embedded control plane starts with the process and binds to
-`127.0.0.1:4317` by default. Open the printed URL to browse runs, watch the
-forest event stream, inspect trees and agent transcripts, browse artifacts,
-revive dead ideas, wake stalled agents, adjust budgets, or abort the run.
-
-Use browser-driven intake when the scope confirmation should happen in the
-web UI:
+The embedded control plane is opt-in (`--web`, or implicitly via
+`--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
 
 ```bash
 npx tsx src/cli.ts --web --target http://127.0.0.1:8080
 ```
 
-Binding outside localhost is intentionally explicit and requires a bearer
-token of at least 16 characters:
+Open the printed URL to browse runs, watch the forest event stream, inspect
+trees and agent transcripts, browse artifacts, revive dead ideas, wake
+stalled agents, adjust budgets, or abort the run.
+
+Use browser-driven intake when the scope confirmation should happen in the
+web UI (implies `--web`):
 
 ```bash
-npx tsx src/cli.ts --web --web-host 0.0.0.0 --web-token <strong-random-token> --target <authorized-target>
+npx tsx src/cli.ts --web-intake --target http://127.0.0.1:8080
+```
+
+Binding outside localhost is intentionally explicit and requires a bearer
+token of at least 16 characters (implies `--web`):
+
+```bash
+npx tsx src/cli.ts --web-host 0.0.0.0 --web-token <strong-random-token> --target <authorized-target>
 ```
 
 ## Configuration

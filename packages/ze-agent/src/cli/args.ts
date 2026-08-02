@@ -7,6 +7,7 @@ export interface Args {
 	readonly config?: string;
 	readonly model?: string;
 	readonly web: boolean;
+	readonly webIntake: boolean;
 	readonly webHost?: string;
 	readonly webToken?: string;
 	readonly help: boolean;
@@ -22,6 +23,7 @@ export function parseArgs(argv: readonly string[]): Args {
 	let help = false;
 	let version = false;
 	let web = false;
+	let webIntake = false;
 	let webHost: string | undefined;
 	let webToken: string | undefined;
 	const budget: string[] = [];
@@ -39,6 +41,10 @@ export function parseArgs(argv: readonly string[]): Args {
 		}
 		if (arg === "--web") {
 			web = true;
+			continue;
+		}
+		if (arg === "--web-intake") {
+			webIntake = true;
 			continue;
 		}
 		if (
@@ -68,10 +74,13 @@ export function parseArgs(argv: readonly string[]): Args {
 		diagnostics.push({ type: "error", message: `unknown option: ${arg}` });
 	}
 
+	// Implications: browser intake and an explicit bind host both need the
+	// control plane running; --web is the master switch.
 	return {
 		help,
 		version,
-		web,
+		web: web || webIntake || webHost !== undefined,
+		webIntake,
 		diagnostics,
 		...(target !== undefined ? { target } : {}),
 		...(scopeFile !== undefined ? { scopeFile } : {}),
@@ -95,9 +104,10 @@ Options:
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json
   --model <provider/model>  Default model for all roles
-  --web                    Drive intake from the browser
-  --web-host <host>        Bind web control plane (default 127.0.0.1)
-  --web-token <token>      Bearer token required for non-localhost binding
+  --web                     Start the web control plane (default 127.0.0.1:4317)
+  --web-intake              Answer intake questions in the browser (implies --web)
+  --web-host <host>         Bind a non-localhost host (implies --web; requires --web-token)
+  --web-token <token>       Bearer token for the control plane
   --help, -h                Show this help
   --version, -v             Show version`);
 }
