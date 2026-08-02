@@ -180,10 +180,15 @@ export class Engine {
 	}
 
 	private pump(): void {
-		while (!this.halted && this.queue.length > 0 && this.running.size < this.deps.budgets.maxConcurrentAgents) {
-			const turn = this.queue[0];
-			if (this.running.has(turn.agentID)) break; // per-agent mutex — its completion re-pumps
-			this.queue.shift();
+		while (!this.halted && this.running.size < this.deps.budgets.maxConcurrentAgents) {
+			// First queued turn whose agent is free. A turn waiting on a running
+			// agent (e.g. a §7 wake queued mid-turn) must not block other agents'
+			// turns — the per-agent mutex still holds because each agent queues at
+			// most one turn, and every completion re-pumps.
+			const index = this.queue.findIndex((turn) => !this.running.has(turn.agentID));
+			if (index === -1) return;
+			const [turn] = this.queue.splice(index, 1);
+			if (turn === undefined) return; // unreachable: index came from findIndex
 			this.queuedAgents.delete(turn.agentID);
 			this.running.add(turn.agentID);
 			void this.executeTurn(turn)

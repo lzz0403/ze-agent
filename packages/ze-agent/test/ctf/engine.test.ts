@@ -13,7 +13,15 @@ import { Engine } from "../../src/ctf/engine.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
-import { createScriptedModels, prose, providerError, type ScriptStep, submit } from "./fakes.ts";
+import {
+	createScriptedModels,
+	fauxAssistantMessage,
+	fauxToolCall,
+	prose,
+	providerError,
+	type ScriptStep,
+	submit,
+} from "./fakes.ts";
 
 const SCOPE: ConfirmedScope = { target: "https://target.htb", allowed: [], constraints: [] };
 const SEED = { title: "Probe the login parameter surface", prompt: "enumerate the login endpoint" };
@@ -255,5 +263,55 @@ describe("flag race (§6, §14.9)", () => {
 		await engine.plantSeed(SEED);
 		const result = await engine.runUntilQuiescent();
 		expect(result.flag).toBeUndefined();
+	});
+});
+
+describe("scheduler concurrency (§7)", () => {
+	it("a turn queued for a running agent never blocks other agents' turns", async () => {
+		const events: string[] = [];
+		const mark =
+			(label: string, step: ScriptStep): ScriptStep =>
+			(ctx) => {
+				events.push(label);
+				return step(ctx);
+			};
+		// a genuinely slow tool call: `sleep` works in Git Bash and PowerShell alike
+		const sleepCall =
+			(seconds: string): ScriptStep =>
+			() =>
+				fauxAssistantMessage(fauxToolCall("bash", { command: `sleep ${seconds}` }, { id: `sleep-${seconds}` }), {
+					stopReason: "toolUse",
+				});
+		const { engine } = await makeEngine(
+			{
+				"t1/a0": [
+					mark("t1-call1", sleepCall("0.5")),
+					mark("t1-call2", submit({ action: "executed" })),
+					mark("t1-call3", exhausted()),
+				],
+				"t2/a0": [sleepCall("0.1"), submit({ action: "executed" })],
+				"t3/a0": [mark("t3-call1", submit({ action: "executed" }))],
+			},
+			{ maxConcurrentAgents: 2 },
+		);
+		await engine.plantSeed(SEED); // t1/a0 starts (sleep 0.5s)
+		await engine.plantSeed({ title: "second surface", prompt: "probe two" }); // t2/a0 starts (sleep 0.1s)
+		await engine.plantSeed({ title: "third surface", prompt: "probe three" }); // t3/a0 queued — pool full
+		// Simulate a §7 refill/wake landing while t1/a0 is still running (the F4
+		// patrol does this). schedule() is engine-private; the test pokes it the
+		// way the patrol will.
+		(engine as unknown as { schedule(tree: string, agentID: string, kind: "refill"): void }).schedule(
+			"t1/a0",
+			"t1/a0",
+			"refill",
+		);
+		await engine.runUntilQuiescent();
+
+		// When t2/a0 finishes (~0.1s), t3's turn must start immediately even though
+		// the queued refill for the still-running t1/a0 sits at the head — with the
+		// old head-of-line break, t3 starved until t1/a0's slow turn (~0.5s) ended.
+		expect(events.indexOf("t3-call1")).toBeGreaterThanOrEqual(0);
+		expect(events.indexOf("t1-call2")).toBeGreaterThanOrEqual(0);
+		expect(events.indexOf("t3-call1")).toBeLessThan(events.indexOf("t1-call2"));
 	});
 });
