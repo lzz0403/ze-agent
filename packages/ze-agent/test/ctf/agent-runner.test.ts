@@ -1,0 +1,237 @@
+/**
+ * agent-runner.test.ts — turn contract, respawn loop, policy hooks, load_skill
+ * (§13.6, §14.4, §14.12–14.15, §18).
+ */
+
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+	AgentRunner,
+	createPolicyHook,
+	createSaveArtifactTool,
+	extractHosts,
+	hostAllowed,
+	scopeMatchers,
+	scopeViolation,
+} from "../../src/ctf/agent-runner.ts";
+import { BlackboardStore } from "../../src/ctf/blackboard.ts";
+import type { ConfirmedScope } from "../../src/ctf/intake.ts";
+import type { TreeAgent } from "../../src/ctf/tree/types.ts";
+import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
+import { createScriptedModels, fauxAssistantMessage, fauxToolCall, prose, providerError, submit } from "./fakes.ts";
+
+const SCOPE: ConfirmedScope = {
+	target: "https://target.htb",
+	allowed: ["10.10.10.0/24", "extra.htb"],
+	constraints: [],
+};
+
+let worktree: string;
+let store: BlackboardStore;
+
+beforeEach(async () => {
+	worktree = await mkdtemp(join(tmpdir(), "ze-f3-runner-"));
+	store = await BlackboardStore.createRun(worktree, "run-f3");
+});
+
+afterEach(async () => {
+	await rm(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+function makeAgent(id = "t1/a0"): TreeAgent {
+	return {
+		id,
+		tree: "t1/a0",
+		lineage: [id],
+		ideaRecord: "t1/r1",
+		children: [],
+		refills: 0,
+		respawns: 0,
+		state: "waiting",
+		lastTurnAt: 0,
+	};
+}
+
+function makeRunner(scripts: Parameters<typeof createScriptedModels>[0], skills = [] as never[]) {
+	const { models, model, calls } = createScriptedModels(scripts);
+	const runner = new AgentRunner({
+		worktree,
+		runDir: store.run.runDir,
+		scope: SCOPE,
+		skills,
+		models,
+		model,
+		budgets: DEFAULT_BUDGETS,
+		systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
+	});
+	return { runner, calls };
+}
+
+describe("runTurn — the §14.12 turn contract", () => {
+	it("captures submit_turn_result details via the hook and ends the turn", async () => {
+		const { runner } = makeRunner({
+			"t1/a0": [submit({ action: "executed", observations: [{ summary: "port 80 open", source: "remote" }] })],
+		});
+		const handle = await runner.handleFor(makeAgent());
+		const outcome = await runner.runTurn(handle, "do the thing");
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.details.action).toBe("executed");
+		expect(outcome.details.observations).toHaveLength(1);
+	});
+
+	it("a turn ending without submit_turn_result is a parse failure (§14.14)", async () => {
+		const { runner } = makeRunner({ "t1/a0": [prose()] });
+		const handle = await runner.handleFor(makeAgent());
+		const outcome = await runner.runTurn(handle, "do the thing");
+		expect(outcome.type).toBe("parseFailure");
+	});
+
+	it("a provider error is an infrastructure failure (§5.5)", async () => {
+		const { runner } = makeRunner({ "t1/a0": [providerError("upstream 500")] });
+		const handle = await runner.handleFor(makeAgent());
+		const outcome = await runner.runTurn(handle, "do the thing");
+		expect(outcome).toMatchObject({ type: "infraFailure", reason: "upstream 500" });
+	});
+});
+
+describe("runAgentTurn — the §14.14 respawn loop", () => {
+	it("retries the same turn in a fresh harness; respawn preserves the turn", async () => {
+		const { runner, calls } = makeRunner({
+			"t1/a0": [prose(), submit({ action: "executed", observations: [{ summary: "ok", source: "tool" }] })],
+		});
+		const agent = makeAgent();
+		const { outcome, respawns } = await runner.runAgentTurn(agent, "do the thing");
+		expect(outcome.type).toBe("records");
+		expect(respawns).toBe(1);
+		expect(calls.get("t1/a0")).toHaveLength(2); // initial + one respawn
+	});
+
+	it("gives up after maxAgentRespawns and reports the last failure", async () => {
+		const { runner } = makeRunner({ "t1/a0": [prose(), prose(), prose()] });
+		const { outcome, respawns } = await runner.runAgentTurn(makeAgent(), "do the thing");
+		expect(outcome.type).toBe("parseFailure");
+		expect(respawns).toBe(DEFAULT_BUDGETS.maxAgentRespawns);
+	});
+});
+
+describe("policy hooks (§13.6, §14.4)", () => {
+	const hook = createPolicyHook(SCOPE);
+	const call = (toolName: string, input: Record<string, unknown>) => hook({ toolName, input });
+
+	it("denies .ctf/ access for bash and file tools", () => {
+		expect(call("bash", { command: "cat .ctf/run-1/forest.json" })).toMatchObject({ block: true });
+		expect(call("bash", { command: "ls /work/x/.ctf/" })).toMatchObject({ block: true });
+		expect(call("read", { path: ".ctf/run-1/trees/t1/a0/blackboard.json" })).toMatchObject({ block: true });
+		expect(call("write", { path: "out/.ctf-hidden" })).toBeUndefined(); // not a .ctf/ segment
+		expect(call("read", { path: "notes/readme.md" })).toBeUndefined();
+	});
+
+	it("blocks out-of-scope commands and allows in-scope ones", () => {
+		expect(call("bash", { command: "curl -s http://evil.com/x" })).toMatchObject({ block: true });
+		expect(call("bash", { command: "curl -s https://target.htb/login" })).toBeUndefined();
+		expect(call("bash", { command: "nmap -sV 10.10.10.55" })).toBeUndefined(); // inside CIDR
+		expect(call("bash", { command: "nmap -sV 10.10.11.55" })).toMatchObject({ block: true });
+		expect(call("bash", { command: "ffuf -u https://sub.extra.htb/FUZZ -w wl.txt" })).toBeUndefined(); // subdomain
+		expect(call("bash", { command: "echo hello world" })).toBeUndefined(); // local command
+	});
+
+	it("blocks the dangerous-command denylist", () => {
+		expect(call("bash", { command: "rm -rf / --no-preserve-root" })).toMatchObject({ block: true });
+		expect(call("bash", { command: ":(){ :|:& };:" })).toMatchObject({ block: true });
+	});
+});
+
+describe("scope parsing", () => {
+	it("extracts URL hosts, IPv4 literals, and bare domains for network tools", () => {
+		expect(extractHosts("curl -s https://user:pw@target.htb:8080/x")).toContain("target.htb");
+		expect(extractHosts("nmap -sV 10.0.0.1 10.0.0.2")).toEqual(["10.0.0.1", "10.0.0.2"]);
+		expect(extractHosts("ffuf -u https://target.htb/FUZZ -w wordlist.txt")).toEqual(["target.htb"]);
+		expect(extractHosts("hydra -l admin -P pass.txt ssh://victim.htb")).toContain("victim.htb");
+		expect(extractHosts("cat wordlist.txt")).toEqual([]); // not a network tool
+		expect(extractHosts("grep -r foo .")).toEqual([]);
+	});
+
+	it("matches hosts against exact/subdomain/CIDR scope", () => {
+		const matchers = scopeMatchers(SCOPE);
+		expect(hostAllowed("target.htb", matchers)).toBe(true);
+		expect(hostAllowed("www.target.htb", matchers)).toBe(true);
+		expect(hostAllowed("10.10.10.1", matchers)).toBe(true);
+		expect(hostAllowed("10.10.11.1", matchers)).toBe(false);
+		expect(hostAllowed("other.htb", matchers)).toBe(false);
+		expect(scopeViolation("curl https://target.htb", SCOPE)).toBeUndefined();
+		expect(scopeViolation("curl https://other.htb", SCOPE)).toContain("out-of-scope");
+	});
+});
+
+describe("save_artifact (§13.6)", () => {
+	it("writes into the run directory categories and rejects escapes (§14.24)", async () => {
+		const tool = createSaveArtifactTool();
+		const ctx = {
+			env: null,
+			agentID: "t1/a0",
+			lineage: ["t1/a0"],
+			runDir: store.run.runDir,
+			scope: SCOPE,
+			skills: [],
+		} as never;
+		const result = await tool.execute(
+			"c1",
+			{ category: "exploit", relpath: "poc.py", content: "print(1)" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(result.details.path).toContain("exploit");
+		const { readFile } = await import("node:fs/promises");
+		expect(await readFile(join(store.run.runDir, "exploit", "poc.py"), "utf8")).toBe("print(1)");
+		await expect(
+			tool.execute(
+				"c2",
+				{ category: "exploit", relpath: "../../escape.py", content: "x" },
+				undefined,
+				undefined,
+				ctx,
+			),
+		).rejects.toThrow("escapes");
+	});
+});
+
+describe("load_skill (§13.7)", () => {
+	it("returns the requested user skill body and leaves other skills unloaded", async () => {
+		const skills = [
+			{
+				name: "web-sqli",
+				description: "sqli",
+				content: "SQLI BODY CHECKLIST",
+				filePath: "/skills/web-sqli/SKILL.md",
+			},
+			{ name: "ad-kerb", description: "kerb", content: "KERB BODY", filePath: "/skills/ad-kerb/SKILL.md" },
+		] as never[];
+		const { runner } = makeRunner(
+			{
+				"t1/a0": [
+					() =>
+						fauxAssistantMessage(fauxToolCall("load_skill", { name: "web-sqli" }, { id: "call-1" }), {
+							stopReason: "toolUse",
+						}),
+					(ctx) => {
+						const sawBody = JSON.stringify(ctx.messages).includes("SQLI BODY CHECKLIST");
+						const sawOther = JSON.stringify(ctx.messages).includes("KERB BODY");
+						return submit({
+							action: "executed",
+							observations: [{ summary: `skill-ok=${sawBody} other=${sawOther}`, source: "tool" }],
+						})(ctx);
+					},
+				],
+			},
+			skills,
+		);
+		const { outcome } = await runner.runAgentTurn(makeAgent(), "load your sqli skill");
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.details.observations?.[0]?.summary).toBe("skill-ok=true other=false");
+	});
+});

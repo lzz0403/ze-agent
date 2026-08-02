@@ -1,0 +1,121 @@
+/**
+ * output.test.ts — untrusted turn-output normalization (§14.12, §18).
+ */
+
+import { describe, expect, it } from "vitest";
+import { isSchemaValid, type NormalizeContext, normalizeTurnOutput } from "../../src/ctf/output.ts";
+import { normalizeIdeaKey } from "../../src/ctf/tree/fingerprint.ts";
+import { makeTree } from "./tree/helpers.ts";
+
+function ctx(overrides: Partial<NormalizeContext> = {}): NormalizeContext {
+	return { tree: makeTree(), author: "t1/a1", lineage: ["t1/a0", "t1/a1"], now: 5000, ...overrides };
+}
+
+describe("normalizeTurnOutput (§14.12, §17)", () => {
+	it("rejects malformed entries without dropping valid ones", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "executed",
+				observations: [
+					{ summary: "port 80 open", source: "remote", target: "https://target.htb" },
+					{ summary: "", source: "remote" }, // empty summary → rejected
+					{ summary: "bad source", source: "mars" }, // bad enum → rejected
+				],
+				claims: [
+					{ statement: "Apache 2.4", status: "supported", evidence: ["t1/r1"] },
+					{ status: "proposed" }, // missing statement → rejected
+				],
+			},
+			ctx(),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.records).toHaveLength(2);
+		expect(result.rejected).toHaveLength(3);
+		expect(result.records[0].kind).toBe("observation");
+		expect(result.records[1].kind).toBe("claim");
+		expect(result.records[1].refs).toEqual(["t1/r1"]);
+		// IDs allocate after the tree's existing records (t1/r1..r3)
+		expect(result.records.map((r) => r.id)).toEqual(["t1/r4", "t1/r5"]);
+	});
+
+	it("rejects whole-turn contract violations (§14.14 parse failure)", () => {
+		expect(normalizeTurnOutput("not an object", ctx()).ok).toBe(false);
+		expect(normalizeTurnOutput({ action: "danced" }, ctx()).ok).toBe(false);
+		expect(normalizeTurnOutput({ action: "decomposed", ideas: [{ title: "x" }] }, ctx()).ok).toBe(false);
+		expect(normalizeTurnOutput({ action: "exhausted" }, ctx()).ok).toBe(false);
+		expect(normalizeTurnOutput({ action: "exhausted", exhaustion: { blockedAt: "waf" } }, ctx()).ok).toBe(false);
+		expect(normalizeTurnOutput({ action: "flag" }, ctx()).ok).toBe(false);
+	});
+
+	it("computes idea fingerprints orchestrator-side — the agent never supplies them", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "decomposed",
+				ideas: [
+					{
+						title: "Error-Based Injection",
+						prompt: "probe with '",
+						parentStep: "Probe the login parameter surface",
+					},
+				],
+			},
+			ctx(),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.records).toHaveLength(1);
+		const payload = result.records[0].payload as { fingerprint: string; status: string; parentStep: string };
+		expect(payload.fingerprint).toBe(normalizeIdeaKey("Error-Based Injection" + "probe with '"));
+		expect(payload.status).toBe("alive");
+	});
+
+	it("a valid exhaustion carries all four §5.1 fields", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "exhausted",
+				exhaustion: {
+					blockedAt: "WAF",
+					progress: "confirmed reachable",
+					missing: "transport evasion",
+					tried: [{ idea: "encoding", result: "blocked" }],
+				},
+			},
+			ctx(),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.records[0].kind).toBe("exhaustion");
+		expect(result.records[0].payload).toMatchObject({ blockedAt: "WAF", missing: "transport evasion" });
+	});
+
+	it("flag action builds the flag record plus the matching remote observation (§6)", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "flag",
+				remoteExploit: {
+					status: "verified",
+					target: "https://target.htb",
+					command: "curl https://target.htb/admin",
+					candidateFlag: "flag{real}",
+					observation: "server answered flag{real}",
+				},
+			},
+			ctx(),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		const [observation, flag] = result.records;
+		expect(observation.kind).toBe("observation");
+		expect(observation.payload).toMatchObject({ source: "remote", summary: "server answered flag{real}" });
+		expect(flag.kind).toBe("flag");
+		expect(flag.refs).toEqual([observation.id]);
+		expect(flag.payload).toMatchObject({ status: "verified", candidateFlag: "flag{real}" });
+	});
+
+	it("isSchemaValid agrees with the TypeBox contract", () => {
+		expect(isSchemaValid({ action: "executed" })).toBe(true);
+		expect(isSchemaValid({ action: "nope" })).toBe(false);
+		expect(isSchemaValid({ action: "exhausted", exhaustion: { blockedAt: 1 } })).toBe(false);
+	});
+});

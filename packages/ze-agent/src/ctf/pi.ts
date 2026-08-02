@@ -114,7 +114,17 @@ export type {
 	TextContent,
 	Usage,
 } from "@earendil-works/pi-ai";
-export { createModels, createProvider } from "@earendil-works/pi-ai";
+// Event streams for hand-rolled local providers (scripted models in tests).
+// Offline scripted models for engine tests (the repo's own harness-test recipe,
+// packages/ai/src/providers/faux.ts): queue AssistantMessage steps per provider.
+export {
+	createAssistantMessageEventStream,
+	createModels,
+	createProvider,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+} from "@earendil-works/pi-ai";
 // Wire protocol for Anthropic-compatible endpoints (lazy — no catalog data
 // import, works without the generated providers/data/*.json files).
 export { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";

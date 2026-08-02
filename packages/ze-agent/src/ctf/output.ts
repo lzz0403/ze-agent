@@ -1,0 +1,359 @@
+/**
+ * output.ts — validation and normalization of untrusted turn output (§14.12,
+ * §17, §4.1).
+ *
+ * The `submit_turn_result` tool's TypeBox schema IS the turn contract
+ * (§14.12): one call per turn carrying `action` plus the record collections.
+ * Everything an agent submits is untrusted data: `normalizeTurnOutput`
+ * validates field by field, builds well-formed §4.2 records (orchestrator-
+ * allocated IDs, orchestrator-computed fingerprints — never the agent's),
+ * and rejects malformed entries WITHOUT dropping valid ones.
+ *
+ * Action payload requirements (a turn that misses its own contract is a
+ * whole-turn parse failure, §14.14):
+ *  - "executed":   nothing mandatory (observations/claims may be empty)
+ *  - "decomposed": at least one valid idea
+ *  - "exhausted":  a valid four-field exhaustion payload (§5.1)
+ *  - "flag":       a valid remoteExploit payload (§6)
+ *
+ * merge.ts re-validates everything against the tree (lineage, forward-only,
+ * dedup) — this module's job is shape, not protocol.
+ */
+
+import { type Static, Type, Value } from "./pi.ts";
+import { normalizeIdeaKey } from "./tree/fingerprint.ts";
+import { parseRecordId, recordId } from "./tree/ids.ts";
+import type { BlackboardRecord, Tree } from "./tree/types.ts";
+
+// ---------------------------------------------------------------------------
+// The §14.12 turn contract (submit_turn_result parameters)
+// ---------------------------------------------------------------------------
+
+export const TurnActionSchema = Type.Union([
+	Type.Literal("executed"),
+	Type.Literal("decomposed"),
+	Type.Literal("exhausted"),
+	Type.Literal("flag"),
+]);
+
+export const ObservationInputSchema = Type.Object({
+	summary: Type.String(),
+	source: Type.Union([Type.Literal("local"), Type.Literal("remote"), Type.Literal("artifact"), Type.Literal("tool")]),
+	target: Type.Optional(Type.String()),
+});
+
+export const ClaimInputSchema = Type.Object({
+	statement: Type.String(),
+	status: Type.Union([
+		Type.Literal("proposed"),
+		Type.Literal("supported"),
+		Type.Literal("verified"),
+		Type.Literal("refuted"),
+	]),
+	evidence: Type.Optional(Type.Array(Type.String())),
+	assumptions: Type.Optional(Type.Array(Type.String())),
+});
+
+export const IdeaInputSchema = Type.Object({
+	title: Type.String(),
+	prompt: Type.String(),
+	parentStep: Type.String(),
+});
+
+export const ExhaustionInputSchema = Type.Object({
+	blockedAt: Type.String(),
+	progress: Type.String(),
+	missing: Type.String(),
+	tried: Type.Array(Type.Object({ idea: Type.String(), result: Type.String() })),
+});
+
+export const RemoteExploitInputSchema = Type.Object({
+	status: Type.Union([Type.Literal("verified"), Type.Literal("local-only"), Type.Literal("failed")]),
+	target: Type.String(),
+	command: Type.String(),
+	candidateFlag: Type.String(),
+	observation: Type.String(),
+});
+
+export const SubmitTurnResultSchema = Type.Object({
+	action: TurnActionSchema,
+	observations: Type.Optional(Type.Array(ObservationInputSchema)),
+	claims: Type.Optional(Type.Array(ClaimInputSchema)),
+	ideas: Type.Optional(Type.Array(IdeaInputSchema)),
+	exhaustion: Type.Optional(ExhaustionInputSchema),
+	remoteExploit: Type.Optional(RemoteExploitInputSchema),
+});
+
+export type TurnAction = Static<typeof TurnActionSchema>;
+export type SubmitTurnResultInput = Static<typeof SubmitTurnResultSchema>;
+
+// ---------------------------------------------------------------------------
+// Normalization
+// ---------------------------------------------------------------------------
+
+export interface RejectedEntry {
+	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "remoteExploit";
+	readonly index: number;
+	readonly reason: string;
+}
+
+export interface NormalizeContext {
+	/** The tree the records will be merged into (for ID allocation). */
+	readonly tree: Tree;
+	/** The authoring agent. */
+	readonly author: string;
+	/** The author's full lineage (root first, self last). */
+	readonly lineage: readonly string[];
+	/** Base timestamp; records get now, now+1, ... in collection order. */
+	readonly now: number;
+}
+
+export type NormalizedTurn =
+	| {
+			readonly ok: true;
+			readonly action: TurnAction;
+			readonly records: readonly BlackboardRecord[];
+			readonly rejected: readonly RejectedEntry[];
+	  }
+	| { readonly ok: false; readonly reason: string; readonly rejected: readonly RejectedEntry[] };
+
+function nonEmpty(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function stringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+/** Next record sequence for a tree (records are t<treeSeq>/r<n>, n from 1). */
+function nextRecordSeq(tree: Tree): number {
+	let max = 0;
+	for (const id of Object.keys(tree.records)) {
+		const seq = parseRecordId(id)?.recordSeq;
+		if (seq !== undefined && seq > max) max = seq;
+	}
+	return max + 1;
+}
+
+/**
+ * Validate raw `submit_turn_result` details and build the record collections.
+ * Never throws — untrusted input yields `ok: false` or per-entry rejections.
+ */
+export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): NormalizedTurn {
+	const rejected: RejectedEntry[] = [];
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		return { ok: false, reason: "turn output is not an object", rejected };
+	}
+	const input = raw as Record<string, unknown>;
+	const action = input.action;
+	if (action !== "executed" && action !== "decomposed" && action !== "exhausted" && action !== "flag") {
+		return { ok: false, reason: `unknown action ${JSON.stringify(action)}`, rejected };
+	}
+
+	// record IDs share the tree's t<seq> prefix (§10); the seed idea always parses.
+	const parsedTreeSeq = parseRecordId(ctx.tree.seedIdea)?.treeSeq;
+	if (parsedTreeSeq === undefined) {
+		return { ok: false, reason: `cannot derive tree sequence from seed idea id "${ctx.tree.seedIdea}"`, rejected };
+	}
+	const treeSeq: number = parsedTreeSeq;
+	let nextSeq = nextRecordSeq(ctx.tree);
+	let nextTs = ctx.now;
+	const records: BlackboardRecord[] = [];
+
+	function makeRecord(
+		kind: BlackboardRecord["kind"],
+		payload: Record<string, unknown>,
+		refs: readonly string[] = [],
+	): BlackboardRecord {
+		return {
+			id: recordId(treeSeq, nextSeq++),
+			tree: ctx.tree.root,
+			lineage: ctx.lineage,
+			author: ctx.author,
+			kind,
+			ts: nextTs++,
+			refs,
+			payload,
+		};
+	}
+
+	// -- observations ----------------------------------------------------------
+	if (input.observations !== undefined) {
+		if (!Array.isArray(input.observations)) {
+			rejected.push({ collection: "observations", index: -1, reason: "observations is not an array" });
+		} else {
+			input.observations.forEach((entry, index) => {
+				const obs = entry as Record<string, unknown>;
+				if (typeof entry !== "object" || entry === null || !nonEmpty(obs.summary)) {
+					rejected.push({ collection: "observations", index, reason: "observation missing summary" });
+					return;
+				}
+				if (!["local", "remote", "artifact", "tool"].includes(obs.source as string)) {
+					rejected.push({ collection: "observations", index, reason: `bad source ${JSON.stringify(obs.source)}` });
+					return;
+				}
+				const payload: Record<string, unknown> = { summary: obs.summary, source: obs.source };
+				if (nonEmpty(obs.target)) payload.target = obs.target;
+				records.push(makeRecord("observation", payload));
+			});
+		}
+	}
+
+	// -- claims ----------------------------------------------------------------
+	if (input.claims !== undefined) {
+		if (!Array.isArray(input.claims)) {
+			rejected.push({ collection: "claims", index: -1, reason: "claims is not an array" });
+		} else {
+			input.claims.forEach((entry, index) => {
+				const claim = entry as Record<string, unknown>;
+				if (typeof entry !== "object" || entry === null || !nonEmpty(claim.statement)) {
+					rejected.push({ collection: "claims", index, reason: "claim missing statement" });
+					return;
+				}
+				if (!["proposed", "supported", "verified", "refuted"].includes(claim.status as string)) {
+					rejected.push({ collection: "claims", index, reason: `bad status ${JSON.stringify(claim.status)}` });
+					return;
+				}
+				if (claim.evidence !== undefined && !stringArray(claim.evidence)) {
+					rejected.push({ collection: "claims", index, reason: "evidence must be a string array" });
+					return;
+				}
+				if (claim.assumptions !== undefined && !stringArray(claim.assumptions)) {
+					rejected.push({ collection: "claims", index, reason: "assumptions must be a string array" });
+					return;
+				}
+				const payload: Record<string, unknown> = { statement: claim.statement, status: claim.status };
+				if (claim.assumptions) payload.assumptions = claim.assumptions;
+				records.push(makeRecord("claim", payload, (claim.evidence as string[] | undefined) ?? []));
+			});
+		}
+	}
+
+	// -- ideas (fingerprint is computed HERE, never trusted from the agent) ----
+	const validIdeaCount = { count: 0 };
+	if (input.ideas !== undefined) {
+		if (!Array.isArray(input.ideas)) {
+			rejected.push({ collection: "ideas", index: -1, reason: "ideas is not an array" });
+		} else {
+			input.ideas.forEach((entry, index) => {
+				const idea = entry as Record<string, unknown>;
+				if (
+					typeof entry !== "object" ||
+					entry === null ||
+					!nonEmpty(idea.title) ||
+					!nonEmpty(idea.prompt) ||
+					!nonEmpty(idea.parentStep)
+				) {
+					rejected.push({
+						collection: "ideas",
+						index,
+						reason: "idea needs non-empty title, prompt and parentStep",
+					});
+					return;
+				}
+				validIdeaCount.count++;
+				records.push(
+					makeRecord("idea", {
+						title: idea.title,
+						prompt: idea.prompt,
+						parentStep: idea.parentStep,
+						fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
+						status: "alive",
+					}),
+				);
+			});
+		}
+	}
+
+	// -- exhaustion (§5.1: all four fields mandatory) --------------------------
+	let exhaustionValid = false;
+	if (input.exhaustion !== undefined) {
+		const ex = input.exhaustion as Record<string, unknown>;
+		const fieldsOk =
+			typeof input.exhaustion === "object" &&
+			input.exhaustion !== null &&
+			nonEmpty(ex.blockedAt) &&
+			nonEmpty(ex.progress) &&
+			nonEmpty(ex.missing);
+		const triedOk =
+			Array.isArray(ex?.tried) &&
+			(ex.tried as unknown[]).every(
+				(t) =>
+					typeof t === "object" &&
+					t !== null &&
+					nonEmpty((t as Record<string, unknown>).idea) &&
+					typeof (t as Record<string, unknown>).result === "string",
+			);
+		if (!fieldsOk || !triedOk) {
+			rejected.push({ collection: "exhaustion", index: 0, reason: "exhaustion missing mandatory fields (§5.1)" });
+		} else {
+			exhaustionValid = true;
+			records.push(
+				makeRecord("exhaustion", {
+					blockedAt: ex.blockedAt,
+					progress: ex.progress,
+					missing: ex.missing,
+					tried: (ex.tried as { idea: string; result: string }[]).map((t) => ({ idea: t.idea, result: t.result })),
+				}),
+			);
+		}
+	}
+
+	// -- remoteExploit (§6) ----------------------------------------------------
+	let exploitValid = false;
+	if (input.remoteExploit !== undefined) {
+		const rx = input.remoteExploit as Record<string, unknown>;
+		const okShape =
+			typeof input.remoteExploit === "object" &&
+			input.remoteExploit !== null &&
+			["verified", "local-only", "failed"].includes(rx.status as string) &&
+			nonEmpty(rx.target) &&
+			nonEmpty(rx.command) &&
+			nonEmpty(rx.candidateFlag) &&
+			nonEmpty(rx.observation);
+		if (!okShape) {
+			rejected.push({ collection: "remoteExploit", index: 0, reason: "remoteExploit missing proof fields (§6)" });
+		} else {
+			exploitValid = true;
+			// §6: the flag record plus the matching remote observation carrying the
+			// same flag; the flag record references it for verifiedRemoteFlag.
+			const observation = makeRecord("observation", {
+				summary: rx.observation,
+				source: "remote",
+				target: rx.target,
+			});
+			records.push(observation);
+			records.push(
+				makeRecord(
+					"flag",
+					{
+						status: rx.status,
+						target: rx.target,
+						command: rx.command,
+						candidateFlag: rx.candidateFlag,
+						observation: rx.observation,
+					},
+					[observation.id],
+				),
+			);
+		}
+	}
+
+	// -- action payload requirements -------------------------------------------
+	if (action === "decomposed" && validIdeaCount.count === 0) {
+		return { ok: false, reason: 'action "decomposed" without a single valid idea', rejected };
+	}
+	if (action === "exhausted" && !exhaustionValid) {
+		return { ok: false, reason: 'action "exhausted" without a valid four-field exhaustion payload (§5.1)', rejected };
+	}
+	if (action === "flag" && !exploitValid) {
+		return { ok: false, reason: 'action "flag" without a valid remoteExploit payload (§6)', rejected };
+	}
+	return { ok: true, action, records, rejected };
+}
+
+/** TypeBox-level check of the raw tool details (defense in depth; the
+ * normalizer above is the real gate). */
+export function isSchemaValid(raw: unknown): boolean {
+	return Value.Check(SubmitTurnResultSchema, raw);
+}

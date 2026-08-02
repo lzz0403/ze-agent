@@ -1,0 +1,44 @@
+# Derived attack image for ze-agent (architecture doc §13.6, §17).
+#
+# The environment IS the toolchain: tree agents invoke security tools through
+# the harness `bash` tool inside this image. The toolchain lives entirely in
+# the base image (muteki-worker: nmap, ffuf, gobuster, sqlmap, nikto, hydra,
+# john/hashcat, pwntools, impacket, gdb, binwalk, msfconsole, …, node 24);
+# toolchain upgrades are base-image pulls.
+#
+# Build (dist must exist — run `npm run build` in packages/ze-agent first):
+#   docker build -t ze-agent-attack -f packages/ze-agent/Dockerfile.attack packages/ze-agent
+# Run against a live target, mounting only the workspace (§17):
+#   docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
+#     -v "$PWD:/workspace" -w /workspace ze-agent-attack \
+#     ze-agent --target https://target.htb
+# The two cap-adds are required: Kali's nmap carries
+# cap_net_bind_service,cap_net_admin,cap_net_raw=eip and fails to exec
+# without NET_ADMIN in the bounding set (no --privileged needed).
+
+FROM muteki-worker:latest
+
+# ze-agent, installed globally from the repo build. Most runtime deps resolve
+# from npm, but pi-client/pi-protocol/pi-tui are unpublished (404) — the repo
+# packs ALL FIVE workspace deps into attack-deps/*.tgz (uniform set) via
+#   sh packages/ze-agent/scripts/pack-attack-deps.sh
+# and `overrides` pins them so transitive deps resolve to the tarballs too.
+# F5 replaces this with the compiled single binary (build:binary).
+COPY dist/ /opt/ze-agent/dist/
+COPY package.json /opt/ze-agent/package.json
+COPY attack-deps/ /opt/ze-agent/attack-deps/
+RUN cd /opt/ze-agent && \
+	for pkg in agent-core ai client protocol tui; do \
+		tgz="file:attack-deps/earendil-works-pi-$pkg-0.83.0.tgz"; \
+		npm pkg set "dependencies.@earendil-works/pi-$pkg=$tgz" "overrides.@earendil-works/pi-$pkg=\$@earendil-works/pi-$pkg"; \
+	done && \
+	npm install --omit=dev --ignore-scripts --no-audit --no-fund && npm install -g .
+
+# The base image's own `runtime-agent` entrypoint reverse-connects to its
+# control plane and must be replaced, not reused (§13.6). It is CLEARED here:
+# the F6 web control plane will own the final process model, so the
+# entrypoint stays empty and the command merely defaults to the ze-agent CLI.
+ENTRYPOINT []
+CMD ["ze-agent"]
+
+WORKDIR /workspace

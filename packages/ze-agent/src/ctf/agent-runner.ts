@@ -1,0 +1,527 @@
+/**
+ * agent-runner.ts — tree-agent lifecycle (§13.2, §13.6, §14.1, §14.12–14.15).
+ *
+ * One persistent AgentHarness per tree agent (§14.1): session on a JsonlStore
+ * under `trees/<root>/sessions/`, base tools + the engine custom tools
+ * (`submit_turn_result`, `load_skill`, `save_artifact`), `tool_call` policy
+ * hooks, `streamOptions.timeoutMs` from budgets. `runTurn` executes one turn
+ * and returns a typed `TurnOutcome`; `runAgentTurn` wraps it with the §14.14
+ * respawn loop and the §14.15 timeout backstop.
+ *
+ * Session layout note: the JsonlStore controls file names, so sessions land
+ * at `trees/<root>/sessions/<encoded-cwd>/<timestamp>_<id>.jsonl` rather than
+ * the doc's literal `<agentID>.jsonl` (§12.1) — still under the tree's
+ * sessions/ directory, still durable (§14.10).
+ */
+
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { ConfirmedScope } from "./intake.ts";
+import { type SubmitTurnResultInput, SubmitTurnResultSchema } from "./output.ts";
+import {
+	AgentHarness,
+	type AgentHarnessStreamOptions,
+	type AgentHarnessTool,
+	createBashTool,
+	createEditTool,
+	createJsonlSessionStore,
+	createReadTool,
+	createSessionRepository,
+	createWriteTool,
+	type Model,
+	type Models,
+	NodeExecutionEnv,
+	type Skill,
+	type TSchema,
+	Type,
+	type Usage,
+} from "./pi.ts";
+import { treeAgentSystemPrompt } from "./prompts.ts";
+import { safeArtifactPath } from "./tree/paths.ts";
+import type { Budgets, TreeAgent } from "./tree/types.ts";
+
+// ---------------------------------------------------------------------------
+// toolContext shared by every engine tool (§13.6)
+// ---------------------------------------------------------------------------
+
+export interface RunnerToolContext {
+	readonly env: NodeExecutionEnv;
+	readonly agentID: string;
+	readonly lineage: readonly string[];
+	readonly runDir: string;
+	readonly scope: ConfirmedScope;
+	readonly skills: readonly Skill[];
+}
+
+// ---------------------------------------------------------------------------
+// Engine custom tools
+// ---------------------------------------------------------------------------
+
+type CtfTool<TParameters extends TSchema, TDetails> = AgentHarnessTool<RunnerToolContext, TParameters, TDetails>;
+
+/** The §14.12 turn-output contract: one terminating call per turn. */
+export function createSubmitTurnResultTool(): CtfTool<typeof SubmitTurnResultSchema, SubmitTurnResultInput> {
+	return {
+		name: "submit_turn_result",
+		label: "Submit turn result",
+		description:
+			"End the turn by submitting its structured result. Call exactly once per turn, after all work is done. " +
+			"action=executed (observations/claims), decomposed (forward-only next-step ideas), " +
+			"exhausted (four-field report), flag (remoteExploit proof).",
+		parameters: SubmitTurnResultSchema,
+		execute: async (_toolCallId, params) => ({
+			content: [{ type: "text" as const, text: "turn result recorded" }],
+			details: params,
+		}),
+	};
+}
+
+const LoadSkillSchema = Type.Object({ name: Type.String({ description: "Skill name from the system prompt index" }) });
+
+/** §13.7: pull one skill body on demand — unloaded skills cost no context. */
+export function createLoadSkillTool(): CtfTool<typeof LoadSkillSchema, { name: string; found: boolean }> {
+	return {
+		name: "load_skill",
+		label: "Load skill",
+		description:
+			"Load the full body of one skill from your library by name (see the skill index in your system prompt).",
+		parameters: LoadSkillSchema,
+		execute: async (_toolCallId, params, _signal, _onUpdate, context) => {
+			const skill = context.skills.find((entry) => entry.name === params.name);
+			if (!skill) {
+				const available = context.skills.map((entry) => entry.name).join(", ") || "(none)";
+				throw new Error(`no skill named "${params.name}" — available: ${available}`);
+			}
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: `<skill name="${skill.name}" location="${skill.filePath}">\n${skill.content}\n</skill>`,
+					},
+				],
+				details: { name: skill.name, found: true },
+			};
+		},
+	};
+}
+
+const ARTIFACT_CATEGORIES = ["exploit", "mirror", "source", "local-lab"] as const;
+const SaveArtifactSchema = Type.Object({
+	category: Type.Union([
+		Type.Literal("exploit"),
+		Type.Literal("mirror"),
+		Type.Literal("source"),
+		Type.Literal("local-lab"),
+	]),
+	relpath: Type.String({ description: "Path inside the category directory" }),
+	content: Type.String(),
+});
+
+/** §13.6 (optional): write into the run directory's artifact categories. */
+export function createSaveArtifactTool(): CtfTool<typeof SaveArtifactSchema, { path: string }> {
+	return {
+		name: "save_artifact",
+		label: "Save artifact",
+		description: `Save a file into the run directory under one of: ${ARTIFACT_CATEGORIES.join(", ")}.`,
+		parameters: SaveArtifactSchema,
+		execute: async (_toolCallId, params, _signal, _onUpdate, context) => {
+			const path = safeArtifactPath(join(context.runDir, params.category), params.relpath);
+			await mkdir(dirname(path), { recursive: true });
+			await writeFile(path, params.content, "utf8");
+			return {
+				content: [{ type: "text" as const, text: `artifact saved: ${path}` }],
+				details: { path },
+			};
+		},
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Policy hooks (§13.6, §14.4, §17)
+// ---------------------------------------------------------------------------
+
+const CTF_PATH_PATTERN = /(^|[\s/\\"'`])\.ctf([/\\]|$)/;
+
+type ScopeMatcher = { kind: "host"; host: string } | { kind: "cidr"; base: number; mask: number };
+
+function ipv4ToInt(ip: string): number | undefined {
+	const parts = ip.split(".");
+	if (parts.length !== 4) return undefined;
+	let value = 0;
+	for (const part of parts) {
+		const n = Number(part);
+		if (!Number.isInteger(n) || n < 0 || n > 255 || String(n) !== part) return undefined;
+		value = value * 256 + n;
+	}
+	return value >>> 0;
+}
+
+/** Compile the confirmed scope into host/CIDR matchers (target included). */
+export function scopeMatchers(scope: ConfirmedScope): ScopeMatcher[] {
+	const entries = [scope.target, ...scope.allowed];
+	const matchers: ScopeMatcher[] = [];
+	for (const raw of entries) {
+		const entry = raw.trim().toLowerCase().replace(/\.$/, "");
+		if (entry === "") continue;
+		const cidr = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/.exec(entry);
+		if (cidr) {
+			const base = ipv4ToInt(cidr[1]);
+			const bits = Number(cidr[2]);
+			if (base !== undefined && bits >= 0 && bits <= 32) {
+				const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+				matchers.push({ kind: "cidr", base: base & mask, mask });
+			}
+			continue;
+		}
+		let host = entry;
+		try {
+			host = new URL(entry.includes("://") ? entry : `http://${entry}`).hostname.toLowerCase();
+		} catch {
+			// not URL-shaped — keep the raw entry as a host literal
+		}
+		if (host) matchers.push({ kind: "host", host });
+	}
+	return matchers;
+}
+
+export function hostAllowed(host: string, matchers: readonly ScopeMatcher[]): boolean {
+	const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+	const ip = ipv4ToInt(normalized);
+	for (const matcher of matchers) {
+		if (matcher.kind === "host") {
+			if (normalized === matcher.host || normalized.endsWith(`.${matcher.host}`)) return true;
+		} else if (ip !== undefined) {
+			if ((ip & matcher.mask) === matcher.base) return true;
+		}
+	}
+	return false;
+}
+
+const NETWORK_TOOLS = new Set([
+	"nmap",
+	"ffuf",
+	"gobuster",
+	"dirb",
+	"dirsearch",
+	"nikto",
+	"hydra",
+	"sqlmap",
+	"curl",
+	"wget",
+	"nc",
+	"ncat",
+	"whatweb",
+	"wpscan",
+	"dig",
+	"host",
+	"nslookup",
+	"ping",
+	"smbclient",
+	"enum4linux",
+	"wfuzz",
+	"feroxbuster",
+	"masscan",
+	"rustscan",
+	"telnet",
+	"ssh",
+	"ftp",
+]);
+
+const FILE_EXTENSIONS = new Set([
+	"txt",
+	"json",
+	"md",
+	"py",
+	"sh",
+	"xml",
+	"html",
+	"htm",
+	"gz",
+	"zip",
+	"tar",
+	"tgz",
+	"png",
+	"jpg",
+	"jpeg",
+	"pdf",
+	"csv",
+	"log",
+	"out",
+	"lst",
+	"php",
+	"asp",
+	"aspx",
+	"js",
+	"css",
+]);
+
+/**
+ * Host literals parsed out of a bash command: URL hosts, IPv4 literals
+ * always; bare domain-looking tokens only when the command is a known
+ * network tool (so local file work never false-positives).
+ */
+export function extractHosts(command: string): string[] {
+	const hosts = new Set<string>();
+	for (const match of command.matchAll(/[a-z][a-z0-9+.-]*:\/\/(?:[^/@\s"']+@)?([^/:\s"']+)/gi)) {
+		hosts.add(match[1].toLowerCase());
+	}
+	for (const match of command.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+		if (ipv4ToInt(match[0]) !== undefined) hosts.add(match[0]);
+	}
+	const firstWord = (command.trim().split(/\s+/, 1)[0] ?? "").replace(/^.*\//, "").toLowerCase();
+	if (NETWORK_TOOLS.has(firstWord)) {
+		for (const token of command.split(/\s+/)) {
+			const cleaned = token.replace(/^["']|["',;]$/g, "").toLowerCase();
+			if (!/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(cleaned)) continue;
+			if (cleaned.includes("=") || cleaned.includes("/")) continue;
+			const ext = cleaned.slice(cleaned.lastIndexOf(".") + 1);
+			if (FILE_EXTENSIONS.has(ext)) continue;
+			hosts.add(cleaned);
+		}
+	}
+	return [...hosts];
+}
+
+/** Out-of-scope block reason, or undefined when every host is in scope. */
+export function scopeViolation(command: string, scope: ConfirmedScope): string | undefined {
+	const matchers = scopeMatchers(scope);
+	if (matchers.length === 0) return undefined;
+	for (const host of extractHosts(command)) {
+		if (!hostAllowed(host, matchers)) {
+			return `out-of-scope host "${host}" — the confirmed scope only covers ${[scope.target, ...scope.allowed].join(", ")} (§17)`;
+		}
+	}
+	return undefined;
+}
+
+const DANGEROUS_PATTERNS: readonly { pattern: RegExp; reason: string }[] = [
+	{ pattern: /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+\/(\s|$)/, reason: "recursive force delete from /" },
+	{ pattern: /\bmkfs\b/, reason: "filesystem format" },
+	{ pattern: /\bdd\b[^|]*\bof=\/dev\//, reason: "raw write to a device" },
+	{ pattern: /:\(\)\s*\{\s*:\|:&\s*\}\s*;:/, reason: "fork bomb" },
+	{ pattern: /\b(shutdown|reboot|poweroff|halt)\b/, reason: "host power operation" },
+];
+
+/** The §13.6 policy layer, one `tool_call` hook per tree-agent harness. */
+export function createPolicyHook(
+	scope: ConfirmedScope,
+): (event: { toolName: string; input: Record<string, unknown> }) => { block: boolean; reason: string } | undefined {
+	return (event) => {
+		if (event.toolName === "bash") {
+			const command = String(event.input.command ?? "");
+			if (CTF_PATH_PATTERN.test(command)) {
+				return { block: true, reason: "blackboard files under .ctf/ are off-limits to agents (§14.4)" };
+			}
+			for (const { pattern, reason } of DANGEROUS_PATTERNS) {
+				if (pattern.test(command)) return { block: true, reason: `dangerous command denied: ${reason}` };
+			}
+			const violation = scopeViolation(command, scope);
+			if (violation) return { block: true, reason: violation };
+			return undefined;
+		}
+		if (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit") {
+			const path = String(event.input.path ?? "");
+			if (CTF_PATH_PATTERN.test(path)) {
+				return { block: true, reason: "blackboard files under .ctf/ are off-limits to agents (§14.4)" };
+			}
+		}
+		return undefined;
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Turn outcomes (§14.14)
+// ---------------------------------------------------------------------------
+
+export type TurnOutcome =
+	| { readonly type: "records"; readonly details: SubmitTurnResultInput; readonly usage?: Usage }
+	| { readonly type: "parseFailure"; readonly reason: string }
+	| { readonly type: "infraFailure"; readonly reason: string };
+
+export interface AgentHandle {
+	readonly agentID: string;
+	readonly harness: AgentHarness<any>;
+	readonly sessionFile: string;
+	/** Details captured by the tool_result hook from the last submit call. */
+	captured?: unknown;
+}
+
+export interface AgentRunnerDeps {
+	readonly worktree: string;
+	readonly runDir: string;
+	readonly scope: ConfirmedScope;
+	readonly skills: readonly Skill[];
+	readonly models: Models;
+	readonly model: Model<any>;
+	readonly budgets: Budgets;
+	/** System prompt override (tests); defaults to treeAgentSystemPrompt. */
+	readonly systemPromptFor?: (agent: TreeAgent) => string;
+	/** Role tool gating (§6); defaults to every tool. */
+	readonly activeToolNames?: readonly string[];
+}
+
+export class AgentRunner {
+	private readonly handles = new Map<string, AgentHandle>();
+	private readonly deps: AgentRunnerDeps;
+
+	constructor(deps: AgentRunnerDeps) {
+		this.deps = deps;
+	}
+
+	/** Persistent harness per agent (§14.1); created on first use. */
+	async handleFor(agent: TreeAgent): Promise<AgentHandle> {
+		const existing = this.handles.get(agent.id);
+		if (existing) return existing;
+		const handle = await this.createHarness(agent, agent.id);
+		this.handles.set(agent.id, handle);
+		return handle;
+	}
+
+	private async createHarness(agent: TreeAgent, sessionId: string): Promise<AgentHandle> {
+		const { deps } = this;
+		const env = new NodeExecutionEnv({ cwd: deps.worktree });
+		const sessionsRoot = join(deps.runDir, "trees", agent.tree, "sessions");
+		const store = createJsonlSessionStore({ fs: env, sessionsRoot });
+		const session = await createSessionRepository({ store }).create({
+			id: sessionId,
+			cwd: deps.worktree,
+			metadata: { agentID: agent.id, tree: agent.tree },
+		});
+		const toolContext: RunnerToolContext = {
+			env,
+			agentID: agent.id,
+			lineage: agent.lineage,
+			runDir: deps.runDir,
+			scope: deps.scope,
+			skills: deps.skills,
+		};
+		// Mixed context types across built-in and engine tools: the harness
+		// binds `toolContext` per turn; the union collapses to any here.
+		const tools: AgentHarnessTool<any, any, any>[] = [
+			createBashTool(),
+			createReadTool(),
+			createWriteTool(),
+			createEditTool(),
+			createSubmitTurnResultTool(),
+			createLoadSkillTool(),
+			createSaveArtifactTool(),
+		];
+		const streamOptions: AgentHarnessStreamOptions = {
+			timeoutMs: deps.budgets.agentTurnTimeoutSec * 1000,
+			maxRetries: 1,
+		};
+		const systemPrompt = deps.systemPromptFor
+			? deps.systemPromptFor(agent)
+			: treeAgentSystemPrompt({
+					agentID: agent.id,
+					lineage: agent.lineage,
+					scope: deps.scope,
+					skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
+				});
+
+		const handle: AgentHandle = {
+			agentID: agent.id,
+			harness: new AgentHarness({
+				session,
+				models: deps.models,
+				model: deps.model,
+				tools,
+				toolContext,
+				systemPrompt,
+				streamOptions,
+				...(deps.activeToolNames ? { activeToolNames: [...deps.activeToolNames] } : {}),
+			}),
+			sessionFile: sessionsRoot,
+		};
+
+		const policy = createPolicyHook(deps.scope);
+		handle.harness.on("tool_call", (event) => policy(event));
+		handle.harness.on("tool_result", (event) => {
+			if (event.toolName !== "submit_turn_result") return undefined;
+			handle.captured = event.details;
+			return { terminate: true };
+		});
+		return handle;
+	}
+
+	/**
+	 * One turn on the agent's harness (§14.12): resolves to a typed outcome;
+	 * a turn ending without submit_turn_result is a parse failure; provider/
+	 * timeout/abort failures are infrastructure failures (§5.5, §14.15).
+	 */
+	async runTurn(handle: AgentHandle, promptText: string, timeoutMs?: number): Promise<TurnOutcome> {
+		const budgetTimeout = this.deps.budgets.agentTurnTimeoutSec * 1000;
+		const effectiveTimeout = timeoutMs ?? budgetTimeout;
+		handle.captured = undefined;
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			void handle.harness.abort();
+		}, effectiveTimeout);
+		try {
+			const message = await handle.harness.prompt(promptText);
+			if (handle.captured !== undefined) {
+				return { type: "records", details: handle.captured as SubmitTurnResultInput, usage: message.usage };
+			}
+			if (message.stopReason === "error") {
+				return { type: "infraFailure", reason: message.errorMessage ?? "provider error" };
+			}
+			if (message.stopReason === "aborted") {
+				return {
+					type: "infraFailure",
+					reason: timedOut ? `turn timeout after ${effectiveTimeout}ms (§14.15)` : "turn aborted",
+				};
+			}
+			return {
+				type: "parseFailure",
+				reason: `turn ended without submit_turn_result (stopReason "${message.stopReason}") — §14.14`,
+			};
+		} catch (error) {
+			return { type: "infraFailure", reason: (error as Error).message };
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * The §14.14 respawn loop: on parse/infra failure the turn is retried in a
+	 * FRESH harness for the same idea (the failed session is discarded, its
+	 * file kept for forensics), up to budgets.maxAgentRespawns. The idea's
+	 * status is never touched — failure is not exhaustion (§5.5).
+	 */
+	async runAgentTurn(
+		agent: TreeAgent,
+		promptText: string,
+		timeoutMs?: number,
+	): Promise<{ outcome: TurnOutcome; respawns: number }> {
+		let handle = await this.handleFor(agent);
+		for (let respawns = 0; ; respawns++) {
+			const outcome = await this.runTurn(handle, promptText, timeoutMs);
+			if (outcome.type === "records" || respawns >= this.deps.budgets.maxAgentRespawns) {
+				return { outcome, respawns };
+			}
+			handle = await this.respawn(agent, respawns + 1);
+		}
+	}
+
+	/** Discard the agent's harness (session file stays on disk) and build a fresh one. */
+	private async respawn(agent: TreeAgent, generation: number): Promise<AgentHandle> {
+		const old = this.handles.get(agent.id);
+		if (old) {
+			old.harness.requestShutdown();
+			this.handles.delete(agent.id);
+		}
+		const handle = await this.createHarness(agent, `${agent.id}-r${generation}`);
+		this.handles.set(agent.id, handle);
+		return handle;
+	}
+
+	/** §7/§14.16: abort every in-flight turn; sessions stay on disk. */
+	async shutdownAll(): Promise<void> {
+		for (const handle of this.handles.values()) {
+			handle.harness.requestShutdown();
+		}
+		this.handles.clear();
+		await Promise.resolve();
+	}
+}

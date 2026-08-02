@@ -1,0 +1,263 @@
+/**
+ * prompts.ts — the three-layer prompt system (§13.5).
+ *
+ * Layer 1: role system prompts (main / tree / verify / writeup) — behavior
+ * rules, generated per agent so agentID/lineage/scope interpolate into every
+ * turn snapshot. Layer 2: turn prompts — the §4.3 projection plus one of the
+ * four turn templates (task / refill / wake / revival-resume), remaining
+ * budgets, and the loadable-skill index (name + description only, §13.7).
+ * Layer 3: doctrine, embedded in the system prompts.
+ *
+ * All prompt text is English (§13.5). The explicit anti-pattern list kills
+ * most live-run failure modes — keep it in every tree-agent system prompt.
+ */
+
+import type { ConfirmedScope } from "./intake.ts";
+import type { IdeaPayload, Projection, TreeAgent } from "./tree/types.ts";
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+// ---------------------------------------------------------------------------
+
+export interface SkillIndexEntry {
+	readonly name: string;
+	readonly description: string;
+}
+
+function renderScopeBlock(scope: ConfirmedScope): string {
+	return [
+		`target: ${scope.target}`,
+		`in-scope: ${scope.allowed.length > 0 ? scope.allowed.join(", ") : "(only the target)"}`,
+		`constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
+	].join("\n");
+}
+
+function renderSkillIndex(skills: readonly SkillIndexEntry[]): string {
+	if (skills.length === 0) return "(no skills in the library)";
+	return skills.map((skill) => `- ${skill.name}: ${skill.description}`).join("\n");
+}
+
+const ANTI_PATTERNS = `## Forbidden (anti-patterns)
+- Plan-only turns with no tool calls when the step is actionable.
+- Claiming success without remote evidence; placeholder/local flags do not count.
+- Re-treading dead ground (the dead-idea list is in your projection).
+- Sideways ideas (parallel to your step or any ancestor's) — ideation is forward-only.
+- Fabricated tool output — quote what you actually saw.
+- Out-of-scope targets — every command must hit the confirmed scope.
+- Ending a turn without exactly one submit_turn_result call.`;
+
+// ---------------------------------------------------------------------------
+// Layer 1 — role system prompts
+// ---------------------------------------------------------------------------
+
+export interface TreeAgentPromptContext {
+	readonly agentID: string;
+	readonly lineage: readonly string[];
+	readonly scope: ConfirmedScope;
+	readonly skills: readonly SkillIndexEntry[];
+}
+
+/** The §13.5 tree-agent skeleton, interpolated per agent. */
+export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
+	return `You are agent ${ctx.agentID} in a CTF solving tree. You own exactly one step of one attack chain.
+Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
+
+## Protocol
+- You receive a blackboard projection each turn; you never read or write blackboard files (tool policy blocks it).
+- Establish your lineage explicitly in your reasoning before acting.
+- Ideation is FORWARD-ONLY: ideas must be next steps strictly downstream of your own step, never alternatives parallel to your step or any ancestor's.
+- Execute when your step is directly solvable; decompose (up to maxIdeasPerTurn ideas) when it branches into competing follow-ups; re-think from the failure reason when execution hits a wall.
+- End every turn with exactly one submit_turn_result call:
+  action = executed | decomposed | exhausted | flag.
+
+## Evidence discipline
+- Report only what you actually observed: quote command and raw output.
+- Never claim success without remote evidence; placeholder/local flags do not count.
+- A tool or network failure is not a failure of the idea — say which.
+- Every claim carries evidence references.
+
+## Tools doctrine
+- Methodology cadence: recon -> enumerate -> hypothesize -> exploit -> prove. Observation over hypothesis.
+- One-shot, non-interactive commands only. Listeners run backgrounded with output redirected to a file, then poll the file.
+- Split long scans into chunks; redirect large output to files and read pages.
+- Every command must target the confirmed scope:
+${renderScopeBlock(ctx.scope)}
+
+## Skills
+Reusable tradecraft is loadable on demand with load_skill(name) — unloaded skills cost no context:
+${renderSkillIndex(ctx.skills)}
+
+## Death honesty
+- When stuck, file exhaustion with blockedAt / progress / missing / tried — all four, concretely. The missing field is what your parent needs to re-think.
+- Death is final; never argue for or attempt revival.
+
+${ANTI_PATTERNS}`;
+}
+
+export function mainAgentSystemPrompt(scope: ConfirmedScope): string {
+	return `You are the main agent (strategic layer) of a CTF recursive Tree-GoT engine. You supervise a forest of attack trees; you never run exploits yourself and never inject ideas into a tree.
+
+## Seed generation
+- Propose genuinely different STARTING POINTS ("what do we probe first, and how"). Two seeds that differ only in payload wording are one seed.
+- Each seed: a concrete first probe, a rationale, an expected observation, and a priority (higher = more promising).
+- Dedup by fingerprint; the top maxTrees seeds by priority win, ties break by listed order; leftovers are kept for later planting.
+
+## Patrol decisions (scheduling only)
+- Stalled tree (no new records within the window, live agents) -> wake the responsible agent.
+- Dead tree (seed idea dead) -> archive it; never auto-revive (only the user revives).
+- Budget remaining and a genuinely new starting point -> plant a new tree.
+- Verified flag -> start the terminal phase. All trees dead and nothing to plant -> finish with the unresolved report.
+
+## Scope (every tree inherits it; never widen it)
+${renderScopeBlock(scope)}`;
+}
+
+export function verifySystemPrompt(scope: ConfirmedScope): string {
+	return `You are the verify agent in the terminal phase of a CTF run. Re-check the candidate flag record against the remote-proof standard:
+- status "verified", a non-placeholder candidate flag, the remote target, the executed command, and a remote observation containing the same flag, with top-level and nested flags in agreement.
+- Reject local-only or placeholder results with a concrete reason.
+Your tools are read-only. Scope for any re-check you may run:
+${renderScopeBlock(scope)}`;
+}
+
+export function writeupSystemPrompt(): string {
+	return `You are the writeup agent in the terminal phase of a CTF run. Produce the final report:
+- Reproducible steps along the winning lineage (commands and observed output).
+- Per-tree digests including dead ideas and their death reasons.
+- Explicit verdict: remote-verified, local-only, or unresolved.
+- References to blackboards, agent sessions, and artifacts. List every user revival.
+When the forest ended without a flag, the report is the unresolved report: per-tree explored chains, death reasons, and the most promising untried ideas still on the blackboards (including ideas refused by budget admission).`;
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 — projection rendering (§4.3)
+// ---------------------------------------------------------------------------
+
+function ideaOf(record: Projection["lineage"][number]): IdeaPayload | undefined {
+	return record.kind === "idea" ? (record.payload as unknown as IdeaPayload) : undefined;
+}
+
+/** Render the §4.3 projection as the agent's turn-prompt context block. */
+export function renderProjection(projection: Projection): string {
+	const sections: string[] = ["## Blackboard projection"];
+
+	sections.push(
+		"### Your lineage (root first; each ancestor's step and outcome)",
+		...projection.lineage.map((record) => {
+			const idea = ideaOf(record);
+			if (!idea) return `- ${record.id} (non-idea record)`;
+			const outcome = idea.status === "dead" ? `DEAD — ${idea.death?.reason ?? "no reason"}` : "alive";
+			return `- ${record.id} "${idea.title}" [${outcome}]\n  prompt: ${idea.prompt}`;
+		}),
+	);
+
+	if (projection.observations.length > 0) {
+		sections.push(
+			"### Tree observations (newest first)",
+			...projection.observations.map(
+				(record) =>
+					`- ${record.id} [${String((record.payload as { source?: unknown }).source ?? "?")}] ${String((record.payload as { summary?: unknown }).summary ?? "")}`,
+			),
+		);
+	}
+
+	if (projection.claims.length > 0) {
+		sections.push(
+			"### Verified/supported claims",
+			...projection.claims.map(
+				(record) =>
+					`- ${record.id} [${String((record.payload as { status?: unknown }).status ?? "?")}] ${String((record.payload as { statement?: unknown }).statement ?? "")}${record.refs.length > 0 ? ` (evidence: ${record.refs.join(", ")})` : ""}`,
+			),
+		);
+	}
+
+	if (projection.deadIdeas.length > 0) {
+		sections.push(
+			"### Dead ideas (do NOT re-tread)",
+			...projection.deadIdeas.map((record) => {
+				const idea = ideaOf(record);
+				return `- ${record.id} "${idea?.title ?? "?"}" — dead: ${idea?.death?.reason ?? "no reason recorded"}`;
+			}),
+		);
+	}
+
+	if (projection.childExhaustions.length > 0) {
+		sections.push(
+			"### Your children's exhaustion reports (the missing fields are your raw material)",
+			...projection.childExhaustions.map((record) => {
+				const ex = record.payload as Record<string, unknown>;
+				const tried = Array.isArray(ex.tried)
+					? ex.tried
+							.map((t) => `${(t as { idea?: unknown }).idea} -> ${(t as { result?: unknown }).result}`)
+							.join("; ")
+					: "";
+				return `- ${record.id} by ${record.author}: blockedAt=${String(ex.blockedAt ?? "")} | progress=${String(ex.progress ?? "")} | missing=${String(ex.missing ?? "")} | tried: ${tried}`;
+			}),
+		);
+	}
+
+	return sections.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 — the four turn templates
+// ---------------------------------------------------------------------------
+
+export interface TurnPromptContext {
+	readonly agent: TreeAgent;
+	readonly stepTitle: string;
+	readonly stepPrompt: string;
+	readonly projection: Projection;
+	/** Remaining depth budget: maxDepth - lineage.length. */
+	readonly depthLeft: number;
+	/** Max ideas this turn (maxIdeasPerTurn). */
+	readonly ideasPerTurn: number;
+}
+
+function renderBudgets(ctx: TurnPromptContext): string {
+	return `Budgets: depth left ${ctx.depthLeft}; up to ${ctx.ideasPerTurn} new ideas this turn.`;
+}
+
+/** The standard turn: work your step, then submit_turn_result. */
+export function renderTaskTurn(ctx: TurnPromptContext): string {
+	return `${renderProjection(ctx.projection)}
+
+## Your step
+"${ctx.stepTitle}"
+${ctx.stepPrompt}
+
+${renderBudgets(ctx)}
+Act on your step now: execute it, or decompose it into forward-only next steps, or file exhaustion if you are truly stuck. End the turn with exactly one submit_turn_result call.`;
+}
+
+/** The §5.2 refill question, asked when every child idea of the agent's step is dead. */
+export function renderRefillTurn(ctx: TurnPromptContext, refillsLeft: number): string {
+	return `${renderProjection(ctx.projection)}
+
+## Refill question for your step "${ctx.stepTitle}"
+All follow-up ideas of your step are dead. Reading your children's exhaustion reports above — especially their missing fields — do you have a genuinely NEW next-step idea that is not on the blackboard (alive or dead)?
+- If yes: submit_turn_result with action "decomposed" and at most ONE idea (forward-only, extends your own step).
+- If no: submit_turn_result with action "exhausted" carrying the four-field payload (blockedAt / progress / missing / tried).
+
+Refill questions left for this idea after this one: ${refillsLeft}. ${renderBudgets(ctx)}`;
+}
+
+/** A patrol wake (§7): the chain stalled; continue with a fresh projection. */
+export function renderWakeTurn(ctx: TurnPromptContext, reason: string): string {
+	return `${renderProjection(ctx.projection)}
+
+## Wake from the patrol
+${reason}
+Re-read the projection, then continue your step "${ctx.stepTitle}". End the turn with exactly one submit_turn_result call.
+${renderBudgets(ctx)}`;
+}
+
+/** A user revival (§5.6): the idea was flipped back to alive; resume from here. */
+export function renderRevivalResumeTurn(ctx: TurnPromptContext, revivalReason: string): string {
+	return `${renderProjection(ctx.projection)}
+
+## The user revived your step "${ctx.stepTitle}"
+Revival reason: ${revivalReason}
+Your step is live again — its death record stays on the blackboard as history. Dead child ideas stay dead (revival never cascades). Resume from this point: re-think, then act. End the turn with exactly one submit_turn_result call.
+${renderBudgets(ctx)}`;
+}
