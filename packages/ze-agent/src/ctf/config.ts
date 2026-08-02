@@ -1,0 +1,216 @@
+/**
+ * config.ts — budget/config plumbing (§9, §13.2, §14.18).
+ *
+ * Resolution order (§16/F2): CLI `--budget key=value` flags override
+ * `ze-agent.json`, which overrides the §9 `DEFAULT_BUDGETS`.
+ *
+ * `ze-agent.json` shape:
+ *   {
+ *     "budgets": { "maxTrees": 4, ... },   // all keys optional, §9 names only
+ *     "mainModel": "provider/model",        // per-role overrides (§14.18,
+ *     "treeModel": "...",                   //  consumed by the engine from F3;
+ *     "verifyModel": "..."                  //  carried here so the file parses)
+ *   }
+ *
+ * Discovery: explicit `--config <path>` wins; otherwise `<cwd>/ze-agent.json`,
+ * then `~/.ze-agent/ze-agent.json`. Invalid keys or values are hard errors —
+ * a silently ignored budget is a safety problem (§17).
+ */
+
+import { access, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { CONFIG_DIR_NAME } from "../config.ts";
+import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
+
+export interface ZeAgentConfig {
+	readonly budgets?: Partial<Budgets>;
+	readonly mainModel?: string;
+	readonly treeModel?: string;
+	readonly verifyModel?: string;
+}
+
+/** All problems found while reading config, reported together. */
+export class ConfigError extends Error {
+	readonly problems: readonly string[];
+	constructor(problems: readonly string[]) {
+		super(`ze-agent config error:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
+		this.name = "ConfigError";
+		this.problems = problems;
+	}
+}
+
+const BUDGET_KEYS = Object.keys(DEFAULT_BUDGETS) as (keyof Budgets)[];
+
+/** Writable view used while assembling overrides (Budgets fields are readonly). */
+type MutableBudgets = { -readonly [K in keyof Budgets]?: number };
+
+function isBudgetKey(key: string): key is keyof Budgets {
+	return (BUDGET_KEYS as string[]).includes(key);
+}
+
+/** Validate one budget value: a finite integer > 0. */
+function budgetValueProblem(key: string, value: unknown): string | undefined {
+	if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+		return `budget "${key}" must be a positive integer, got ${JSON.stringify(value)}`;
+	}
+	return undefined;
+}
+
+/** Parse and validate a ze-agent.json document. Throws ConfigError. */
+export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig {
+	const problems: string[] = [];
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		throw new ConfigError([`${origin}: invalid JSON — ${(error as Error).message}`]);
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		throw new ConfigError([`${origin}: top level must be an object`]);
+	}
+	const doc = raw as Record<string, unknown>;
+	const config: { budgets?: Partial<Budgets>; mainModel?: string; treeModel?: string; verifyModel?: string } = {};
+
+	if (doc.budgets !== undefined) {
+		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
+			problems.push(`${origin}: "budgets" must be an object of §9 budget names to positive integers`);
+		} else {
+			const budgets: MutableBudgets = {};
+			for (const [key, value] of Object.entries(doc.budgets)) {
+				if (!isBudgetKey(key)) {
+					problems.push(`${origin}: unknown budget "${key}" (known: ${BUDGET_KEYS.join(", ")})`);
+					continue;
+				}
+				const problem = budgetValueProblem(key, value);
+				if (problem) {
+					problems.push(`${origin}: ${problem}`);
+					continue;
+				}
+				budgets[key] = value as number;
+			}
+			config.budgets = budgets;
+		}
+	}
+
+	for (const role of ["mainModel", "treeModel", "verifyModel"] as const) {
+		const value = doc[role];
+		if (value === undefined) continue;
+		if (typeof value !== "string" || value.trim() === "") {
+			problems.push(`${origin}: "${role}" must be a non-empty string ("provider/model")`);
+			continue;
+		}
+		config[role] = value;
+	}
+
+	if (problems.length > 0) throw new ConfigError(problems);
+	return config;
+}
+
+/** Load a ze-agent.json file. Throws ConfigError on any problem. */
+export async function loadZeAgentConfig(path: string): Promise<ZeAgentConfig> {
+	let text: string;
+	try {
+		text = await readFile(path, "utf8");
+	} catch (error) {
+		throw new ConfigError([`${path}: cannot read file — ${(error as Error).message}`]);
+	}
+	return parseZeAgentConfig(text, path);
+}
+
+/** The user-level config location: ~/.ze-agent/ze-agent.json (§1 naming). */
+export function getUserConfigPath(): string {
+	return join(homedir(), CONFIG_DIR_NAME, "ze-agent.json");
+}
+
+export interface ResolveBudgetsOptions {
+	/** CLI `--budget key=value` entries (repeatable). */
+	readonly cliBudgets?: readonly string[];
+	/** Explicit --config path; skips discovery when set. */
+	readonly configPath?: string;
+	/** Discovery directory for ze-agent.json (defaults to process.cwd()). */
+	readonly cwd?: string;
+	/** Set false to skip the ~/.ze-agent/ze-agent.json fallback (tests). */
+	readonly includeUserConfig?: boolean;
+}
+
+export interface ResolvedConfig {
+	readonly budgets: Budgets;
+	/** The full parsed config file (undefined when no file was found/given). */
+	readonly file?: ZeAgentConfig;
+	/** Where `file` came from. */
+	readonly filePath?: string;
+}
+
+/** Parse one CLI `--budget key=value` entry. Returns problems instead of throwing. */
+export function parseBudgetFlag(entry: string): { key?: keyof Budgets; value?: number; problem?: string } {
+	const eq = entry.indexOf("=");
+	if (eq === -1) return { problem: `--budget "${entry}" is not key=value` };
+	const key = entry.slice(0, eq).trim();
+	const raw = entry.slice(eq + 1).trim();
+	if (!isBudgetKey(key)) return { problem: `--budget: unknown budget "${key}" (known: ${BUDGET_KEYS.join(", ")})` };
+	const value = Number(raw);
+	const problem = budgetValueProblem(key, value);
+	if (problem) return { problem: `--budget: ${problem}` };
+	return { key, value };
+}
+
+async function fileExists(path: string): Promise<boolean> {
+	try {
+		await access(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resolve the effective §9 budgets: DEFAULT_BUDGETS ← ze-agent.json ← CLI.
+ * Throws ConfigError listing every problem found.
+ */
+export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promise<ResolvedConfig> {
+	const problems: string[] = [];
+
+	let filePath: string | undefined;
+	let file: ZeAgentConfig | undefined;
+	if (options.configPath !== undefined) {
+		filePath = options.configPath;
+	} else {
+		const cwdPath = join(options.cwd ?? process.cwd(), "ze-agent.json");
+		if (await fileExists(cwdPath)) {
+			filePath = cwdPath;
+		} else if (options.includeUserConfig !== false) {
+			const userPath = getUserConfigPath();
+			if (await fileExists(userPath)) filePath = userPath;
+		}
+	}
+	if (filePath !== undefined) {
+		if (options.configPath !== undefined && !(await fileExists(filePath))) {
+			problems.push(`--config: file not found: ${filePath}`);
+		} else {
+			try {
+				file = await loadZeAgentConfig(filePath);
+			} catch (error) {
+				if (error instanceof ConfigError) problems.push(...error.problems);
+				else throw error;
+			}
+		}
+	}
+
+	const cli: MutableBudgets = {};
+	for (const entry of options.cliBudgets ?? []) {
+		const parsed = parseBudgetFlag(entry);
+		if (parsed.problem) {
+			problems.push(parsed.problem);
+			continue;
+		}
+		cli[parsed.key!] = parsed.value!;
+	}
+
+	if (problems.length > 0) throw new ConfigError(problems);
+	return {
+		budgets: { ...DEFAULT_BUDGETS, ...file?.budgets, ...cli },
+		...(file !== undefined ? { file } : {}),
+		...(file !== undefined && filePath !== undefined ? { filePath } : {}),
+	};
+}

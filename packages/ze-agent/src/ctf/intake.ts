@@ -1,20 +1,48 @@
 /**
- * intake.ts — CTF intake state machine (architecture doc §13.1, §19.6).
+ * intake.ts — CTF intake state machine (architecture doc §13.1, §16/F2).
  *
  * The ze-agent binary boots straight into this intake: it is the engine, not
- * a pi feature, extension, or command. F0 ships only the stub below (banner +
- * parsed engine flags) so the fork skeleton has a working boot path; the real
- * collect → confirm → run state machine lands in F2.
+ * a pi feature, extension, or command. The state machine is
+ *
+ *   collect → confirm → run
+ *
+ * - collect: gather the authorized target, additional in-scope entries
+ *   (hosts/domains/CIDRs) and rules-of-engagement constraints. `--target`
+ *   and `--scope-file` pre-seed the answers; anything missing is asked in
+ *   chat.
+ * - confirm: render the full scope and budgets; only an explicit "yes"
+ *   starts the run (§17: only user-authorized targets).
+ * - run: resolve budgets (CLI > ze-agent.json > §9 defaults), create
+ *   `<worktree>/.ctf/<runID>/` with a zero-tree `forest.json`, discover the
+ *   user's skill library (§13.7), and hand control to the engine (stub
+ *   until F3).
+ *
+ * Scope file format (--scope-file, JSON):
+ *   {
+ *     "target": "https://target.htb",            // optional; may come from --target
+ *     "scope": ["target.htb", "10.10.10.0/24"],  // optional extra in-scope entries
+ *     "constraints": ["no brute force on /login"] // optional rules of engagement
+ *   }
+ *
+ * The machine is UI-agnostic: `runIntake` drives it through the injected
+ * `IntakeIo` (readline in the CLI, scripted answers in tests).
  */
 
+import { readFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
 import { VERSION } from "../config.ts";
+import { BlackboardStore, type RunInfo } from "./blackboard.ts";
+import { ConfigError, resolveBudgets } from "./config.ts";
+import type { Skill } from "./pi.ts";
+import { discoverUserSkills } from "./skills.ts";
+import type { Budgets } from "./tree/types.ts";
 
 export const ZE_BANNER = [
 	"┌──────────────────────────────────────────────┐",
 	"│  澤agent — CTF recursive Tree-GoT engine     │",
-	`│  ze-agent v${VERSION} · fork of pi coding-agent`.padEnd(47) + "│",
+	`${`│  ze-agent v${VERSION} · fork of pi coding-agent`.padEnd(47)}│`,
 	"└──────────────────────────────────────────────┘",
 ].join("\n");
 
@@ -54,12 +82,297 @@ export function isCtfInvocation(parsed: Args): boolean {
 	);
 }
 
-/** F0 stub: print the banner and the parsed engine flags, then return. */
+// ---------------------------------------------------------------------------
+// Intake state machine
+// ---------------------------------------------------------------------------
+
+/** The confirmed attack scope — the allowlist the §13.6 scope hook enforces. */
+export interface ConfirmedScope {
+	/** Primary authorized target (URL or host). */
+	readonly target: string;
+	/** Additional in-scope hosts/domains/CIDRs. */
+	readonly allowed: readonly string[];
+	/** Rules of engagement (free text). */
+	readonly constraints: readonly string[];
+}
+
+/** I/O the state machine drives — readline in the CLI, scripted in tests. */
+export interface IntakeIo {
+	/** Ask one question; resolves with one line of user input. */
+	ask(question: string): Promise<string>;
+	print(text: string): void;
+}
+
+export interface IntakeOptions {
+	/** The workspace the run directory is created in (<worktree>/.ctf/<runID>/). */
+	readonly worktree: string;
+	readonly target?: string;
+	readonly scopeFile?: string;
+	readonly budgetFlags?: readonly string[];
+	readonly configPath?: string;
+	/** Skip the ~/.ze-agent/ze-agent.json fallback (tests). */
+	readonly includeUserConfig?: boolean;
+	/** Override the skill library location (default ~/.ze-agent/skills/). */
+	readonly skillsDir?: string;
+	/** runID clock (tests). */
+	readonly now?: () => Date;
+	/** runID random suffix (tests). */
+	readonly random?: () => string;
+}
+
+export interface IntakeResult {
+	readonly outcome: "run" | "aborted";
+	readonly scope?: ConfirmedScope;
+	readonly budgets?: Budgets;
+	readonly run?: RunInfo;
+	readonly skills?: readonly Skill[];
+	/** Human-readable reason when outcome is "aborted". */
+	readonly reason?: string;
+}
+
+interface ScopeFile {
+	target?: string;
+	scope?: string[];
+	constraints?: string[];
+}
+
+/** Parse a --scope-file document. Returns problems; nothing throws. */
+export function parseScopeFile(text: string, origin: string): { scope?: ScopeFile; problems: string[] } {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		return { problems: [`${origin}: invalid JSON — ${(error as Error).message}`] };
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		return { problems: [`${origin}: top level must be an object { target?, scope?, constraints? }`] };
+	}
+	const doc = raw as Record<string, unknown>;
+	const problems: string[] = [];
+	const scope: ScopeFile = {};
+	if (doc.target !== undefined) {
+		if (typeof doc.target !== "string" || doc.target.trim() === "")
+			problems.push(`${origin}: "target" must be a non-empty string`);
+		else scope.target = doc.target.trim();
+	}
+	for (const key of ["scope", "constraints"] as const) {
+		if (doc[key] === undefined) continue;
+		if (!Array.isArray(doc[key]) || doc[key].some((entry) => typeof entry !== "string" || entry.trim() === "")) {
+			problems.push(`${origin}: "${key}" must be an array of non-empty strings`);
+			continue;
+		}
+		scope[key] = (doc[key] as string[]).map((entry) => entry.trim());
+	}
+	return { scope: problems.length === 0 ? scope : undefined, problems };
+}
+
+function splitList(answer: string): string[] {
+	return answer
+		.split(",")
+		.map((entry) => entry.trim())
+		.filter((entry) => entry.length > 0);
+}
+
+function isQuit(answer: string): boolean {
+	const a = answer.trim().toLowerCase();
+	return a === "q" || a === "quit" || a === "exit" || a === "abort";
+}
+
+function isYes(answer: string): boolean {
+	const a = answer.trim().toLowerCase();
+	return a === "y" || a === "yes";
+}
+
+function isNo(answer: string): boolean {
+	const a = answer.trim().toLowerCase();
+	return a === "n" || a === "no" || a === "e" || a === "edit";
+}
+
+function pad2(n: number): string {
+	return String(n).padStart(2, "0");
+}
+
+/** run-<yyyymmdd>-<hhmmss>-<suffix>; the suffix keeps same-second runs distinct. */
+export function generateRunID(now: Date, random: () => string): string {
+	const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+	return `run-${stamp}-${random()}`;
+}
+
+function defaultRandom(): string {
+	return Math.random().toString(36).slice(2, 6);
+}
+
+function renderScope(scope: ConfirmedScope, budgets: Budgets): string {
+	const lines = [
+		"",
+		"────────────────── scope ──────────────────",
+		`  target:      ${scope.target}`,
+		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : "(only the target)"}`,
+		`  constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
+		"────────────────── budgets ─────────────────",
+		...Object.entries(budgets).map(([key, value]) => `  ${key.padEnd(22)} ${value}`),
+		"───────────────────────────────────────────",
+	];
+	return lines.join("\n");
+}
+
+/**
+ * Drive the collect → confirm → run state machine. Never throws for user
+ * input; configuration problems abort with a reason.
+ */
+export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<IntakeResult> {
+	const now = options.now ?? (() => new Date());
+	const random = options.random ?? defaultRandom;
+
+	// ---- collect -------------------------------------------------------------
+	let fileScope: ScopeFile = {};
+	if (options.scopeFile !== undefined) {
+		try {
+			const text = await readFile(options.scopeFile, "utf8");
+			const parsed = parseScopeFile(text, options.scopeFile);
+			if (parsed.problems.length > 0) {
+				io.print(chalk.yellow(`scope file ignored:\n${parsed.problems.map((p) => `  - ${p}`).join("\n")}`));
+			} else if (parsed.scope) {
+				fileScope = parsed.scope;
+			}
+		} catch (error) {
+			io.print(chalk.yellow(`scope file ignored: cannot read ${options.scopeFile} — ${(error as Error).message}`));
+		}
+	}
+
+	let scope: ConfirmedScope;
+	for (;;) {
+		// target: --target > scope file > ask
+		let target = options.target ?? fileScope.target;
+		while (target === undefined) {
+			const answer = await io.ask("Authorized target (URL or host, 'q' to abort):");
+			if (isQuit(answer)) return { outcome: "aborted", reason: "aborted by user at target prompt" };
+			if (answer.trim() !== "") target = answer.trim();
+		}
+
+		// additional in-scope entries: scope file + one chat question
+		const fileEntries = fileScope.scope ?? [];
+		if (fileEntries.length > 0) io.print(`scope file entries: ${fileEntries.join(", ")}`);
+		const scopeAnswer = await io.ask("Additional in-scope hosts/CIDRs (comma-separated, empty to skip):");
+		if (isQuit(scopeAnswer)) return { outcome: "aborted", reason: "aborted by user at scope prompt" };
+		const allowed = [...fileEntries, ...splitList(scopeAnswer)];
+
+		const fileConstraints = fileScope.constraints ?? [];
+		if (fileConstraints.length > 0) io.print(`scope file constraints: ${fileConstraints.join("; ")}`);
+		const constraintAnswer = await io.ask("Rules of engagement / constraints (comma-separated, empty for none):");
+		if (isQuit(constraintAnswer)) return { outcome: "aborted", reason: "aborted by user at constraints prompt" };
+		const constraints = [...fileConstraints, ...splitList(constraintAnswer)];
+
+		scope = { target, allowed, constraints };
+
+		// ---- confirm -----------------------------------------------------------
+		let budgets: Budgets;
+		try {
+			budgets = (
+				await resolveBudgets({
+					cliBudgets: options.budgetFlags,
+					configPath: options.configPath,
+					cwd: options.worktree,
+					includeUserConfig: options.includeUserConfig,
+				})
+			).budgets;
+		} catch (error) {
+			if (error instanceof ConfigError) return { outcome: "aborted", reason: error.message };
+			throw error;
+		}
+
+		io.print(renderScope(scope, budgets));
+		const confirm = await io.ask("Confirm this scope and start the run? [yes/no/edit, empty aborts]");
+		if (isYes(confirm)) {
+			// ---- run ---------------------------------------------------------------
+			const skills = await discoverUserSkills(options.skillsDir);
+			for (const diagnostic of skills.diagnostics) {
+				io.print(chalk.yellow(`skill warning (${diagnostic.path}): ${diagnostic.message}`));
+			}
+			for (let attempt = 0; ; attempt++) {
+				const runID = generateRunID(now(), random);
+				try {
+					const store = await BlackboardStore.createRun(options.worktree, runID, budgets);
+					return { outcome: "run", scope, budgets, run: store.run, skills: skills.skills };
+				} catch (error) {
+					// Same-second collision on the run directory: mint a new ID and retry.
+					if (attempt < 3 && error instanceof Error && error.message.includes("already exists")) continue;
+					throw error;
+				}
+			}
+		}
+		if (isNo(confirm)) {
+			io.print("back to collect — re-enter the scope.");
+			options = { ...options, target: undefined, scopeFile: undefined };
+			fileScope = {};
+			continue;
+		}
+		return { outcome: "aborted", reason: "scope not confirmed" };
+	}
+}
+
+// ---------------------------------------------------------------------------
+// CLI wiring
+// ---------------------------------------------------------------------------
+
+/** readline-backed IntakeIo; input lines are buffered (piped stdin works),
+ *  and a closed stdin answers "q" (aborts cleanly). */
+function createReadlineIo(): IntakeIo {
+	const rl = createInterface({ input: process.stdin });
+	const buffered: string[] = [];
+	const waiters: ((line: string) => void)[] = [];
+	let closed = false;
+	rl.on("line", (line) => {
+		const waiter = waiters.shift();
+		if (waiter) waiter(line);
+		else buffered.push(line);
+	});
+	rl.on("close", () => {
+		closed = true;
+		for (const waiter of waiters.splice(0)) waiter("q");
+	});
+	return {
+		ask(question: string): Promise<string> {
+			process.stdout.write(`${question} `);
+			const line = buffered.shift();
+			if (line !== undefined) return Promise.resolve(line);
+			if (closed) return Promise.resolve("q");
+			return new Promise((resolve) => waiters.push(resolve));
+		},
+		print(text: string): void {
+			console.log(text);
+		},
+	};
+}
+
+/** CLI entry: run the intake interactively, then report the outcome. */
 export async function runCtfIntake(parsed: Args): Promise<void> {
 	printZeBanner();
-	console.log(chalk.dim("intake (stub) — the collect → confirm → run state machine lands in F2.\n"));
-	if (parsed.target !== undefined) console.log(`  --target       ${parsed.target}`);
-	if (parsed.scopeFile !== undefined) console.log(`  --scope-file   ${parsed.scopeFile}`);
-	if (parsed.config !== undefined) console.log(`  --config       ${parsed.config}`);
-	for (const budget of parsed.budget ?? []) console.log(`  --budget       ${budget}`);
+	const io = createReadlineIo();
+	const result = await runIntake(io, {
+		worktree: process.cwd(),
+		target: parsed.target,
+		scopeFile: parsed.scopeFile,
+		budgetFlags: parsed.budget,
+		configPath: parsed.config,
+	});
+
+	if (result.outcome === "aborted") {
+		console.log(chalk.dim(`\nintake aborted${result.reason ? ` — ${result.reason}` : ""}`));
+		return;
+	}
+
+	const { run, budgets, skills } = result;
+	console.log(chalk.green(`\nrun created: ${run!.runDir}`));
+	console.log(`  forest.json:  ${run!.runDir}/forest.json (zero trees — the main agent plants seeds in F4)`);
+	console.log(
+		`  budgets:      maxTrees=${budgets!.maxTrees} maxDepth=${budgets!.maxDepth} maxTotalNodes=${budgets!.maxTotalNodes} patrol=${budgets!.patrolIntervalSec}s`,
+	);
+	if (skills && skills.length > 0) {
+		console.log(`  skills:       ${skills.length} discovered in your library:`);
+		for (const skill of skills) console.log(`    - ${skill.name}: ${skill.description}`);
+	} else {
+		console.log("  skills:       none found (~/.ze-agent/skills/ is empty — see packages/ze-agent/skills/README.md)");
+	}
+	console.log(chalk.dim("\nengine stub: the Tree-GoT scheduler lands in F3; the run directory is ready."));
 }

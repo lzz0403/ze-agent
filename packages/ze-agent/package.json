@@ -29,6 +29,7 @@
 		"dist",
 		"docs",
 		"examples",
+		"skills",
 		"containerization.md",
 		"CHANGELOG.md",
 		"npm-shrinkwrap.json"

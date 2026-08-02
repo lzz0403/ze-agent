@@ -47,6 +47,9 @@
 // - "context"     → { messages }          per-call projection refresh
 // Tool results (custom tool implementations, e.g. submit_turn_result).
 // TextContent/ImageContent live in pi-ai's shared message types, below.
+// Skills (§13.7) — user-authored tradecraft library: one directory per skill
+// containing SKILL.md (frontmatter name/description). loadSourcedSkills tags
+// every loaded skill with its provenance; F3 wires the load_skill tool.
 export type {
 	AgentHarnessEvent,
 	AgentHarnessOptions,
@@ -62,6 +65,8 @@ export type {
 	QueueMode,
 	Session,
 	SessionStore,
+	Skill,
+	SkillDiagnostic,
 	ThinkingLevel,
 	ToolCallEvent,
 	ToolCallResult,
@@ -82,8 +87,8 @@ export {
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	loadSourcedSkills,
 } from "@earendil-works/pi-agent-core";
-
 // Node execution environment — implements both ExecutionEnv (tool cwd/env)
 // and FileSystem (jsonl session store backend). Published on the ./node
 // subpath (dev-time source resolution is pinned in the repo-root tsconfig

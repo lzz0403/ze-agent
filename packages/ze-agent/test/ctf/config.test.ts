@@ -1,0 +1,111 @@
+/**
+ * config.test.ts — budget resolution tests (§9, §16/F2).
+ */
+
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ConfigError, parseBudgetFlag, parseZeAgentConfig, resolveBudgets } from "../../src/ctf/config.ts";
+import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
+
+let cwd: string;
+
+beforeEach(async () => {
+	cwd = await mkdtemp(join(tmpdir(), "ze-f2-config-"));
+});
+
+afterEach(async () => {
+	await rm(cwd, { recursive: true, force: true });
+});
+
+async function writeConfig(text: string, name = "ze-agent.json"): Promise<string> {
+	const path = join(cwd, name);
+	await writeFile(path, text, "utf8");
+	return path;
+}
+
+describe("resolveBudgets precedence (§9: CLI > ze-agent.json > defaults)", () => {
+	it("returns the §9 defaults when nothing overrides them", async () => {
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
+		expect(resolved.budgets).toEqual(DEFAULT_BUDGETS);
+		expect(resolved.file).toBeUndefined();
+	});
+
+	it("ze-agent.json budgets override the defaults, partially", async () => {
+		await writeConfig(JSON.stringify({ budgets: { maxTrees: 8, patrolIntervalSec: 30 } }));
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
+		expect(resolved.budgets.maxTrees).toBe(8);
+		expect(resolved.budgets.patrolIntervalSec).toBe(30);
+		expect(resolved.budgets.maxDepth).toBe(DEFAULT_BUDGETS.maxDepth);
+	});
+
+	it("CLI --budget flags override the file", async () => {
+		await writeConfig(JSON.stringify({ budgets: { maxTrees: 8 } }));
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false, cliBudgets: ["maxTrees=2"] });
+		expect(resolved.budgets.maxTrees).toBe(2);
+	});
+
+	it("--config path wins over cwd discovery", async () => {
+		await writeConfig(JSON.stringify({ budgets: { maxTrees: 8 } }));
+		const explicit = await writeConfig(JSON.stringify({ budgets: { maxTrees: 6 } }), "other.json");
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false, configPath: explicit });
+		expect(resolved.budgets.maxTrees).toBe(6);
+		expect(resolved.filePath).toBe(explicit);
+	});
+
+	it("a missing --config file is a hard error", async () => {
+		await expect(
+			resolveBudgets({ cwd, includeUserConfig: false, configPath: join(cwd, "nope.json") }),
+		).rejects.toThrow(ConfigError);
+	});
+});
+
+describe("validation", () => {
+	it("rejects invalid CLI entries with the §9 key list", () => {
+		expect(parseBudgetFlag("maxTrees=4")).toEqual({ key: "maxTrees", value: 4 });
+		expect(parseBudgetFlag("nope=1").problem).toContain("unknown budget");
+		expect(parseBudgetFlag("maxTrees").problem).toContain("key=value");
+		expect(parseBudgetFlag("maxTrees=abc").problem).toContain("positive integer");
+		expect(parseBudgetFlag("maxTrees=0").problem).toContain("positive integer");
+		expect(parseBudgetFlag("maxTrees=-2").problem).toContain("positive integer");
+		expect(parseBudgetFlag("maxTrees=1.5").problem).toContain("positive integer");
+	});
+
+	it("CLI problems abort resolution and are all reported", async () => {
+		const error = await resolveBudgets({ cwd, includeUserConfig: false, cliBudgets: ["nope=1", "maxTrees=0"] }).catch(
+			(e) => e,
+		);
+		expect(error).toBeInstanceOf(ConfigError);
+		expect(error.problems).toHaveLength(2);
+		expect(error.message).toContain("nope");
+		expect(error.message).toContain("maxTrees");
+	});
+
+	it("rejects bad file documents", async () => {
+		await writeConfig("{ not json");
+		await expect(resolveBudgets({ cwd, includeUserConfig: false })).rejects.toThrow("invalid JSON");
+
+		await writeConfig("[1,2]");
+		await expect(resolveBudgets({ cwd, includeUserConfig: false })).rejects.toThrow("top level");
+
+		await writeConfig(JSON.stringify({ budgets: ["maxTrees"] }));
+		await expect(resolveBudgets({ cwd, includeUserConfig: false })).rejects.toThrow("budgets");
+
+		await writeConfig(JSON.stringify({ budgets: { wat: 1 } }));
+		await expect(resolveBudgets({ cwd, includeUserConfig: false })).rejects.toThrow('unknown budget "wat"');
+
+		await writeConfig(JSON.stringify({ budgets: { maxTrees: 0 } }));
+		await expect(resolveBudgets({ cwd, includeUserConfig: false })).rejects.toThrow("positive integer");
+	});
+
+	it("parses the §14.18 per-role model overrides and validates their shape", () => {
+		const config = parseZeAgentConfig(
+			JSON.stringify({ mainModel: "openai/gpt-5", treeModel: "anthropic/claude" }),
+			"t",
+		);
+		expect(config.mainModel).toBe("openai/gpt-5");
+		expect(config.treeModel).toBe("anthropic/claude");
+		expect(() => parseZeAgentConfig(JSON.stringify({ mainModel: 42 }), "t")).toThrow(ConfigError);
+	});
+});
