@@ -16,13 +16,17 @@
  * Save strategy per the P0.2 spike outcome (scripts/spike-fs.ts header):
  * write-temp + rename everywhere EXCEPT Windows, where rename-over-target is
  * unreliable under any out-of-process handle — there we direct-write with
- * flush (§14.2 fallback). Torn reads are a non-issue because every mutation
+ * flush (§14.2 fallback), keeping the previous good generation as
+ * `<path>.bak` and falling back to it on a parse failure (a mid-write kill
+ * is recoverable; §14.2). Torn READS are a non-issue because every mutation
  * is serialized through the in-process merge queue (§14.13): `mutate()`,
- * `saveTree()` and `saveForest()` all enqueue onto one promise chain and
- * drain one at a time, and reads queue behind pending writes.
+ * `saveTree()`/`addTree()` and `saveForest()` all enqueue onto one promise
+ * chain and drain one at a time, and reads queue behind pending writes.
+ * Trees enter the run ONLY via `addTree()` (blackboard + manifest in one
+ * queue slot — see its doc).
  */
 
-import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { safeArtifactPath } from "./tree/paths.ts";
 import { type Budgets, DEFAULT_BUDGETS, type Forest, type Tree } from "./tree/types.ts";
@@ -79,6 +83,14 @@ async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
 	if (process.platform === "win32") {
 		// P0.2: rename-over-target fails with EPERM under open reader handles on
 		// Windows; direct-write-with-flush is the adopted fallback (§14.2).
+		// The fallback is NOT atomic against a mid-write kill, so keep the
+		// previous good generation as <path>.bak before overwriting —
+		// readJson falls back to it on a parse failure (§14.2 recovery).
+		try {
+			await copyFile(path, `${path}.bak`);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // first write: nothing to back up
+		}
 		await writeFile(path, text, { flush: true });
 		return;
 	}
@@ -95,7 +107,22 @@ async function readJson<T>(path: string): Promise<T | undefined> {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
 	}
-	return JSON.parse(text) as T;
+	try {
+		return JSON.parse(text) as T;
+	} catch (parseError) {
+		// §14.2 recovery: a torn direct write (Windows mid-write kill) falls
+		// back to the previous good generation kept at <path>.bak.
+		if (process.platform === "win32") {
+			let bak: string;
+			try {
+				bak = await readFile(`${path}.bak`, "utf8");
+			} catch {
+				throw parseError;
+			}
+			return JSON.parse(bak) as T;
+		}
+		throw parseError;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +200,23 @@ export class BlackboardStore {
 	/** Persist one tree's blackboard document (§4.1: one JSON doc per tree). */
 	saveTree(tree: Tree): Promise<void> {
 		return this.enqueue(() => this.session.saveTree(tree));
+	}
+
+	/**
+	 * Add a NEW tree to the run atomically: its blackboard document and the
+	 * forest manifest entry land in one queue slot (§14.13). This is the ONLY
+	 * way trees should enter a run — a bare `saveTree` of a new tree leaves
+	 * the manifest stale, and `loadForest` would silently drop the tree on
+	 * crash recovery (§14.10).
+	 */
+	addTree(tree: Tree): Promise<void> {
+		return this.mutate(async ({ saveTree, loadForest, saveForest }) => {
+			await saveTree(tree);
+			const forest = await loadForest();
+			if (forest.trees[tree.root] === undefined) {
+				await saveForest({ ...forest, trees: { ...forest.trees, [tree.root]: tree } });
+			}
+		});
 	}
 
 	/**

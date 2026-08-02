@@ -250,18 +250,27 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 			if (answer.trim() !== "") target = answer.trim();
 		}
 
-		// additional in-scope entries: scope file + one chat question
+		// additional in-scope entries: taken from the scope file when it
+		// provides them (no re-ask); otherwise asked once in chat
 		const fileEntries = fileScope.scope ?? [];
-		if (fileEntries.length > 0) io.print(`scope file entries: ${fileEntries.join(", ")}`);
-		const scopeAnswer = await io.ask("Additional in-scope hosts/CIDRs (comma-separated, empty to skip):");
-		if (isQuit(scopeAnswer)) return { outcome: "aborted", reason: "aborted by user at scope prompt" };
-		const allowed = [...fileEntries, ...splitList(scopeAnswer)];
+		let allowed = [...fileEntries];
+		if (fileEntries.length > 0) {
+			io.print(`scope file entries: ${fileEntries.join(", ")}`);
+		} else {
+			const scopeAnswer = await io.ask("Additional in-scope hosts/CIDRs (comma-separated, empty to skip):");
+			if (isQuit(scopeAnswer)) return { outcome: "aborted", reason: "aborted by user at scope prompt" };
+			allowed = splitList(scopeAnswer);
+		}
 
 		const fileConstraints = fileScope.constraints ?? [];
-		if (fileConstraints.length > 0) io.print(`scope file constraints: ${fileConstraints.join("; ")}`);
-		const constraintAnswer = await io.ask("Rules of engagement / constraints (comma-separated, empty for none):");
-		if (isQuit(constraintAnswer)) return { outcome: "aborted", reason: "aborted by user at constraints prompt" };
-		const constraints = [...fileConstraints, ...splitList(constraintAnswer)];
+		let constraints = [...fileConstraints];
+		if (fileConstraints.length > 0) {
+			io.print(`scope file constraints: ${fileConstraints.join("; ")}`);
+		} else {
+			const constraintAnswer = await io.ask("Rules of engagement / constraints (comma-separated, empty for none):");
+			if (isQuit(constraintAnswer)) return { outcome: "aborted", reason: "aborted by user at constraints prompt" };
+			constraints = splitList(constraintAnswer);
+		}
 
 		scope = { target, allowed, constraints };
 

@@ -102,6 +102,65 @@ describe("confinement (§14.24, §17)", () => {
 	});
 });
 
+describe("addTree — atomic blackboard + manifest (§14.10)", () => {
+	it("a tree added via addTree is visible to loadForest immediately", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1");
+		const tree = makeTree();
+		await store.addTree(tree);
+
+		// manifest and blackboard landed together — no stale-manifest window
+		const manifest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
+		expect(manifest.trees).toEqual(["t1/a0"]);
+		const forest = await store.loadForest();
+		expect(forest.trees["t1/a0"]).toEqual(tree);
+	});
+
+	it("addTree of an already-listed tree does not duplicate the manifest", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1");
+		await store.addTree(makeTree());
+		await store.addTree(makeTree());
+		const manifest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
+		expect(manifest.trees).toEqual(["t1/a0"]);
+	});
+});
+
+describe("torn-write recovery (§14.2, win32 direct-write)", () => {
+	it.skipIf(process.platform !== "win32")(
+		"a torn main document falls back to <path>.bak on parse failure",
+		async () => {
+			const store = await BlackboardStore.createRun(worktree, "run-1");
+			const tree = makeTree();
+			// two generations: the second write backs the first (identical) one up
+			await store.saveTree(tree);
+			await store.saveTree(tree);
+			// …and a second manifest write so forest.json has a .bak too
+			await store.mutate(async ({ loadForest, saveForest }) => saveForest(await loadForest()));
+
+			// simulate a mid-write kill: half a JSON document in the main file
+			const path = store.treeBlackboardPath("t1/a0");
+			const good = await readFile(path, "utf8");
+			await writeFile(path, good.slice(0, Math.floor(good.length / 2)), "utf8");
+
+			// load falls back to the previous good generation
+			expect(await store.loadTree("t1/a0")).toEqual(tree);
+
+			// the same holds for the forest manifest
+			await writeFile(store.forestPath, "{ torn", "utf8");
+			const forest = await store.loadForest();
+			expect(forest.runID).toBe("run-1");
+		},
+	);
+
+	it.skipIf(process.platform !== "win32")("a corrupt main AND missing .bak still surfaces an error", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1");
+		// createRun wrote forest.json once (no prior generation → no .bak)
+		const { rm: rmFile } = await import("node:fs/promises");
+		await rmFile(`${store.forestPath}.bak`, { force: true });
+		await writeFile(store.forestPath, "{ not json", "utf8");
+		await expect(store.loadForest()).rejects.toThrow();
+	});
+});
+
 describe("merge queue (§14.13)", () => {
 	it("serializes concurrent mutations: no lost updates, one drain at a time", async () => {
 		const store = await BlackboardStore.createRun(worktree, "run-1");

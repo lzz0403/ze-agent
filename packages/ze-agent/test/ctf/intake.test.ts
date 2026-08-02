@@ -112,7 +112,7 @@ describe("runIntake state machine (§16/F2)", () => {
 		expect(result.scope!.target).toBe("https://target.htb");
 	});
 
-	it("--scope-file pre-seeds target, scope entries and constraints", async () => {
+	it("--scope-file pre-seeds target, scope entries and constraints (no re-ask when given)", async () => {
 		const scopeFile = join(worktree, "scope.json");
 		await writeFile(
 			scopeFile,
@@ -123,7 +123,8 @@ describe("runIntake state machine (§16/F2)", () => {
 			}),
 			"utf8",
 		);
-		const io = scriptedIo(["", "", "yes"]); // only the two merge questions + confirm
+		// both merge questions are skipped — only the confirm remains
+		const io = scriptedIo(["yes"]);
 		const result = await runIntake(io, baseOptions({ scopeFile }));
 
 		expect(result.outcome).toBe("run");
@@ -133,8 +134,10 @@ describe("runIntake state machine (§16/F2)", () => {
 			constraints: ["no brute force on /login"],
 		});
 		expect(io.output).toContain("scope file entries: file.htb, 10.0.0.0/8");
+		expect(io.output).not.toContain("? Additional in-scope");
+		expect(io.output).not.toContain("? Rules of engagement");
 		// --target beats the file
-		const io2 = scriptedIo(["", "", "yes"]);
+		const io2 = scriptedIo(["yes"]);
 		const result2 = await runIntake(io2, baseOptions({ scopeFile, target: "https://cli.htb", random: () => "ef01" }));
 		expect(result2.scope!.target).toBe("https://cli.htb");
 	});
