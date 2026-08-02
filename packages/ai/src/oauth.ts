@@ -1,4 +1,4 @@
-/** Type-only compatibility entry point for coding-agent extension OAuth declarations. */
+/** Type-only compatibility entry point for extension OAuth declarations. */
 export type {
 	OAuthAuthInfo,
 	OAuthCredentials,

@@ -54,7 +54,7 @@ export interface CredentialInfo {
  * Error semantics: `read` resolves `undefined` for missing entries. Methods
  * reject only on storage failure; `Models` wraps such rejections in
  * `ModelsError` with code "auth". Best-effort stores that serve an in-memory
- * view and record persistence errors internally (like coding-agent's
+ * view and record persistence errors internally (like an application-level
  * AuthStorage) are valid implementations.
  */
 export interface CredentialStore {

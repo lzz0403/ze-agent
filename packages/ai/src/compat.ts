@@ -6,7 +6,7 @@
  *
  * Existing apps switch imports from "@earendil-works/pi-ai" to
  * "@earendil-works/pi-ai/compat" unchanged; new code uses `createModels()`
- * and the provider factories. This module is deleted with the coding-agent
+ * and the provider factories. This compatibility module can be deleted with
  * ModelManager migration.
  */
 
