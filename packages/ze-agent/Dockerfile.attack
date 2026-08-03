@@ -35,10 +35,9 @@ RUN cd /opt/ze-agent && \
 	npm install --omit=dev --ignore-scripts --no-audit --no-fund && npm install -g .
 
 # The base image's own `runtime-agent` entrypoint reverse-connects to its
-# control plane and must be replaced, not reused (§13.6). It is CLEARED here:
-# the F6 web control plane will own the final process model, so the
-# entrypoint stays empty and the command merely defaults to the ze-agent CLI.
-ENTRYPOINT []
-CMD ["ze-agent"]
+# control plane and must be replaced, not reused (§13.6). ze-agent IS the
+# entrypoint, so `docker run ze-agent-attack <args…>` appends naturally
+# (`--serve`, `--target`, …); debug with `--entrypoint bash`.
+ENTRYPOINT ["ze-agent"]
 
 WORKDIR /workspace
