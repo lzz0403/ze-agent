@@ -292,9 +292,14 @@ exploit/  mirror/  source/  local-lab/   # agent 的产物分类目录
 ```bash
 docker compose up -d                    # 攻击端 + 可赢靶机
 docker compose up -d --profile hard     # 再加死局靶机
-# 浏览器 → http://127.0.0.1:4317,启动向导 target 填 http://lab:8080
+# 浏览器 → http://127.0.0.1:4317,按提示输入 bearer token
+#   (默认 ZE_WEB_TOKEN:ze-local-ctf-2026-change-me,建议自己设一个)
 docker compose down                     # 运行产物保留在 ./workspace/.ctf
 ```
+
+姿势说明:supervisor 在容器内绑 `0.0.0.0`(端口发布在任何 Docker 主机上都有效,
+不只是 Docker Desktop),应用对 `/api/*` 强制 bearer token,宿主只发布到
+`127.0.0.1`——局域网摸不到控制面。
 
 代码变更后重建:
 

@@ -336,9 +336,15 @@ The workspace root ships `docker-compose.yml` (agent + labs + `ze-net`) and
 ```bash
 docker compose up -d                    # agent + winnable lab
 docker compose up -d --profile hard     # + dead-ends lab
-# browser → http://127.0.0.1:4317, launch with target http://lab:8080
+# browser → http://127.0.0.1:4317 — enter the bearer token when prompted
+#   (default ZE_WEB_TOKEN: ze-local-ctf-2026-change-me; set your own)
 docker compose down                     # runs stay in ./workspace/.ctf
 ```
+
+Posture: the supervisor binds `0.0.0.0` inside the container (port publishing
+works on any Docker host, not just Docker Desktop), the app enforces the
+bearer token on every `/api/*` call, and the host publishes to `127.0.0.1`
+only — the LAN cannot reach the plane.
 
 Rebuild after code changes:
 
