@@ -284,7 +284,19 @@ exploit/  mirror/  source/  local-lab/   # agent 的产物分类目录
 
 ## 11. Docker 攻击镜像
 
-`ze-agent-attack:latest` = Kali Rolling 工具链(nmap、ffuf、sqlmap、nikto、hydra、john/hashcat、pwntools、impacket、gdb、binwalk、msfconsole、openvpn……)+ Node 24 + ze-agent。代码变更后重建:
+`ze-agent-attack:latest` = Kali Rolling 工具链(nmap、ffuf、sqlmap、nikto、hydra、john/hashcat、pwntools、impacket、gdb、binwalk、msfconsole、openvpn……)+ Node 24 + ze-agent。### Compose 一键起(攻击端 + 靶机同网)
+
+工作区根目录自带 `docker-compose.yml`(agent + 靶机 + `ze-net` 网络)和
+`workspace/ze-agent.json`(已预填,凭证留给你自己加):
+
+```bash
+docker compose up -d                    # 攻击端 + 可赢靶机
+docker compose up -d --profile hard     # 再加死局靶机
+# 浏览器 → http://127.0.0.1:4317,启动向导 target 填 http://lab:8080
+docker compose down                     # 运行产物保留在 ./workspace/.ctf
+```
+
+代码变更后重建:
 
 ```bash
 sh packages/ze-agent/scripts/pack-attack-deps.sh

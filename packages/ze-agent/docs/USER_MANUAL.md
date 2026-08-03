@@ -328,7 +328,19 @@ auto-resumed (revival of an archived tree's seed is your call, via `revive`).
 
 `ze-agent-attack:latest` = Kali Rolling toolchain (nmap, ffuf, sqlmap, nikto,
 hydra, john/hashcat, pwntools, impacket, gdb, binwalk, msfconsole, openvpn…)
-+ Node 24 + ze-agent. Rebuild after code changes:
++ Node 24 + ze-agent. ### Compose quickstart (attack + labs, one network)
+
+The workspace root ships `docker-compose.yml` (agent + labs + `ze-net`) and
+`workspace/ze-agent.json` (prefilled, credentials left to you):
+
+```bash
+docker compose up -d                    # agent + winnable lab
+docker compose up -d --profile hard     # + dead-ends lab
+# browser → http://127.0.0.1:4317, launch with target http://lab:8080
+docker compose down                     # runs stay in ./workspace/.ctf
+```
+
+Rebuild after code changes:
 
 ```bash
 sh packages/ze-agent/scripts/pack-attack-deps.sh
