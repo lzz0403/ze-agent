@@ -1,0 +1,416 @@
+# ze-agent User Manual
+
+**澤agent** — a dedicated CTF agent built on a recursive Tree-GoT engine: a main
+agent plants seed attack trees, tree agents execute and decompose recursively,
+per-tree blackboards coordinate evidence, and death percolates bottom-up until
+a flag is remotely verified or the forest is exhausted.
+
+[中文版用户手册 →](./USER_MANUAL.zh-CN.md)
+
+## Contents
+
+- [1. Requirements](#1-requirements)
+- [2. Getting ze-agent](#2-getting-ze-agent)
+- [3. First Boot & Configuration](#3-first-boot--configuration)
+- [4. Skills — Your Tradecraft Library](#4-skills--your-tradecraft-library)
+- [5. Running a Job from the CLI](#5-running-a-job-from-the-cli)
+- [6. The Single-Run Web Control Plane](#6-the-single-run-web-control-plane)
+- [7. Supervisor Mode (`--serve`)](#7-supervisor-mode---serve)
+- [8. The Web UI, Page by Page](#8-the-web-ui-page-by-page)
+- [9. HTTP API Reference](#9-http-api-reference)
+- [10. Run Artifacts](#10-run-artifacts)
+- [11. Docker — the Attack Image](#11-docker--the-attack-image)
+- [12. Sharing ze-agent](#12-sharing-ze-agent)
+- [13. Safety, Scope & Compliance](#13-safety-scope--compliance)
+- [14. Troubleshooting & FAQ](#14-troubleshooting--faq)
+
+---
+
+## 1. Requirements
+
+| Requirement | Notes |
+| --- | --- |
+| A model credential | A Kimi-compatible endpoint token (see [§3.3](#33-precedence--environment-variables)). Every LLM call (tree agents, main agent, verify/writeup) uses it. |
+| Node ≥ 22 + npm | Only when running from source (`npx tsx`). Not needed for the compiled binary. |
+| bun (optional) | Only to compile the binary yourself (`build:binary`). |
+| Docker (optional) | Required for the attack image (live targets, the full security toolchain). |
+
+There are two ways to run ze-agent, and they differ in what the user needs:
+
+| Mode | Command | Use it for |
+| --- | --- | --- |
+| Single run (CLI posture) | `ze-agent --target <url>` | One engagement at a time, terminal-first. |
+| Resident supervisor | `ze-agent --serve` | Settings, multiple concurrent runs, everything from the browser. |
+
+---
+
+## 2. Getting ze-agent
+
+### 2.1 From source
+
+```bash
+cd pi-main
+npm install
+npm run build
+cd packages/ze-agent
+npx tsx src/cli.ts --help
+```
+
+### 2.2 Compiled binary
+
+```bash
+cd packages/ze-agent
+npm run build:binary        # → dist/ze-agent(.exe) — single file, runtime embedded
+./dist/ze-agent --help      # runs with no Node/bun installed
+```
+
+Cross-compile for another platform with `bun build --compile --target bun-linux-x64 …`, or build inside the attack container for Linux.
+
+### 2.3 Docker attack image
+
+The prebuilt image `ze-agent-attack:latest` (Kali toolchain + ze-agent) is the
+recommended way to work on live targets — see [§11](#11-docker--the-attack-image).
+
+---
+
+## 3. First Boot & Configuration
+
+### 3.1 The config file `ze-agent.json`
+
+On first boot, ze-agent **seeds `~/.ze-agent/ze-agent.json`** with safe
+defaults when no config exists anywhere (no `--config`, no
+`<cwd>/ze-agent.json`, no user file). The seeded file deliberately contains
+**no credentials** — add those yourself. Edit the file directly, or use the
+web **Settings** page (which validates and keeps a `.bak`).
+
+Discovery order: `--config <path>` → `<cwd>/ze-agent.json` →
+`~/.ze-agent/ze-agent.json`. A ready-to-copy sample ships as
+`packages/ze-agent/ze-agent.example.json`.
+
+### 3.2 Every field
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `model` | string | Default model id for all roles (e.g. `"k3"`). |
+| `mainModel` / `treeModel` / `verifyModel` | string | Per-role model overrides, `provider/model` form (currently `kimi/<id>` only). |
+| `baseUrl` | string | Endpoint URL, e.g. `https://api.kimi.com/coding`. |
+| `token` | string | Direct access token. Prefer `credentials` over committing a raw token. |
+| `credentials` | string | Path to a JSON file with an `access_token` (checked on every request, so rotation is picked up). |
+| `budgets` | object | Any subset of the ten §9 budgets (table below). |
+| `maxConcurrentRuns` | number | Supervisor-only: cap on simultaneously active runs (default `2`). |
+| `webPort` | number | Web control plane port (default `4317`). |
+
+Invalid keys or values are **hard errors** — a silently ignored budget is a
+safety problem, so startup refuses to continue with the full problem list.
+
+### 3.3 Precedence & environment variables
+
+```
+CLI --model  >  ze-agent.json  >  ZE_* environment  >  built-in defaults
+```
+
+| Env var | Meaning |
+| --- | --- |
+| `ZE_KIMI_TOKEN` | Direct token (fallback for `token`). |
+| `ZE_KIMI_CREDENTIALS` | Credentials file path (fallback for `credentials`). |
+| `ZE_BASE_URL` | Endpoint URL (fallback for `baseUrl`). |
+| `ZE_MODEL` | Default model id (fallback for `model`). |
+| `SPIKE_*` | Legacy aliases of the four above, still honored. |
+
+Default credential file: `~/.kimi-code/credentials/kimi-code.json`.
+
+### 3.4 Budgets reference (`budgets` object)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `maxTrees` | 4 | Live seed trees (a dead tree frees its slot). |
+| `maxDepth` | 5 | Max lineage length in a tree. |
+| `maxNodesPerTree` | 16 | Agents per tree. |
+| `maxTotalNodes` | 48 | Agents across the forest. |
+| `maxIdeasPerTurn` | 3 | Decomposition fan-out per agent turn. |
+| `maxRefillsPerIdea` | 2 | Refill questions per idea before forced death. |
+| `maxConcurrentAgents` | 3 | Agent turns running at once per run. |
+| `agentTurnTimeoutSec` | 600 | Per-turn timeout; a timeout is an execution failure. |
+| `maxAgentRespawns` | 2 | Harness respawns for infrastructure failures. |
+| `patrolIntervalSec` | 120 | Main-agent patrol cadence. |
+
+CLI override: `--budget maxTrees=2 --budget maxTotalNodes=12` (repeatable).
+Runtime override (active run): the web **Budgets** form or
+`POST /api/runs/:id/budgets`.
+
+---
+
+## 4. Skills — Your Tradecraft Library
+
+Skills are **user-authored** playbooks; ze-agent ships only the loader and the
+format guide (`packages/ze-agent/skills/README.md` + `skills/template/SKILL.md`),
+never pre-written content.
+
+- **Location:** `~/.ze-agent/skills/<skill-name>/SKILL.md` (one directory per
+  skill; attachments live beside `SKILL.md`).
+- **Format:** YAML frontmatter — `name` (must equal the directory name,
+  lowercase-hyphen), `description` (the routing line agents see), optional
+  `disable-model-invocation`. The body follows the template: Checklist →
+  Tool-command cheatsheet → Payload examples → What looks promising → Known
+  dead ends.
+- **How agents use them:** the system prompt lists only `name` + `description`
+  (progressive disclosure). An agent pulls a full body on demand with the
+  `load_skill(name)` tool — unloaded skills cost no context. The launch-time
+  run discovers the library and prints what it found.
+- **Layering:** prompts are behavior rules, the blackboard is case facts,
+  skills are reusable tradecraft. Run-local dead ends belong on the
+  blackboard; global dead ends belong in a skill.
+
+---
+
+## 5. Running a Job from the CLI
+
+### 5.1 The intake walkthrough
+
+```bash
+npx tsx src/cli.ts --target http://127.0.0.1:8080      # from source
+./dist/ze-agent --target http://127.0.0.1:8080         # compiled binary
+```
+
+You will see, in order:
+
+1. The 澤agent banner (and `created default config: …` on first boot).
+2. **Collect** — questions for: authorized target, additional in-scope
+   hosts/CIDRs (comma-separated, empty skips), rules-of-engagement
+   constraints. `q` at any question aborts.
+3. **Confirm** — the full scope and budgets rendered; only an explicit `yes`
+   starts the run. `no`/`edit` loops back to collect.
+4. `run created: <worktree>/.ctf/<runID>/` — the engine takes over: main
+   agent generates seeds, trees grow, progress lines stream.
+5. **Terminal phase** — automatic verify + writeup:
+   `terminal verdict: …; writeup: …/writeup.md`.
+
+### 5.2 Starting without `--target`
+
+Bare `ze-agent` (or `ze-agent --web`) boots the same intake and simply **asks**
+for the target interactively. Nothing else changes.
+
+### 5.3 Scope file (`--scope-file`)
+
+Pre-seed the intake from JSON (anything missing is still asked):
+
+```json
+{
+  "target": "https://target.htb",
+  "scope": ["target.htb", "10.10.10.0/24"],
+  "constraints": ["no brute force on /login"]
+}
+```
+
+### 5.4 During the run
+
+| Input | Effect |
+| --- | --- |
+| `revive <recordID> <reason>` | The only revival channel: flips a dead idea record back to `alive` (never cascades) and wakes its owner. Example: `revive t2/r7 a WAF bypass exists via encoding`. |
+| `quit` / `q` / `exit` / `abort` | Aborts the run; every session and blackboard stays on disk. |
+| `Ctrl+C` | Same as `quit` (root `AbortController`). |
+
+### 5.5 What you get
+
+- **Flag found & remotely verified** → the forest halts, verify re-checks the
+  proof standard, the writeup carries the winning lineage.
+- **Forest exhausted** → the unresolved report: per-tree chains, death
+  reasons, blocked agents, refused/untried ideas, your revivals.
+- Everything is preserved under `.ctf/<runID>/` ([§10](#10-run-artifacts)).
+
+---
+
+## 6. The Single-Run Web Control Plane
+
+Add `--web` to any single run to embed the control plane (default
+`http://127.0.0.1:4317`):
+
+```bash
+ze-agent --web --target <url>         # control plane alongside the CLI run
+ze-agent --web-intake --target <url>  # also answer the intake in the browser
+ze-agent --web-host 0.0.0.0 --web-token <≥16 chars> --target <url>  # remote access
+```
+
+The plane serves runs, forest, trees, transcripts, artifacts and the live SSE
+feed, plus revive / wake / budgets / abort controls — the same entries as the
+CLI. Only one run is attached; history stays browsable.
+
+---
+
+## 7. Supervisor Mode (`--serve`)
+
+```bash
+ze-agent --serve
+# web control plane: http://127.0.0.1:4317
+```
+
+The resident supervisor hosts the web UI plus **N in-process engine runs**
+(default cap `maxConcurrentRuns: 2`; launches beyond the cap are refused with
+the reason). Use it to:
+
+- manage settings from the browser (no hand-editing JSON),
+- launch runs from the **Launch wizard** (the form *is* the intake),
+- watch and steer every active run from its **Console**,
+- keep all history (`.ctf/`) browsable across restarts.
+
+`Ctrl+C` aborts every run and closes the plane. Remote binding follows the
+same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
+
+---
+
+## 8. The Web UI, Page by Page
+
+| Page | What it does |
+| --- | --- |
+| **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags. Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
+| **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. The user skill library is listed on the side. |
+| **Launch** | The wizard: target (required), scope / constraints (comma-separated), budget overrides, role-model overrides. Refusals (cap, missing model) come back with the full reason list. |
+| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, or plain text (answers an open question). Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
+| **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
+| **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
+| **Intake** | Answers intake questions in the browser (single-run `--web-intake` posture). |
+
+---
+
+## 9. HTTP API Reference
+
+All endpoints are JSON unless noted. Controls accept only the **active** run
+(reads work for any run on disk). When a token is configured it is required on
+every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
+`?token=`).
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/runs` | List runs (+ current intake view). |
+| `POST /api/runs` | **Launch a run** from the wizard → `201 { runID }` or `409 { problems }`. |
+| `GET /api/intake` | Current intake/question view. |
+| `POST /api/intake/confirm` | Answer the pending intake question. |
+| `GET /api/runs/:id/forest` | Forest summary: snapshot, budgets, trees, leftover seeds. |
+| `GET /api/runs/:id/trees/:root` | The tree's full blackboard (agents + records). |
+| `GET /api/runs/:id/trees/:root/agents/:aid/transcript` | The agent's JSONL session entries. |
+| `GET /api/runs/:id/artifacts` | List run artifacts. |
+| `GET /api/runs/:id/artifacts/<path>` | Download one artifact (symlink-escape checked). |
+| `GET /api/runs/:id/events` | SSE live feed (`Last-Event-ID` replay, heartbeat). |
+| `GET /api/runs/:id/console` | Console view: active?, pendingQuestion?, result?. |
+| `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, or an answer). |
+| `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea` (unknown/alive → `409`). |
+| `POST /api/runs/:id/wake` | `{ agentID }` → the §7 wake path (running/dead → `409`). |
+| `POST /api/runs/:id/budgets` | Budget overrides → re-resolved, effective next admission. |
+| `POST /api/runs/:id/abort` | Root `AbortController` — the run ends aborted. |
+| `GET /api/settings` | Effective `ze-agent.json` (+ path, problems). |
+| `PUT /api/settings` | Validate + atomically rewrite `ze-agent.json` (keeps `.bak`). |
+| `GET /api/skills` | The user skill index (+ diagnostics). |
+| `GET /api/skills/:name` | One skill body. |
+
+---
+
+## 10. Run Artifacts
+
+Every run lives in `<worktree>/.ctf/<runID>/`:
+
+```
+forest.json                          # run manifest (budgets, tree list, flag)
+trees/<root>/blackboard.json         # the tree's full record set (evidence, dead ideas + reasons, revivals)
+trees/<root>/agents/<agentID>.json   # per-agent state
+trees/<root>/sessions/*.jsonl        # each agent's persistent harness session (replay/forensics)
+writeup.md                           # the terminal report
+exploit/  mirror/  source/  local-lab/   # agent artifact categories
+```
+
+Blackboards are the audit trail: observations with sources, claims with
+evidence refs, ideas with `alive`/`dead` status and their `death` reason, and
+every user revival. History runs are read-only for the UI; they are never
+auto-resumed (revival of an archived tree's seed is your call, via `revive`).
+
+---
+
+## 11. Docker — the Attack Image
+
+`ze-agent-attack:latest` = Kali Rolling toolchain (nmap, ffuf, sqlmap, nikto,
+hydra, john/hashcat, pwntools, impacket, gdb, binwalk, msfconsole, openvpn…)
++ Node 24 + ze-agent. Rebuild after code changes:
+
+```bash
+sh packages/ze-agent/scripts/pack-attack-deps.sh
+docker build -t ze-agent-attack -f packages/ze-agent/Dockerfile.attack packages/ze-agent
+```
+
+Run against a target, mounting only the workspace:
+
+```bash
+docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
+  -v "$PWD:/workspace" -w /workspace \
+  ze-agent-attack --serve                    # or: ze-agent-attack --target <url>
+```
+
+- **VPN ranges (HTB/THM):** run openvpn **inside** the container —
+  add `--device /dev/net/tun` (the caps above are already required by nmap).
+- **Reverse shells:** publish the listener port, `-p 9000:9000`, and give
+  targets the **host** IP as the callback address.
+- **Credentials:** pass via the mounted `ze-agent.json` or `-e ZE_KIMI_TOKEN`;
+  never bake tokens into the image.
+
+---
+
+## 12. Sharing ze-agent
+
+| Way | You send | Recipient needs |
+| --- | --- | --- |
+| Binary | `ze-agent(.exe)` + `ze-agent.example.json` | Rename the example to `ze-agent.json`, fill **their own** credentials; optional `~/.ze-agent/skills/`. Then `ze-agent --serve`. |
+| Docker image | `docker save ze-agent-attack \| gzip > ze-agent-attack.tar.gz` | `docker load`, then `docker run … ze-agent-attack --serve`. Full toolchain included. |
+
+Three rules for recipients: use **your own** credentials (never share tokens);
+run against authorized targets only, in a container or a dedicated machine
+(ze-agent has no sandbox — the scope hook is a compliance gate, not a
+sandbox); change `webPort` when running several instances on one host.
+
+---
+
+## 13. Safety, Scope & Compliance
+
+- **Authorized targets only.** The intake makes scope explicit and confirmed;
+  generated ideas may not invent new targets, and a `tool_call` policy hook
+  blocks agent commands whose hosts fall outside the confirmed scope
+  (domains, IPs, CIDRs — subdomains of an allowed host pass).
+- **No sandbox.** ze-agent executes tools with the launching user's
+  permissions. For live targets use the attack container or a dedicated,
+  disposable machine.
+- **Blackboard integrity.** Agents never read or write `.ctf/` files (blocked
+  by the same hook); the orchestrator is the only writer.
+- **Flags are proven remotely.** Placeholder/local flags never qualify; the
+  terminal phase re-verifies before reporting success.
+- **Network exposure.** The web plane binds `127.0.0.1` by default; anything
+  beyond requires an explicit host flag plus a ≥16-char bearer token.
+
+---
+
+## 14. Troubleshooting & FAQ
+
+**`no live model configured`** — no token found. Set `credentials`/`token` in
+`ze-agent.json` (or `ZE_KIMI_TOKEN`), check `baseUrl`, and confirm the
+credentials file is not expired.
+
+**A run sits idle with no new records** — a stalled chain is woken by the
+patrol automatically (up to ~`patrolIntervalSec`). You can also wake a
+specific agent manually: Console input `wake t1/a2`, or the wake form.
+
+**`parse failure` / respawns in the log** — a turn ended without
+`submit_turn_result`; the engine retries in a fresh harness
+(`maxAgentRespawns`). Repeated failures leave the idea **alive but blocked**
+(highlighted in the digest) — wake it, or revive an ancestor with new
+direction.
+
+**Port already in use on 4317** — another ze-agent holds the web port; set a
+different `webPort` (config or `ze-agent.json`).
+
+**Windows notes** — Git Bash works fine; `sleep`-style commands are
+PowerShell-compatible; 9p-mounted workspaces use direct-write blackboard
+saves by design.
+
+**A wrong idea died** — that is what `revive` is for: `revive <recordID>
+<reason>` from the CLI, the Console input line, or the dead card's button.
+Revival never cascades and is listed in the final writeup.
+
+**Where are tokens stored?** Only in your `ze-agent.json` (`token`) or the
+credentials file it points to — never in run artifacts, blackboards, or the
+binary.

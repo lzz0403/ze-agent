@@ -1,0 +1,343 @@
+# ze-agent 用户手册
+
+**澤agent**——专用 CTF agent，基于递归 Tree-GoT 引擎：main agent 播种攻击树，
+树 agent 递归地执行与分解，每棵树的黑板协调证据，死亡自底向上渗透，直到
+某个 flag 通过远程验证，或整片森林耗尽。
+
+[English User Manual →](./USER_MANUAL.md)
+
+## 目录
+
+- [1. 环境要求](#1-环境要求)
+- [2. 获取 ze-agent](#2-获取-ze-agent)
+- [3. 首次启动与配置](#3-首次启动与配置)
+- [4. 技能库——你的套路知识层](#4-技能库你的套路知识层)
+- [5. 从 CLI 发起一次任务](#5-从-cli-发起一次任务)
+- [6. 单 run 的 Web 控制面](#6-单-run-的-web-控制面)
+- [7. 常驻 Supervisor 模式(`--serve`)](#7-常驻-supervisor-模式---serve)
+- [8. Web 界面逐页说明](#8-web-界面逐页说明)
+- [9. HTTP API 参考](#9-http-api-参考)
+- [10. 运行产物](#10-运行产物)
+- [11. Docker 攻击镜像](#11-docker-攻击镜像)
+- [12. 分享 ze-agent 给他人](#12-分享-ze-agent-给他人)
+- [13. 安全、Scope 与合规](#13-安全scope-与合规)
+- [14. 故障排查与常见问题](#14-故障排查与常见问题)
+
+---
+
+## 1. 环境要求
+
+| 要求 | 说明 |
+| --- | --- |
+| 模型凭证 | Kimi 兼容端点的 token(见 [§3.3](#33-优先级与环境变量))。所有 LLM 调用(树 agent、main agent、verify/writeup)都依赖它。 |
+| Node ≥ 22 + npm | 仅源码运行(`npx tsx`)时需要;编译后的二进制不需要。 |
+| bun(可选) | 仅自己编译二进制(`build:binary`)时需要。 |
+| Docker(可选) | 使用攻击镜像(真实靶机、完整安全工具链)时需要。 |
+
+ze-agent 有两种运行方式,对用户的要求不同:
+
+| 方式 | 命令 | 适用场景 |
+| --- | --- | --- |
+| 单 run(CLI 姿势) | `ze-agent --target <url>` | 一次只打一场,终端为主。 |
+| 常驻 supervisor | `ze-agent --serve` | 浏览器里做配置、同时跑多个 run、全流程网页操作。 |
+
+---
+
+## 2. 获取 ze-agent
+
+### 2.1 源码运行
+
+```bash
+cd pi-main
+npm install
+npm run build
+cd packages/ze-agent
+npx tsx src/cli.ts --help
+```
+
+### 2.2 编译二进制
+
+```bash
+cd packages/ze-agent
+npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运行时
+./dist/ze-agent --help      # 无 Node/bun 环境也能运行
+```
+
+跨平台:用 `bun build --compile --target bun-linux-x64 …` 交叉编译,或直接在攻击容器里构建 Linux 版。
+
+### 2.3 Docker 攻击镜像
+
+预构建的 `ze-agent-attack:latest`(Kali 工具链 + ze-agent)是打真实靶机的推荐方式——见 [§11](#11-docker-攻击镜像)。
+
+---
+
+## 3. 首次启动与配置
+
+### 3.1 配置文件 `ze-agent.json`
+
+首次启动时,如果任何地方都没有配置(没有 `--config`、没有 `<cwd>/ze-agent.json`、没有用户级文件),ze-agent 会**自动播种 `~/.ze-agent/ze-agent.json`**。生成的文件**刻意不含凭证**——请自行添加。可以直接编辑该文件,也可以用 web **设置页**(带校验,保存自动留 `.bak`)。
+
+发现顺序:`--config <路径>` → `<cwd>/ze-agent.json` → `~/.ze-agent/ze-agent.json`。可直接复制 `packages/ze-agent/ze-agent.example.json`。
+
+### 3.2 全部字段
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `model` | string | 所有角色的默认模型 id(如 `"k3"`)。 |
+| `mainModel` / `treeModel` / `verifyModel` | string | 按角色的模型覆盖,`provider/model` 形式(目前仅支持 `kimi/<id>`)。 |
+| `baseUrl` | string | 端点 URL,如 `https://api.kimi.com/coding`。 |
+| `token` | string | 直接 token。建议用 `credentials`,别把明文 token 提交进仓库。 |
+| `credentials` | string | 凭证 JSON 文件路径(含 `access_token`;每次请求都重读,轮换自动生效)。 |
+| `budgets` | object | §9 十个预算键的任意子集(下表)。 |
+| `maxConcurrentRuns` | number | 仅 supervisor:同时活跃 run 的上限(默认 `2`)。 |
+| `webPort` | number | Web 控制面端口(默认 `4317`)。 |
+
+非法键或非法值是**硬错误**——被静默忽略的预算是安全问题,启动会拒绝并列出全部问题。
+
+### 3.3 优先级与环境变量
+
+```
+CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
+```
+
+| 环境变量 | 含义 |
+| --- | --- |
+| `ZE_KIMI_TOKEN` | 直接 token(`token` 的回退)。 |
+| `ZE_KIMI_CREDENTIALS` | 凭证文件路径(`credentials` 的回退)。 |
+| `ZE_BASE_URL` | 端点 URL(`baseUrl` 的回退)。 |
+| `ZE_MODEL` | 默认模型 id(`model` 的回退)。 |
+| `SPIKE_*` | 上述四个的旧别名,仍然生效。 |
+
+默认凭证文件:`~/.kimi-code/credentials/kimi-code.json`。
+
+### 3.4 预算参考(`budgets` 对象)
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `maxTrees` | 4 | 同时存活的种子树(死树让位)。 |
+| `maxDepth` | 5 | 树内 lineage 最大长度。 |
+| `maxNodesPerTree` | 16 | 每棵树的 agent 数。 |
+| `maxTotalNodes` | 48 | 全森林 agent 数。 |
+| `maxIdeasPerTurn` | 3 | 每个 agent 轮次的分解扇出。 |
+| `maxRefillsPerIdea` | 2 | 每个 idea 的 refill 提问上限,到顶强制判死。 |
+| `maxConcurrentAgents` | 3 | 单 run 内并发的 agent 轮次。 |
+| `agentTurnTimeoutSec` | 600 | 单轮超时;超时按执行失败处理。 |
+| `maxAgentRespawns` | 2 | 基础设施失败时的 harness 重开次数。 |
+| `patrolIntervalSec` | 120 | main agent 巡逻周期。 |
+
+CLI 覆盖:`--budget maxTrees=2 --budget maxTotalNodes=12`(可重复)。
+运行中覆盖(活跃 run):web 的 **Budgets** 表单或 `POST /api/runs/:id/budgets`。
+
+---
+
+## 4. 技能库——你的套路知识层
+
+技能是**用户自编**的打法手册;ze-agent 只提供加载机制和格式指南(`packages/ze-agent/skills/README.md` + `skills/template/SKILL.md`),不预写任何内容。
+
+- **位置**:`~/.ze-agent/skills/<技能名>/SKILL.md`(一技能一目录;附件放在 `SKILL.md` 旁边)。
+- **格式**:YAML frontmatter——`name`(必须等于目录名,小写连字符)、`description`(agent 用来路由判断的一行)、可选 `disable-model-invocation`。正文按模板五段:Checklist → 工具命令速查 → Payload 样例 → 判据(什么算有戏)→ 已知死路。
+- **agent 怎么用**:系统提示词只列 `name` + `description`(渐进披露);agent 按需用 `load_skill(name)` 工具拉取正文——不加载不占上下文。启动 run 时会发现技能库并打印清单。
+- **三层分工**:提示词是行为规则,黑板是本案事实,技能是可复用套路。本案死路进黑板(死 idea 记录);全局死路进技能。
+
+---
+
+## 5. 从 CLI 发起一次任务
+
+### 5.1 Intake 流程
+
+```bash
+npx tsx src/cli.ts --target http://127.0.0.1:8080      # 源码
+./dist/ze-agent --target http://127.0.0.1:8080         # 二进制
+```
+
+你依次看到:
+
+1. 澤agent banner(首次启动还会看到 `created default config: …`)。
+2. **collect**——依次询问:授权目标、附加 scope(逗号分隔,可空)、交战约束。任何问题时输 `q` 中止。
+3. **confirm**——完整 scope 与预算渲染出来,只有明确输 `yes` 才开始;`no`/`edit` 回到收集。
+4. `run created: <worktree>/.ctf/<runID>/`——引擎接管:main agent 播种、树生长、进度行滚动。
+5. **终局**——自动 verify + writeup:`terminal verdict: …; writeup: …/writeup.md`。
+
+### 5.2 不带 `--target` 启动
+
+裸 `ze-agent`(或 `ze-agent --web`)同样进入 intake,**直接在对话里问你目标**。其余完全一致。
+
+### 5.3 Scope 文件(`--scope-file`)
+
+用 JSON 预填 intake(缺的部分仍会询问):
+
+```json
+{
+  "target": "https://target.htb",
+  "scope": ["target.htb", "10.10.10.0/24"],
+  "constraints": ["no brute force on /login"]
+}
+```
+
+### 5.4 运行中的输入
+
+| 输入 | 效果 |
+| --- | --- |
+| `revive <recordID> <理由>` | 唯一复活通道:把死 idea 记录翻回 `alive`(绝不级联),并唤醒其属主。例:`revive t2/r7 编码绕过应该可行`。 |
+| `quit` / `q` / `exit` / `abort` | 中止 run;所有会话和黑板保留在盘上。 |
+| `Ctrl+C` | 等同 `quit`(根 `AbortController`)。 |
+
+### 5.5 你会得到什么
+
+- **拿到 flag 且远程验证通过** → 森林停火,verify 复核证明标准,writeup 携带 winning lineage。
+- **森林耗尽** → unresolved 报告:每棵树探索过的链、死亡原因、被阻 agent、被拒/未试的 idea、你的全部复活记录。
+- 一切保留在 `.ctf/<runID>/`(见 [§10](#10-运行产物))。
+
+---
+
+## 6. 单 run 的 Web 控制面
+
+任意单 run 加 `--web` 即内嵌控制面(默认 `http://127.0.0.1:4317`):
+
+```bash
+ze-agent --web --target <url>         # CLI 跑,同时有控制面
+ze-agent --web-intake --target <url>  # intake 也在浏览器里答
+ze-agent --web-host 0.0.0.0 --web-token <≥16位> --target <url>  # 远程访问
+```
+
+控制面提供:run 列表、森林、树、transcript、产物、SSE 实时流,以及 revive / wake / 预算 / abort 控制——与 CLI 完全同入口。单 run 附着;历史 run 可浏览。
+
+---
+
+## 7. 常驻 Supervisor 模式(`--serve`)
+
+```bash
+ze-agent --serve
+# web control plane: http://127.0.0.1:4317
+```
+
+常驻 supervisor 宿主 web UI 和 **N 个进程内引擎 run**(默认上限 `maxConcurrentRuns: 2`;超限的启动会被拒绝并给出原因)。用它:
+
+- 在浏览器里管理设置(不用手改 JSON);
+- 用**启动向导**发起 run(表单即 intake);
+- 在每个 run 的**控制台**观察和操控;
+- 重启后照样浏览全部历史(`.ctf/`)。
+
+`Ctrl+C` 中止所有 run 并关闭控制面。远程绑定同规则:`--web-host <host> --web-token <≥16位>`。
+
+---
+
+## 8. Web 界面逐页说明
+
+| 页面 | 功能 |
+| --- | --- |
+| **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
+| **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。侧边栏展示技能库。 |
+| **启动** | 启动向导:目标(必填)、scope / 约束(逗号分隔)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
+| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、或普通文本(回答待答问题)。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
+| **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
+| **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
+| **接入确认** | 单 run 的 `--web-intake` 姿势下,在浏览器里回答 intake 问题。 |
+
+---
+
+## 9. HTTP API 参考
+
+除注明外均为 JSON。控制类端点只接受**活跃 run**(读取对盘上任何 run 开放)。配置了 token 后,所有 `/api/*` 调用必须携带(`Authorization: Bearer <token>`;SSE 也接受 `?token=`)。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /api/runs` | run 列表(含当前 intake 视图)。 |
+| `POST /api/runs` | **启动 run**(向导载荷)→ `201 { runID }` 或 `409 { problems }`。 |
+| `GET /api/intake` | 当前 intake/问题视图。 |
+| `POST /api/intake/confirm` | 回答等待中的 intake 问题。 |
+| `GET /api/runs/:id/forest` | 森林摘要:快照、预算、树、leftover 种子。 |
+| `GET /api/runs/:id/trees/:root` | 该树完整黑板(agent + 全部记录)。 |
+| `GET /api/runs/:id/trees/:root/agents/:aid/transcript` | 该 agent 的 JSONL 会话条目。 |
+| `GET /api/runs/:id/artifacts` | run 产物列表。 |
+| `GET /api/runs/:id/artifacts/<path>` | 下载单个产物(防符号链接逃逸)。 |
+| `GET /api/runs/:id/events` | SSE 实时流(`Last-Event-ID` 重放、心跳)。 |
+| `GET /api/runs/:id/console` | 控制台视图:active?、pendingQuestion?、result?。 |
+| `POST /api/runs/:id/console/input` | 一行控制台输入(`revive…`、`wake <agent>`、或问题答案)。 |
+| `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea`(未知/存活 → `409`)。 |
+| `POST /api/runs/:id/wake` | `{ agentID }` → §7 唤醒路径(运行中/已死 → `409`)。 |
+| `POST /api/runs/:id/budgets` | 预算覆盖 → 重新解析,下一次准入生效。 |
+| `POST /api/runs/:id/abort` | 根 `AbortController`,run 以 aborted 结束。 |
+| `GET /api/settings` | 当前生效的 `ze-agent.json`(含路径、问题)。 |
+| `PUT /api/settings` | 校验并原子重写 `ze-agent.json`(留 `.bak`)。 |
+| `GET /api/skills` | 用户技能索引(含诊断)。 |
+| `GET /api/skills/:name` | 单个技能正文。 |
+
+---
+
+## 10. 运行产物
+
+每个 run 落在 `<worktree>/.ctf/<runID>/`:
+
+```
+forest.json                          # run 清单(预算、树列表、flag)
+trees/<root>/blackboard.json         # 该树全部记录(证据、死 idea + 死因、复活史)
+trees/<root>/agents/<agentID>.json   # 每个 agent 的状态
+trees/<root>/sessions/*.jsonl        # 每个 agent 的持久会话(复盘/取证)
+writeup.md                           # 终局报告
+exploit/  mirror/  source/  local-lab/   # agent 的产物分类目录
+```
+
+黑板即审计轨迹:带来源的观察、带证据引用的 claim、带 `alive`/`dead` 状态和 `death` 死因的 idea、以及每一次用户复活。历史 run 在 UI 中只读;归档的树永不自动恢复(复活归档树的种子由你决定,用 `revive`)。
+
+---
+
+## 11. Docker 攻击镜像
+
+`ze-agent-attack:latest` = Kali Rolling 工具链(nmap、ffuf、sqlmap、nikto、hydra、john/hashcat、pwntools、impacket、gdb、binwalk、msfconsole、openvpn……)+ Node 24 + ze-agent。代码变更后重建:
+
+```bash
+sh packages/ze-agent/scripts/pack-attack-deps.sh
+docker build -t ze-agent-attack -f packages/ze-agent/Dockerfile.attack packages/ze-agent
+```
+
+打靶运行,只挂载工作区:
+
+```bash
+docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
+  -v "$PWD:/workspace" -w /workspace \
+  ze-agent-attack --serve                    # 或:ze-agent-attack --target <url>
+```
+
+- **VPN 靶场(HTB/THM)**:openvpn 在**容器内**起——加 `--device /dev/net/tun`(上面的 caps 本来就是 nmap 需要的)。
+- **reverse shell**:映射监听端口 `-p 9000:9000`,回连地址填**宿主机** IP。
+- **凭证**:随挂载的 `ze-agent.json` 传入,或 `-e ZE_KIMI_TOKEN`;**绝不**把 token 打进镜像。
+
+---
+
+## 12. 分享 ze-agent 给他人
+
+| 方式 | 你提供 | 对方需要 |
+| --- | --- | --- |
+| 二进制 | `ze-agent(.exe)` + `ze-agent.example.json` | 把示例改名为 `ze-agent.json`,填**自己的**凭证;可选 `~/.ze-agent/skills/`。然后 `ze-agent --serve`。 |
+| Docker 镜像 | `docker save ze-agent-attack \| gzip > ze-agent-attack.tar.gz` | `docker load` 后 `docker run … ze-agent-attack --serve`。含完整工具链。 |
+
+给对方的三条须知:凭证**各用各的**(绝不分享 token);只在授权目标上使用,且在容器或专用一次性机器里跑(ze-agent 无沙盒——scope 钩子是合规闸,不是沙箱);同机多实例记得改 `webPort`。
+
+---
+
+## 13. 安全、Scope 与合规
+
+- **仅限授权目标。** intake 让 scope 显式化并经确认;生成的 idea 不得发明新目标;`tool_call` 策略钩子会拦截目标主机超出已确认 scope(域名/IP/CIDR,允许子域)的 agent 命令。
+- **无沙盒。** ze-agent 以启动用户的权限执行工具。真实靶机请用攻击容器或专用一次性机器。
+- **黑板完整性。** agent 永不读写 `.ctf/` 文件(同一钩子拦截);orchestrator 是唯一写者。
+- **flag 必须远程证明。** 占位/本地 flag 永不作数;终局阶段在报告成功前会复核。
+- **网络暴露。** web 控制面默认绑 `127.0.0.1`;绑定其他地址必须显式 host 旗标 + ≥16 位 bearer token。
+
+---
+
+## 14. 故障排查与常见问题
+
+**`no live model configured`** —— 没找到 token。在 `ze-agent.json` 配置 `credentials`/`token`(或 `ZE_KIMI_TOKEN`),检查 `baseUrl`,确认凭证文件未过期。
+
+**run 闲着没有新记录** —— 停滞的链会被巡逻自动唤醒(最多等一个 `patrolIntervalSec`)。也可以手动唤醒指定 agent:控制台输入 `wake t1/a2`,或用唤醒表单。
+
+**日志里出现 `parse failure` / respawn** —— 某轮没有用 `submit_turn_result` 收尾;引擎会用新 harness 重试(`maxAgentRespawns` 次)。反复失败会把该 idea 标记为**存活但受阻**(digest 高亮)——唤醒它,或带新方向 revive 它的某个祖先。
+
+**4317 端口被占** —— 另一个 ze-agent 实例占着 web 端口;改 `webPort`。
+
+**Windows 说明** —— Git Bash 可用;`sleep` 类命令兼容 PowerShell;9p 挂载的工作区按设计使用直写保存黑板。
+
+**冤枉死了一条好链** —— 这正是 `revive` 的用途:CLI、控制台输入行或死卡片按钮,`revive <recordID> <理由>`。复活不级联,且会写进最终 writeup。
+
+**token 存在哪?** 只在你的 `ze-agent.json`(`token`)或它指向的凭证文件里——绝不进运行产物、黑板或二进制。

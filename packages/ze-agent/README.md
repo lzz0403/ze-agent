@@ -5,6 +5,8 @@ The binary boots directly into authorized-target intake; it does not expose the
 coding assistant modes, extension manager, package manager, RPC mode, or session
 UI inherited from the original fork.
 
+**📖 User Manual: [English](docs/USER_MANUAL.md) · [中文](docs/USER_MANUAL.zh-CN.md)**
+
 ## Run
 
 ```bash
