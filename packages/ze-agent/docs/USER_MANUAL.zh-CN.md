@@ -254,7 +254,7 @@ ze-agent --serve
 | 页面 | 功能 |
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
-| **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。侧边栏展示技能库。 |
+| **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
 | **启动** | 启动向导:目标(必填)、scope / 约束(逗号分隔)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
 | **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、或普通文本(回答待答问题)。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |

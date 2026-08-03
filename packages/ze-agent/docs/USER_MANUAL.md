@@ -292,7 +292,7 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 | Page | What it does |
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags. Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
-| **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. The user skill library is listed on the side. |
+| **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. The user skill library is listed on the side. |
 | **Launch** | The wizard: target (required), scope / constraints (comma-separated), budget overrides, role-model overrides. Refusals (cap, missing model) come back with the full reason list. |
 | **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, or plain text (answers an open question). Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |

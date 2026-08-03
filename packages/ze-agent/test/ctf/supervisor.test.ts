@@ -223,6 +223,35 @@ describe("supervisor launches (§13.9)", () => {
 		}
 	}, 20_000);
 
+	it("launch picks up credentials written after boot — no supervisor restart needed", async () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", undefined);
+		vi.stubEnv("SPIKE_KIMI_TOKEN", undefined);
+		vi.stubEnv("ZE_KIMI_CREDENTIALS", "C:/nonexistent/env-creds.json");
+		vi.stubEnv("SPIKE_KIMI_CREDENTIALS", undefined);
+		// Boot WITHOUT any model config (no injected live, empty worktree).
+		const manager = new RunManager({ worktree, budgets: TEST_BUDGETS, maxConcurrentRuns: 1, skills: [] });
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const refused = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(refused.status).toBe(409);
+			expect(((await refused.json()) as { problems: string[] }).problems.join("\n")).toMatch(/no live model/);
+
+			// The user then writes credentials through the settings surface…
+			await writeFile(
+				join(worktree, "ze-agent.json"),
+				JSON.stringify({ model: "k3", baseUrl: "http://127.0.0.1:1", token: "tok" }),
+			);
+			// …and the very next launch resolves them — no restart needed.
+			const accepted = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(accepted.status).toBe(201);
+		} finally {
+			vi.unstubAllEnvs();
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 20_000);
+
 	it("keeps two runs' registries isolated: controls address their run by id", async () => {
 		const plane = await startWebControlPlane({ worktree, port: 0 });
 		try {

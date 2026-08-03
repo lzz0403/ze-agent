@@ -15,7 +15,7 @@
  */
 
 import { BlackboardStore, type RunInfo } from "../blackboard.ts";
-import { parseBudgetOverrides } from "../config.ts";
+import { parseBudgetOverrides, resolveBudgets } from "../config.ts";
 import { type ConfirmedScope, generateRunID } from "../intake.ts";
 import type { Api, Model, Models, Skill } from "../pi.ts";
 import {
@@ -162,6 +162,32 @@ export class RunManager implements SupervisorApi {
 		this.plane = plane;
 	}
 
+	/**
+	 * Re-resolve the settings file (ze-agent.json) into live-API and role-model
+	 * config. Runs on every launch so settings edits are hot (no restart);
+	 * undefined when the file is absent or invalid (boot options then apply).
+	 */
+	private async resolveLiveConfig(): Promise<{ liveApi: LiveApiConfig; roleModels: RoleModelNames } | undefined> {
+		try {
+			const resolved = await resolveBudgets({ cwd: this.options.worktree });
+			return {
+				liveApi: {
+					...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
+					...(resolved.token !== undefined ? { token: resolved.token } : {}),
+					...(resolved.credentials !== undefined ? { credentials: resolved.credentials } : {}),
+				},
+				roleModels: {
+					...(resolved.model !== undefined ? { default: resolved.model } : {}),
+					...(resolved.mainModel !== undefined ? { main: resolved.mainModel } : {}),
+					...(resolved.treeModel !== undefined ? { tree: resolved.treeModel } : {}),
+					...(resolved.verifyModel !== undefined ? { verify: resolved.verifyModel } : {}),
+				},
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
 	/** Active run count — the cap gate's measure (§13.9). */
 	get activeCount(): number {
 		return this.runs.size;
@@ -175,29 +201,35 @@ export class RunManager implements SupervisorApi {
 		const { spec, problems } = validateWizardPayload(payload);
 		if (spec === undefined) return { ok: false, problems };
 
+		// Settings are re-resolved from disk on every launch, so edits made via
+		// PUT /api/settings take effect without a supervisor restart; the
+		// boot-time options are the fallback when the file is absent/invalid.
+		const disk = await this.resolveLiveConfig();
+		const liveApi: LiveApiConfig = disk?.liveApi ?? this.options.liveApi ?? {};
+		const bootModels: RoleModelNames = disk?.roleModels ?? this.options.roleModels ?? {};
+
 		// Models: the shared boot registry, or a per-run build when the wizard
 		// overrides a role model (§13.9 shares one registry by default).
 		const overrides = spec.roleModels;
 		const hasOverrides = Object.values(overrides).some((value) => value !== undefined);
 		let live = this.options.live;
-		if (hasOverrides) {
-			const boot = this.options.roleModels ?? {};
+		if (hasOverrides || live === undefined) {
 			live = createLiveModelsFromEnv(
 				{
-					...(overrides.model !== undefined || boot.default !== undefined
-						? { default: overrides.model ?? boot.default! }
+					...(overrides.model !== undefined || bootModels.default !== undefined
+						? { default: overrides.model ?? bootModels.default! }
 						: {}),
-					...(overrides.main !== undefined || boot.main !== undefined
-						? { main: overrides.main ?? boot.main! }
+					...(overrides.main !== undefined || bootModels.main !== undefined
+						? { main: overrides.main ?? bootModels.main! }
 						: {}),
-					...(overrides.tree !== undefined || boot.tree !== undefined
-						? { tree: overrides.tree ?? boot.tree! }
+					...(overrides.tree !== undefined || bootModels.tree !== undefined
+						? { tree: overrides.tree ?? bootModels.tree! }
 						: {}),
-					...(overrides.verify !== undefined || boot.verify !== undefined
-						? { verify: overrides.verify ?? boot.verify! }
+					...(overrides.verify !== undefined || bootModels.verify !== undefined
+						? { verify: overrides.verify ?? bootModels.verify! }
 						: {}),
 				},
-				this.options.liveApi,
+				liveApi,
 			);
 		}
 		if (live === undefined) {
@@ -263,8 +295,8 @@ export class RunManager implements SupervisorApi {
 							return new Promise<string | undefined>((resolve) => managed.waiters.push(resolve));
 						},
 						print: (text) => this.publish(runID, "console", text),
-						...(this.options.roleModels !== undefined ? { roleModels: this.options.roleModels } : {}),
-						...(this.options.liveApi !== undefined ? { liveApi: this.options.liveApi } : {}),
+						roleModels: bootModels,
+						liveApi,
 						live,
 						...(this.plane !== undefined ? { controlPlane: this.plane } : {}),
 						onAsk: (question) => {
