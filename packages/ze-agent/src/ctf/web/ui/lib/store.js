@@ -1,0 +1,27 @@
+/**
+ * store.js — tiny shared app state with pub/sub (shell badges, run list).
+ * Pages keep their own data; this is only for cross-page chrome.
+ */
+
+const state = {
+	runs: [], // RunSummary[] from /api/runs
+	intake: null, // IntakeView | null
+	settings: null, // settings GET payload | null
+	loading: false,
+};
+
+const listeners = new Set();
+
+export function getState() {
+	return state;
+}
+
+export function setState(patch) {
+	Object.assign(state, patch);
+	for (const fn of listeners) fn(state);
+}
+
+export function subscribe(fn) {
+	listeners.add(fn);
+	return () => listeners.delete(fn);
+}

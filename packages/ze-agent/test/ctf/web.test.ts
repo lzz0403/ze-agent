@@ -130,3 +130,22 @@ describe("F6 web control plane", () => {
 		);
 	});
 });
+
+describe("UI embedding for the compiled binary", () => {
+	it("embeds the UI, fresh from the source assets", async () => {
+		const { UI_EMBEDDED } = await import("../../src/ctf/web/ui-embedded.ts");
+		const { readFile } = await import("node:fs/promises");
+		const { fileURLToPath } = await import("node:url");
+		expect(Object.keys(UI_EMBEDDED).sort()).toEqual(["app.css", "app.js", "index.html"]);
+		// index.html/app.css are verbatim copies — staleness is caught exactly;
+		// app.js is the bundled form (unicode-escaped), so assert a stable
+		// ASCII marker instead.
+		expect(UI_EMBEDDED["index.html"]).toBe(
+			await readFile(fileURLToPath(new URL("../../src/ctf/web/ui/index.html", import.meta.url)), "utf8"),
+		);
+		expect(UI_EMBEDDED["app.css"]).toBe(
+			await readFile(fileURLToPath(new URL("../../src/ctf/web/ui/app.css", import.meta.url)), "utf8"),
+		);
+		expect(UI_EMBEDDED["app.js"]).toContain("ze-agent-token");
+	});
+});

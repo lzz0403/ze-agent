@@ -1,0 +1,125 @@
+/**
+ * launch.js — the §13.9 launch wizard. The validated form IS the intake:
+ * target/scope/constraints + budget & role-model overrides → POST /api/runs.
+ * Shows the live run-slot usage so the cap is visible before submission.
+ */
+
+import { h, patch } from "../lib/dom.js";
+import { post } from "../lib/api.js";
+import { getState, subscribe } from "../lib/store.js";
+import { BUDGET_KEYS, MODEL_FIELDS } from "../lib/schema.js";
+import { field, problemList, sectionTitle } from "../components/kit.js";
+import { toast } from "../components/toast.js";
+
+export async function mount(el) {
+	const problems = h("div", { class: "problems-slot" });
+	const slotsNote = h("div", { class: "slots-note" });
+
+	const target = h("input", { name: "target", required: true, placeholder: "例如 http://localhost:3000 或 challenge 名称", autocomplete: "off" });
+	const scope = h("input", { name: "scope", placeholder: "api.example.com, static.example.com", autocomplete: "off" });
+	const constraints = h("input", { name: "constraints", placeholder: "仅被动扫描, 禁止暴力破解", autocomplete: "off" });
+
+	const budgetInputs = BUDGET_KEYS.map(([key, label]) =>
+		field(`${label}`, h("input", { name: `budget:${key}`, type: "number", min: "1", placeholder: "不覆盖" }), key),
+	);
+	const modelInputs = MODEL_FIELDS.map(([key, label]) =>
+		field(label, h("input", { name: `model:${key}`, placeholder: "留空沿用配置", autocomplete: "off" })),
+	);
+
+	const submit = h("button", { class: "btn primary", type: "submit" }, "启动运行");
+
+	const form = h(
+		"form",
+		{ class: "card form" },
+		h("h3", {}, "启动向导"),
+		field("Target（必填）", target, "目标必须是已授权靶标。"),
+		field("Scope（逗号分隔，可空）", scope),
+		field("Constraints（逗号分隔，可空）", constraints),
+		sectionTitle("Budget overrides", h("span", { class: "muted small" }, "留空 = 不覆盖")),
+		h("div", { class: "budget-grid" }, budgetInputs),
+		sectionTitle("Role model overrides", h("span", { class: "muted small" }, "留空 = 沿用配置")),
+		h("div", { class: "budget-grid" }, modelInputs),
+		problems,
+		submit,
+	);
+
+	el.append(
+		h(
+			"div",
+			{ class: "page" },
+			h(
+				"header",
+				{ class: "topbar" },
+				h(
+					"div",
+					{},
+					h("div", { class: "eyebrow" }, "Launch wizard"),
+					h("h2", {}, "启动运行"),
+					h("p", { class: "subtitle" }, "通过向导提交一次新的 CTF 运行；表单校验即接入确认。"),
+				),
+				slotsNote,
+			),
+			h(
+				"div",
+				{ class: "split" },
+				h("section", {}, form),
+				h(
+					"aside",
+					{ class: "stack sticky" },
+					h(
+						"div",
+						{ class: "card" },
+						h("h3", {}, "说明"),
+						h("p", { class: "muted small" }, "启动后引擎会先创建运行目录，由主代理生成种子并开始种树。并发上限由 maxConcurrentRuns 控制；达到上限或没有可用模型时，启动会被拒绝并逐条列出原因。"),
+						h("p", { class: "muted small" }, "启动成功后自动跳转到新运行的控制台，可实时观察事件流并发送控制台指令。"),
+					),
+				),
+			),
+		),
+	);
+
+	const renderSlots = (state) => {
+		const max = state.settings?.config?.maxConcurrentRuns ?? 2;
+		const active = state.runs.filter((run) => run.active).length;
+		const full = active >= max;
+		patch(
+			slotsNote,
+			h("span", { class: `pill ${full ? "st-failed" : "st-active"}` }, `运行槽 ${active}/${max}${full ? " · 已满" : ""}`),
+		);
+		submit.disabled = full;
+		submit.textContent = full ? "运行槽已满" : "启动运行";
+	};
+	const unsubscribe = subscribe(renderSlots);
+	renderSlots(getState());
+
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		const list = (input) => input.value.split(",").map((item) => item.trim()).filter(Boolean);
+		const body = { target: target.value.trim() };
+		if (list(scope).length) body.scope = list(scope);
+		if (list(constraints).length) body.constraints = list(constraints);
+		const budgets = {};
+		for (const [key] of BUDGET_KEYS) {
+			const input = form.querySelector(`[name="budget:${key}"]`);
+			if (input.value.trim()) budgets[key] = Number(input.value);
+		}
+		if (Object.keys(budgets).length) body.budgets = budgets;
+		for (const [key] of MODEL_FIELDS) {
+			const input = form.querySelector(`[name="model:${key}"]`);
+			if (input.value.trim()) body[key] = input.value.trim();
+		}
+		submit.disabled = true;
+		patch(problems);
+		try {
+			const result = await post("/api/runs", body);
+			toast(`运行已启动：${result.runID}`);
+			location.hash = `#/runs/${encodeURIComponent(result.runID)}/console`;
+		} catch (error) {
+			patch(problems, problemList(error.problems) ?? h("div", { class: "problems" }, h("div", { class: "problem" }, error.message)));
+			toast(error.message, { error: true });
+			submit.disabled = false;
+		}
+	});
+
+	return () => unsubscribe();
+}

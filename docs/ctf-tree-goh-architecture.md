@@ -916,18 +916,33 @@ posture (`--target`, `--web`) keeps working unchanged.
 - **Auth**: the F6 rule, now for the whole supervisor API — loopback is
   open to the local user; any other bind requires an explicit host flag
   plus a ≥16-char bearer token.
-- **Frontend** (`src/ctf/web/ui/`, componentized, esbuild only): four
-  views —
+- **Frontend** (`src/ctf/web/ui/`, componentized, esbuild only): the
+  lobby plus the per-run workspace —
+  - **Runs** (lobby): every run with its lifecycle status, search, the
+    run-slot usage (`maxConcurrentRuns`), and the intake banner;
   - **Settings**: model/API (`model`, `baseUrl`, `credentials`, the role
-    models), budgets, `webPort`;
+    models), budgets, `webPort` — the token field is an explicit
+    keep/replace/remove tri-state;
   - **Launch**: the wizard → `POST /api/runs` → navigate to the new run's
-    console;
-  - **Console** (per active run): the live event stream and progress
-    snapshot, an input line accepting `revive`/`wake` commands plus
-    quick-action buttons (abort, budget edit), and any pending
-    intake/askUser question rendered as an answerable form;
-  - **Forest**: the F6 views (forest overview, tree graph, transcript,
-    artifacts) in the same shell.
+    console; the slot usage is shown before submission;
+  - **Run workspace**: a hero status band (lifecycle, flag, snapshot
+    metrics, node-budget gauge, abort) over four tabs — **Console** (the
+    live event stream, an input line accepting `revive`/`wake` commands,
+    any pending intake/askUser question rendered as an answerable form),
+    **Forest** (tree cards, leftover seeds, manual wake, live budget
+    editor, danger zone), **Events** (the full filterable activity
+    timeline), **Artifacts** (grouped browser with a markdown writeup
+    viewer and downloads);
+  - **Tree detail**: the agent/idea hierarchy (agent state and idea
+    status labeled separately) plus the structured blackboard feed with
+    per-kind rendering, death attribution, and explicit revival;
+  - **Agent transcript**: the meta card plus the JSONL session rendered
+    as a conversation (thinking/toolCall/toolResult parts).
+  Rendering is patch-based over a shared per-run SSE singleton
+  (`ui/lib/sse.js`): events update data regions in place and never
+  re-create form controls, so live traffic cannot wipe user input. The
+  static file handler serves the bundled `ui-dist/` when built and the
+  source module tree otherwise (extension allowlist + containment check).
 - **New API surface** (F6 endpoints unchanged):
   ```text
   GET  /api/settings            effective ze-agent.json

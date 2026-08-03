@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { extname } from "node:path";
+import { extname, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import type {
 } from "./api.ts";
 import { handleApi } from "./api.ts";
 import { WebEventBus } from "./events.ts";
+import { UI_EMBEDDED } from "./ui-embedded.ts";
 
 export interface WebServerOptions {
 	readonly worktree: string;
@@ -95,7 +96,7 @@ function isLoopback(host: string): boolean {
 	return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
-function contentType(path: string): string {
+function contentType(path: string): string | undefined {
 	switch (extname(path)) {
 		case ".html":
 			return "text/html; charset=utf-8";
@@ -106,7 +107,7 @@ function contentType(path: string): string {
 		case ".svg":
 			return "image/svg+xml";
 		default:
-			return "application/octet-stream";
+			return undefined;
 	}
 }
 
@@ -143,20 +144,33 @@ async function serveUi(pathname: string): Promise<Response> {
 		pathname === "/" || !pathname.includes(".")
 			? "index.html"
 			: pathname.replace(/^\/assets\//, "").replace(/^\//, "");
-	if (!["index.html", "app.js", "app.css"].includes(name)) return new Response("Not found", { status: 404 });
+	// The built posture serves the bundled ui-dist; the source posture serves
+	// the ui/ module tree as-is (dev without a build step). Subpaths are
+	// allowed for the module tree, extension-allowlisted and containment-checked.
+	const type = contentType(name);
+	if (type === undefined || name.includes("..")) return new Response("Not found", { status: 404 });
 	const roots = [new URL("./ui-dist/", import.meta.url), new URL("./ui/", import.meta.url)];
 	for (const root of roots) {
 		try {
-			const path = fileURLToPath(new URL(name, root));
+			const path = resolve(fileURLToPath(new URL(name, root)));
+			if (!path.startsWith(`${resolve(fileURLToPath(root))}${sep}`)) continue;
 			return new Response(await readFile(path), {
 				headers: {
-					"content-type": contentType(path),
+					"content-type": type,
 					"cache-control": name === "index.html" ? "no-store" : "public, max-age=300",
 				},
 			});
 		} catch {
-			// Try the source/built asset fallback.
+			// Try the next root.
 		}
+	}
+	// Compiled-binary fallback: loose UI files are unreachable inside the
+	// binary, so the build embeds them (scripts/build-web.mjs → ui-embedded.ts).
+	const embedded = UI_EMBEDDED[name];
+	if (embedded !== undefined) {
+		return new Response(embedded, {
+			headers: { "content-type": type, "cache-control": "no-store" },
+		});
 	}
 	return new Response("Not found", { status: 404 });
 }

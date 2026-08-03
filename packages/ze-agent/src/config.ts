@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { EMBEDDED_VERSION } from "./version-embedded.ts";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -20,7 +21,7 @@ try {
 export const APP_NAME = metadata.piConfig?.name ?? "ze-agent";
 export const APP_TITLE = "澤agent";
 export const CONFIG_DIR_NAME = metadata.piConfig?.configDir ?? ".ze-agent";
-export const VERSION = metadata.version ?? "0.0.0";
+export const VERSION = metadata.version ?? EMBEDDED_VERSION;
 export const ENV_AGENT_DIR = "ZE_AGENT_DIR";
 
 export function getAgentDir(): string {
