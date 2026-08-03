@@ -244,7 +244,13 @@ export function createLiveModelsFromEnv(roleModels: RoleModelNames = {}): LiveRo
 			auth: {
 				apiKey: {
 					name: "kimi access token",
-					resolve: async () => ({ auth: { headers: { Authorization: `Bearer ${token}` } }, source: "env" }),
+					// Re-resolve on every request: the OAuth credential file rotates
+					// under long runs (refreshed externally), so the token captured at
+					// startup must not be pinned for the process lifetime.
+					resolve: async () => {
+						const current = loadAccessToken() ?? token;
+						return { auth: { headers: { Authorization: `Bearer ${current}` } }, source: "env" };
+					},
 				},
 			},
 			models: [...modelById.values()],

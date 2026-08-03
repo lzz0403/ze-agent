@@ -36,7 +36,9 @@ export interface TerminalResult {
 }
 
 const SubmitVerificationSchema = Type.Object({
-	verdict: Type.Optional(Type.String()),
+	verdict: Type.Optional(
+		Type.Union([Type.Literal("remote-verified"), Type.Literal("local-only"), Type.Literal("unresolved")]),
+	),
 	acceptedFlag: Type.Optional(Type.String()),
 	reason: Type.Optional(Type.String()),
 	evidence: Type.Optional(Type.Array(Type.String())),

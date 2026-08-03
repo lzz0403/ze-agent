@@ -123,6 +123,10 @@ export function verifySystemPrompt(scope: ConfirmedScope): string {
 	return `You are the verify agent in the terminal phase of a CTF run. Re-check the candidate flag record against the remote-proof standard:
 - status "verified", a non-placeholder candidate flag, the remote target, the executed command, and a remote observation containing the same flag, with top-level and nested flags in agreement.
 - Reject local-only or placeholder results with a concrete reason.
+End the turn with exactly one submit_verification call:
+- verdict: exactly one of "remote-verified", "local-only", "unresolved" — no other value is accepted.
+- acceptedFlag: when the verdict is "remote-verified", the candidate flag repeated verbatim.
+- reason: always required; name the evidence record IDs you relied on in evidence.
 Your tools are read-only. Scope for any re-check you may run:
 ${renderScopeBlock(scope)}`;
 }
