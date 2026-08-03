@@ -1,0 +1,1652 @@
+# CTF Recursive Tree-GoT Architecture (Pi Edition)
+
+> Status: implemented (v1) — P0–F6 complete. Phase status markers live in
+> §16 and §19; live-smoke outcomes are recorded with F5/F6 there.
+>
+> Base: a fork of **pi** (`pi-main`), rebuilt into a **dedicated CTF agent** —
+> the binary boots straight into the CTF engine. It is not a pi feature,
+> extension, or command.
+>
+> Primary packages: `packages/ze-agent` (the product layer, forked from
+> `packages/coding-agent`), with `packages/agent` (AgentHarness runtime) and
+> `packages/ai` (LLM providers) carried **unmodified** as workspace
+> dependencies.
+>
+> Lineage: adapted from the OpenCode-oriented "idea2" spec
+> (`ctf-tree-goh-architecture.opencode.bak.md`). All OpenCode references
+> (`packages/core`, `packages/opencode`, `src/ctf`, `src/ctf2`, Effect fibers,
+> Location policies, Session V2) are removed. The design itself — recursive
+> agent trees, per-tree blackboards, death percolation, patrol supervision —
+> is unchanged.
+>
+> Naming: the product is **澤agent** (display name and banner). ASCII
+> identifiers: npm package and binary `ze-agent`, user dir `~/.ze-agent`,
+> project config dir `.ze-agent`, config file `ze-agent.json`. The engine
+> module stays `src/ctf/` and run artifacts stay under `.ctf/<runID>/`.
+
+## 1. Executive Summary
+
+The engine is a **forest of recursive agent trees**:
+
+- A **main agent** (strategic layer, one persistent `AgentHarness` session)
+  reads the challenge and generates a small set of **seed starting points** —
+  genuinely different answers to "what do we probe first, and how". Each seed
+  becomes the **root agent** of one tree and anchors that tree's
+  **blackboard**.
+- Every **tree agent** (any depth) is one persistent `AgentHarness` instance
+  owning one step of one chain. It can both **execute** (run tools, attack
+  the target, attempt the flag) and **decompose** (think up next-step ideas,
+  each spawning one child agent). Decomposition recurses — GoT all the way
+  down.
+- **Ideation only goes forward.** An agent may only propose next steps that
+  extend its own step; it may never re-decide an ancestor step. The width of
+  every tree level is fixed by the parent at decomposition time, and only the
+  parent's refill answer can widen it later.
+- The **blackboard** is one document per tree, stored in the user's
+  workspace. Agents inside a tree share it; agents of other trees cannot see
+  it. Every record carries its **lineage** — the full agent chain from the
+  root — so chains never mix. Records are never edited in content and never
+  deleted; **death is a status attribute flip on the idea record**, not a new
+  record.
+- **Death is decided by bottom-up percolation, not by any single agent.** An
+  exhausted agent files a structured report (where it is stuck, how far it
+  got, what is missing); when every child idea of an idea is dead and its
+  agent, asked explicitly, has no new idea, the idea record's status flips to
+  `dead`. Only when the root seed record is dead is the whole tree dead.
+  Death is final for agents; only an explicit **user action** can revive a
+  dead idea.
+- The main agent **supervises by patrolling**: every patrol interval it reads
+  all blackboards, wakes stalled agents (it never injects ideas into a tree),
+  archives dead trees, plants new seed trees while budget remains, and runs
+  the terminal phase (verify + writeup) once a remotely evidenced flag exists
+  or the forest is exhausted.
+
+From the original design the engine keeps: the execution-state/belief-state
+split, scoped failure evidence, the strict remote-flag proof standard,
+untrusted output normalization, safe artifact paths, and the agent harness as
+the execution boundary.
+
+Pi-specific implementation summary (details in §12–§14): the orchestrator is
+plain TypeScript async with `AbortController` — no Effect; tree agents are
+in-process `AgentHarness` instances with per-agent JSONL session stores;
+structured turn output is enforced by a custom terminating tool; isolation is
+enforced at the projection, prompt, and `tool_call`-hook levels; tests run on
+vitest.
+
+## 2. Design Principles
+
+### 2.1 Divergence lives at the starting points
+
+The main agent's creative job is seed diversity, not full plans. Two seeds
+that differ only in payload wording are one seed. The main agent must not
+spawn two trees whose starting points are materially the same.
+
+### 2.2 Creativity is delegated into the trees
+
+Once a tree exists, all ideation inside it belongs to tree agents. The main
+agent never injects ideas into a tree; it only schedules (spawn, wake, plant
+new trees, terminate). This keeps the global view from anchoring local
+search, and keeps each tree's reasoning chain internally coherent.
+
+### 2.3 Ideation only goes forward
+
+An agent's ideas must be **next steps strictly downstream of its own step**.
+It must not propose possibilities parallel to its parent's step, parallel to
+its own step, or otherwise re-decide an ancestor's branching. The orchestrator
+enforces this structurally: accepted ideas are attached only as children of
+the authoring agent's own node; proposals whose stated parent step is not the
+author's own step are rejected. Consequences:
+
+- The breadth of each level is decided once, by the parent, at decomposition
+  time.
+- The only way to widen a level afterwards is the parent's refill answer
+  (Section 5.2), itself capped (Section 9).
+- If an ancestor missed an alternative, that is surfaced upward through
+  exhaustion reports (the `missing` field), never by sideways proposals.
+
+### 2.4 Every agent can execute and decompose
+
+There is no leaf/worker caste. An agent executes when it judges its step
+directly solvable; it decomposes when the step branches into competing
+follow-ups; it re-thinks from the failure reason when execution hits a wall.
+"Execute" vs "decompose" is a per-turn decision made on evidence.
+
+### 2.5 Death is an AND over the subtree, recorded as a status flip
+
+A failed step never kills an idea. An idea dies only when every child idea is
+dead **and** its agent either filed a valid exhaustion report or, asked
+explicitly, confirmed it has no new idea. The ruling is written by flipping
+the idea record's `status` to `dead` and filling its `death` attribute
+(reason + evidence references) — never by appending a new record and never by
+deleting anything. "Why is this dead" stays auditable on the record itself.
+Death is final for agents and the orchestrator; the only way back is an
+explicit user action (Section 5.6).
+
+### 2.6 Content is immutable; only status may change
+
+Blackboard records are never edited in content and never removed. The only
+permitted mutations are the `status`/`death` transition on an idea record
+(by the orchestrator, through Section 5) and its reversal (by the user,
+through Section 5.6).
+
+### 2.7 Isolation scope is the tree
+
+Within a tree, agents share everything (observations, ideas, dead records
+with their reasons). Across trees, nothing is shared — not even verified
+observations. Cross-tree duplicate work is the accepted price of true
+independence. The main agent is the only reader with global visibility, and
+it uses that visibility only for scheduling and seed dedup. Isolation is
+enforced at three levels: agents are never given blackboard paths, they are
+instructed not to look for them, and a `tool_call` hook denies file access
+under `.ctf/` for tree agents (§14.4).
+
+### 2.8 Lineage discipline
+
+Before ideating, an agent must read the blackboard and establish its own
+lineage: the exact chain from the root to itself. It must not treat another
+chain's intermediate conclusions as its own premises, and it must not propose
+an idea whose fingerprint already exists on its tree's blackboard — alive or
+dead.
+
+## 3. Roles
+
+### 3.1 Main agent (strategic layer)
+
+One persistent `AgentHarness` session per run. Responsibilities:
+
+1. **Seed generation**: read the confirmed scope and produce seed proposals —
+   each a concrete first probe with a rationale, an expected observation, and
+   a **priority** (higher = more promising). Seeds are deduplicated by
+   fingerprint; when more than `maxTrees` unique seeds remain, the top
+   `maxTrees` by priority win (ties break by listed order). Leftover seeds
+   are kept in the run record for later planting decisions.
+2. **Spawn**: create one root agent, one seed idea record, and one
+   blackboard per winning seed.
+3. **Patrol**: every `patrolIntervalSec`, read all blackboards and agent
+   states, then:
+   - stalled tree (no new records within the window, live agents exist) →
+     **wake** the responsible agent (Section 7);
+   - dead tree (root seed record dead) → archive it; it is never auto-revived
+     (only the user can revive, Section 5.6);
+   - budget remaining and a genuinely new starting point in mind (from the
+     leftover seeds or a new idea) → plant a new tree;
+   - verified flag present → start the terminal phase;
+   - all trees dead and no new seed, or budgets exhausted → finish with the
+     unresolved report.
+4. **Terminal phase**: run verification and writeup (Section 8).
+
+The main agent never writes ideas into a tree's blackboard and never runs
+exploits itself.
+
+### 3.2 Tree agent (any depth)
+
+One persistent `AgentHarness` per agent (Section 14.1). Per turn, the agent:
+
+1. reads its blackboard projection (own lineage in full, tree-wide evidence
+   and dead records within caps);
+2. establishes its lineage explicitly in its reasoning;
+3. acts on its assigned step:
+   - **execute** when the step is directly actionable (probe, payload, flag
+     attempt) — report concrete observations, not plans;
+   - **decompose** when the step branches — emit up to `maxIdeasPerTurn`
+     concrete, non-duplicate **next-step** ideas (forward only, §2.3);
+   - **re-think** after a failed execution — analyze the blocker and either
+     retry with a changed approach or decompose from the failure reason;
+4. ends the turn by calling the `submit_turn_result` tool with its structured
+   output; the orchestrator appends the resulting records to the blackboard
+   and spawns child agents for accepted ideas;
+5. when it has no way forward, files the structured **exhaustion report**
+   (mandatory fields, Section 5.1) through the same tool;
+6. later, when woken with "all child ideas of your idea are dead", answers
+   the explicit refill question (bounded by `maxRefillsPerIdea`): produce a
+   genuinely new next-step idea, or confirm none exists — a "none" answer
+   must itself carry the four-field exhaustion payload.
+
+### 3.3 Root agent
+
+The first tree agent, spawned from a seed. Two extra duties:
+
+- its agent ID anchors the tree's blackboard (the tree is named by its root);
+- when its seed idea record is dead, its exhaustion report goes to the main
+  agent — that report is the tree's death certificate.
+
+## 4. The Tree Blackboard
+
+### 4.1 Storage and integrity
+
+- Blackboards live **in the user's workspace**:
+  `<worktree>/.ctf/<runID>/trees/<rootAgentID>/blackboard.json`. All other
+  run artifacts live under the same run directory.
+- One JSON document per tree, rewritten atomically (write temp + rename;
+  §14.2 for the Windows fallback).
+- **Only the orchestrator reads and writes the file.** Agents never touch
+  the filesystem for the blackboard; they receive projections in their
+  prompts and return records through the `submit_turn_result` tool, which the
+  orchestrator validates, normalizes, and merges. This keeps agent output in
+  the "untrusted data" pipeline and keeps integrity guarantees enforceable.
+  The `tool_call` hook additionally denies agent file access under `.ctf/`
+  (§14.4).
+- There is no content-edit or delete path. The only mutations are the
+  `status`/`death` transition on idea records and its user-initiated
+  reversal (§2.6).
+
+### 4.2 Record model
+
+```ts
+type Lineage = readonly string[] // agent IDs, root first, self last
+
+type RecordKind =
+  | "observation" // concrete thing an agent saw (local | remote | artifact | tool)
+  | "claim" // belief: statement, status, evidence refs, assumptions
+  | "idea" // proposed next step: title, prompt, fingerprint, status
+  | "exhaustion" // agent -> parent: blockedAt, progress, missing, tried
+  | "flag" // candidate flag with remote proof fields
+  | "note" // free-form, low-priority
+
+type BlackboardRecord = {
+  readonly id: string
+  readonly tree: string // root agent ID
+  readonly lineage: Lineage
+  readonly author: string // agent ID ("main" for main-agent records)
+  readonly kind: RecordKind
+  readonly ts: number
+  readonly refs: readonly string[]
+  readonly payload: Record<string, unknown>
+}
+
+// Idea records additionally carry:
+type IdeaStatus = "alive" | "dead"
+type IdeaDeath = {
+  readonly reason: string
+  readonly evidence: readonly string[] // record IDs: child deaths + exhaustion reports
+  readonly at: number
+}
+type IdeaRevival = {
+  readonly reason: string
+  readonly by: "user" // revival only ever comes from an explicit user action
+  readonly at: number
+}
+```
+
+Kind-specific payloads:
+
+- `idea`: `{ title, prompt, fingerprint, parentStep: string, status:
+  "alive" | "dead", death?: IdeaDeath, revival?: IdeaRevival }` —
+  `fingerprint` is `normalizeIdeaKey(title + prompt)`, a small pure helper in
+  the tree module (§13.2), used for per-tree dedup. `parentStep` identifies
+  the step the idea extends; the orchestrator rejects ideas whose
+  `parentStep` is not the author's own step (§2.3). Every agent except the
+  root corresponds to exactly one idea record (the idea it was spawned for);
+  the root corresponds to the seed idea record. Dead ideas' fingerprints also
+  block re-proposal — dead ground is not re-tread (revival is the user's
+  channel, §5.6).
+- `exhaustion`: `{ blockedAt: string, progress: string, missing: string,
+  tried: readonly { idea: string; result: string }[] }`. All four fields are
+  mandatory: where it is stuck, how far it got, what plausibly remains that
+  could unblock the chain, and what was tried with results. Incomplete
+  reports are rejected.
+- `flag`: the remote-proof shape — `status`, `target`, `command`,
+  `candidateFlag`, plus a matching `observation` record (§6).
+
+### 4.3 Read model (projection)
+
+An agent's prompt context contains exactly:
+
+1. its full lineage chain with each ancestor's step and outcome (uncapped);
+2. tree-wide observations (≤ 16) and verified/supported claims (≤ 12);
+3. the tree's dead idea records with their death reasons (≤ 12), so dead
+   ground is not re-tried;
+4. for refill turns: the exhaustion reports of the relevant children —
+   including each child's `missing` field, which is the raw material for a
+   refill idea.
+
+It never contains other trees' records, and it never contains the main
+agent's global reasoning.
+
+## 5. Death Percolation Protocol
+
+The protocol is driven by the orchestrator evaluating pure functions over the
+blackboard; the only LLM input is the refill answer (5.2). Because every
+agent corresponds to exactly one idea record, "route death" and "chain death"
+are the same operation: flipping that idea record's status.
+
+### 5.1 Exhaustion report
+
+An agent files an exhaustion report when all of its child ideas are dead
+(including the zero-children case) and it has no untried idea. The report
+(blockedAt / progress / missing / tried) is merged into the tree blackboard
+and addressed to its parent. A valid exhaustion report doubles as a "no new
+idea" refill answer: if all child ideas of the reporter's own idea are dead,
+the orchestrator flips the reporter's idea immediately (5.2 step 3).
+
+### 5.2 Idea invalidation with the refill question
+
+When every child idea spawned from idea I (owned by agent X) has status
+`dead`:
+
+1. If X has been asked the refill question for I fewer than
+   `maxRefillsPerIdea` times (default 2), the orchestrator wakes X with the
+   explicit question: "All follow-up ideas of your step are dead. Reading
+   your children's exhaustion reports — especially their `missing` fields —
+   do you have a genuinely new next-step idea that is not on the blackboard?"
+2. If X produces an idea, it is merged and a new child is spawned — I lives
+   on; the AND is always evaluated over the current child set.
+3. If X confirms it has none (with the four-field exhaustion payload), or
+   the refill cap is already reached, the orchestrator flips I's `status` to
+   `dead` and fills `death` with the reason and references to the child idea
+   records and exhaustion reports.
+
+(A structured **synthesis** variant of this turn — scoring and merging
+child outcomes into one aggregated continuation instead of an open question
+— is deferred as v2 candidate §20.1. v1 keeps the open refill question.)
+
+### 5.3 Upward reporting
+
+Only after its own idea record is `dead` may an agent's exhaustion report to
+its parent be merged. Reporting upward before that is a protocol violation
+and is rejected. The parent then treats the child as one dead branch in its
+own AND evaluation, and the protocol recurses upward.
+
+### 5.4 Tree death
+
+When the root's seed idea record flips to `dead`, the root's exhaustion
+report goes to the main agent. The tree is dead: no wakes, no new children,
+blackboard kept read-only for the final report.
+
+### 5.5 Failure is not exhaustion
+
+A provider error, parse failure, timeout, or tool failure is an execution
+failure recorded in the orchestrator's agent state; it never counts as an
+exhaustion report and never flips a status. Handling is defined in
+Section 14.14.
+
+### 5.6 User-initiated revival
+
+Death is final for agents and the orchestrator — no agent output, patrol
+decision, or refill answer can flip a `dead` record back. The single
+exception is an explicit **user action**: a `revive <recordID> <reason>`
+line typed in the engine's interactive session (the input layer recognizes
+this command outside the normal prompt path, §14.19):
+
+- the record's `status` returns to `alive`; its `death` attribute is kept
+  for history and an `IdeaRevival` attribute (reason, `by: "user"`, time) is
+  added;
+- revival is per-record and never cascades: children that were dead stay
+  dead;
+- the agent owning the revived idea is woken with a refill-style turn so the
+  chain resumes from that point;
+- if the revived record is the seed idea of an archived tree, the tree is
+  un-archived and patrol coverage resumes;
+- every revival is visible in the final writeup.
+
+## 6. Execution and Flag Verification
+
+- Every tree agent runs with tools scoped per role via `activeToolNames`
+  (e.g. recon agents get read-only sets); the `tool_call` hook applies the
+  engine's policy layer per agent turn (§14.4, §17).
+- Execute-vs-decompose is the agent's per-turn choice, made on evidence and
+  stated in its output.
+- Flag acceptance uses the `verifiedRemoteFlag` standard, reimplemented as a
+  pure function in the tree module (§13.2):
+  `remoteExploit.status = "verified"`, a non-placeholder candidate flag, the
+  remote target, the executed command, and a `remote` observation containing
+  the same flag, with top-level and nested flags in agreement.
+- A verified flag record on any tree's blackboard ends the search phase for
+  the whole forest: the orchestrator halts remaining trees (their harness
+  sessions are aborted but preserved on disk for the report) and the main
+  agent runs the terminal phase.
+- Local placeholder flags stay in local-lab records and never qualify.
+
+## 7. Supervision: Patrol and Wake
+
+- The patrol loop is a plain async loop in the orchestrator
+  (`while (!signal.aborted) { tick(); await sleep(patrolIntervalSec, signal) }`),
+  ticking every `patrolIntervalSec` (default 120s, user-configurable). It is
+  cheap: it reads blackboards and agent states and only schedules turns.
+- **Stall detection** (pure function): a tree is stalled when it is not dead,
+  has no running agent, and its newest blackboard record is older than the
+  window.
+- **Wake target** (confirmed rule): the deepest agent on the stalled chain
+  that still has untried ideas; fallback: the root agent. **Wake** = a new
+  `prompt()` call on the target agent's existing harness with a fresh
+  projection. An agent that is currently running is never woken (its harness
+  would reject the call with `busy`; the scheduler serializes per agent).
+- Turn scheduling priority when work competes: refill turns first (they are
+  on the death path), then newly spawned agents in FIFO spawn order, then
+  stall-wake turns.
+- The main agent's patrol decision (wake / plant / terminate) is itself an
+  LLM turn over a compact digest of all trees — counts, newest activity,
+  dead-idea digest, budget usage. This is the only place global visibility
+  enters an LLM context.
+- Interrupting the engine (Ctrl+C, shutdown) cancels the whole operation
+  tree: a root `AbortController` fans out to every harness's `abort()`, and
+  each harness's durable session stays on disk.
+
+## 8. Terminal Phase
+
+Run as fresh, dedicated `AgentHarness` sessions with restricted tool sets:
+
+- **verify**: re-check the flag record against the proof standard; reject
+  local-only or placeholder results with a concrete reason. Read-only tools.
+- **writeup**: reproducible steps along the winning lineage; per-tree digests
+  including dead ideas and their death reasons; explicit verdict —
+  remote-verified, local-only, or unresolved; references to blackboards,
+  agent sessions, and artifacts. User revivals are listed.
+
+When the forest ends without a flag, the writeup is the unresolved report:
+per-tree explored chains, death reasons, and the most promising untried
+ideas still on the blackboards (including ideas refused by budget
+admission).
+
+## 9. Budgets and Configuration
+
+All budgets are constants with defaults in the first implementation and must
+become user-configurable (CLI flags + `ze-agent.json`) before the milestone
+is called done.
+
+| Budget                | Default | Meaning                                          |
+| --------------------- | ------- | ------------------------------------------------ |
+| `maxTrees`            | 4       | seed trees (plus later plantings count too)      |
+| `maxDepth`            | 5       | max lineage length in a tree                     |
+| `maxNodesPerTree`     | 16      | agents per tree                                  |
+| `maxTotalNodes`       | 48      | agents across the forest                         |
+| `maxIdeasPerTurn`     | 3       | decomposition fan-out per agent turn             |
+| `maxRefillsPerIdea`   | 2       | refill questions per idea before forced death    |
+| `maxConcurrentAgents` | 3       | agent turns running at once across the forest    |
+| `agentTurnTimeoutSec` | 600     | per-turn timeout; a timeout is execution failure |
+| `maxAgentRespawns`    | 2       | harness respawns for infrastructure failures     |
+| `patrolIntervalSec`   | 120     | main agent patrol cadence                        |
+
+Enforcement is **admission control at spawn time**: the orchestrator refuses
+child spawns that would exceed depth, per-tree, or total budgets; refused
+ideas stay on the blackboard as untried, so the writeup can mention them.
+
+Budgets are not allocated down chains in v1 (no per-chain quotas); the hard
+caps above plus the parent's natural judgment are enough. Per-chain budget
+grants are a follow-up if trees prove lopsided.
+
+## 10. Data Model
+
+Orchestrator-side state, all serializable:
+
+```ts
+type AgentState = "active" | "waiting" | "dead" | "failed"
+
+type TreeAgent = {
+  readonly id: string
+  readonly tree: string
+  readonly lineage: Lineage
+  readonly parent?: string
+  readonly ideaRecord: string // blackboard record this agent was spawned for
+  readonly sessionFile?: string // path to the agent's JSONL harness session
+  readonly children: readonly string[]
+  readonly refills: number
+  readonly respawns: number
+  readonly state: AgentState
+  readonly lastTurnAt: number
+}
+
+type Tree = {
+  readonly root: string
+  readonly seedIdea: string // seed idea record ID
+  readonly agents: Record<string, TreeAgent>
+  readonly records: Record<string, BlackboardRecord>
+  readonly dead: boolean
+}
+
+type Forest = {
+  readonly runID: string
+  readonly trees: Record<string, Tree>
+  readonly budgets: Budgets
+  readonly flag?: string
+}
+```
+
+IDs are human-readable and hierarchical: agents `t<treeSeq>/a<agentSeq>`
+(roots `t1/a0`, `t2/a0`, ...), records `t<treeSeq>/r<recordSeq>`. This makes
+lineages legible and keeps the revival command (`revive t2/r7 ...`) typable.
+
+Pure functions over the blackboard (live in `packages/ze-agent/src/ctf/tree/`,
+no pi imports — unit-testable in isolation):
+
+- `mergeRecords(tree, records) -> Tree` — validates lineage; rejects
+  duplicate idea fingerprints (alive or dead); rejects ideas whose
+  `parentStep` is not the author's own step; rejects exhaustion reports
+  missing any mandatory field; rejects upward exhaustion reports while the
+  author's idea record is alive.
+- `childrenDead(tree, ideaID) -> boolean` — every child idea of the idea has
+  status `dead`.
+- `ideaDead(tree, ideaID) -> boolean` — status is `dead`.
+- `treeDead(tree) -> boolean` — the seed idea record is `dead`.
+- `killIdea(tree, ideaID, death) -> Tree` — orchestrator-only status mutator;
+  requires `childrenDead` first and fills `death` (§5.2).
+- `reviveIdea(tree, ideaID, reason) -> Tree` — user-action-only reversal;
+  sets status back to `alive`, keeps `death` for history, adds `revival`;
+  never cascades (§5.6).
+- `stalledTrees(forest, now, windowSec) -> string[]` — activity-window check.
+- `projectionFor(tree, agentID, caps) -> Projection` — Section 4.3.
+- `verifiedRemoteFlag(payload, observation) -> boolean` and
+  `isLocalPlaceholderFlag(candidate) -> boolean` — Section 6.
+- `normalizeIdeaKey(text) -> string` — idea fingerprinting (NFKC, lowercase,
+  strip punctuation, collapse whitespace).
+
+Percolation decisions are computed by these functions; the orchestrator only
+asks the refill question and applies the resulting merges or status flips.
+
+## 11. Lifecycle Walkthrough
+
+1. User confirms scope; the main agent proposes six seeds with priorities;
+   the top four win: A (directory/backup leak surface), B (parameter
+   injection surface), plus two others. Root agents, seed idea records, and
+   blackboards are created in the workspace.
+2. B probes once, finds parameter filtering, decomposes forward into
+   "error-based injection" and "time-based blind injection" — two child idea
+   records, two child agents B1, B2.
+3. B1 executes, hits a WAF, re-thinks from the blocker and spawns B1a
+   ("encoding bypass"). B1a fails too and has no new idea → B1a files its
+   exhaustion report (blockedAt: WAF on encoded payloads; progress: bypass
+   confirmed reachable; missing: a transport-level evasion) → B1a's idea
+   flips to `dead`. B1 is asked the refill question, has nothing new → B1's
+   idea flips to `dead` and B1's exhaustion report goes to B.
+4. B2 is still running, so B's AND is not met. Reading the blackboard, B
+   sees B1's `missing` field and proposes "second-order injection" → B3.
+5. B2 and B3 eventually exhaust → all of B's child ideas dead → B's seed
+   idea record flips to `dead` → B reports to the main agent → tree B is
+   archived.
+6. On the same patrol tick the main agent sees tree A producing records (no
+   intervention) and tree B dead. Budget remains, so it plants the
+   highest-priority leftover seed (authentication logic surface).
+7. A deep chain in tree A executes a remote exploit and returns a flag
+   record that passes `verifiedRemoteFlag`. The forest halts; verify +
+   writeup run; the final response references the winning lineage and every
+   tree's blackboard.
+
+## 12. Pi Mapping
+
+### 12.1 Design concept → pi mechanism
+
+| Design concept                        | pi mechanism                                                                                              |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Persistent multi-turn tree agent      | `AgentHarness` (`packages/agent/src/harness`); one `prompt()` per turn, context accumulates in the session |
+| Main agent / terminal sessions        | same `AgentHarness`, different system prompt and tool set                                                  |
+| Exactly one structured output per turn | custom terminating tool `submit_turn_result` (TypeBox schema); orchestrator captures `details` via the `tool_result` hook and ends the turn with `terminate: true` |
+| Projection injection                  | rendered into the turn prompt; optionally refreshed per LLM call via the `context` hook                    |
+| Tool gating per role                  | per-harness `activeToolNames` (e.g. read-only for verify sessions)                                         |
+| Blackboard isolation hardening        | `tool_call` hook returns `{ block, reason }` for any path under `.ctf/` in tree-agent harnesses            |
+| Patrol loop                           | plain async loop with abort-aware sleep; no Effect                                                         |
+| Turn timeout                          | `streamOptions.timeoutMs` on the harness, `abort()` as orchestrator backstop                               |
+| Cancellation tree                     | root `AbortController` in the engine; per-harness `abort()` / `requestShutdown()`                          |
+| Agent session durability              | `jsonl-store` per agent under `.ctf/<runID>/trees/<root>/sessions/<agentID>.jsonl`                         |
+| Merge serialization                   | single async queue drained sequentially in the orchestrator                                                |
+| Budget/token accounting               | `AssistantMessage.usage` returned by every `prompt()`                                                      |
+| Model/provider config                 | pi model registry + settings; per-role overrides (`mainModel`, `treeModel`)                                |
+| User interaction (confirm, revive)    | the engine's interactive session (reduced interactive mode kept from coding-agent)                         |
+| Tests                                 | vitest                                                                                                     |
+
+### 12.2 What changed relative to the original spec
+
+- `packages/core`, `packages/opencode`, `src/ctf/`, `src/ctf2/` are gone.
+  The engine is `packages/ze-agent/src/ctf/`; the pure tree algebra lives
+  beside it in `packages/ze-agent/src/ctf/tree/` instead of a core package.
+- Effect (fibers, `Effect.Queue`) is replaced by plain async/await,
+  `AbortController`, and a hand-rolled async merge queue.
+- OpenCode's Location policy and permission system do not exist in pi (pi
+  has no built-in sandbox). Replaced by: per-role `activeToolNames`, the
+  `tool_call` hook policy layer, and a recommended Docker profile for live
+  targets (§17).
+- The idea1 reuse list (`safeArtifactPath`, `verifiedRemoteFlag`,
+  `parseStructuredJson`, `normalizeRouteKey`, `isLocalPlaceholderFlag`) was
+  OpenCode code and does not exist here. Each is reimplemented fresh as a
+  small pure helper in `ctf/tree/` with the same contract (§13.2); the
+  specs they implement are unchanged.
+- "One-shot child sessions" vs "persistent child sessions" is no longer a
+  risk: `AgentHarness.prompt()` is natively multi-turn and each turn runs a
+  full agentic loop. The P0.1 spike from the original plan is deleted; the
+  remaining spike items are the structured-output turn contract and
+  Windows rename atomicity (§19.2).
+- Structured output is enforced by the `submit_turn_result` tool rather
+  than by parsing free text (`parseStructuredJson` fallback is dropped in
+  v1: a turn that ends without the tool call is a parse failure, §14.14).
+- The idea1/idea2 comparison table is dropped — there is no idea1 engine in
+  this codebase; this document is the only engine spec.
+- Session metadata keys, agent registration, and prompt-path interception
+  are replaced by the fork model: the binary *is* the engine (§13.1).
+
+## 13. Implementation Plan
+
+### 13.1 Fork layout
+
+```text
+pi-main (fork)
+├── packages/agent          # unmodified — AgentHarness runtime, tools, loop
+├── packages/ai             # unmodified — LLM providers
+├── packages/tui            # kept, optional — future forest dashboard
+├── packages/coding-agent   # unmodified upstream reference; deleted once cutover is stable
+└── packages/ze-agent      # copy of coding-agent, renamed — the product we own
+    ├── src/main.ts         # boots into CTF intake instead of the coding REPL
+    ├── src/cli.ts          # binary entry; CTF flags (target/scope/budgets)
+    ├── src/config.ts       # APP_NAME, agent dir (~/.ze-agent), package name
+    └── src/ctf/            # the engine (all new code)
+```
+
+Fork rules:
+
+1. `packages/agent` and `packages/ai` are **never edited**. If a change
+   seems necessary, stop and find a hook, a wrapper, or an option instead —
+   this keeps upstream bugfix merges viable.
+2. The copy is renamed immediately: `package.json` name/bin, `APP_NAME`,
+   `getAgentDir()` → `~/.ze-agent`, session dir. Nothing may collide with a
+   locally installed pi.
+3. coding-agent residue (extensions, skills, package-manager, coding
+   prompts, unused modes) is stripped **incrementally after cutover**, never
+   before the engine runs end-to-end.
+4. The upstream remote is kept configured; engine work happens on the fork's
+   main line.
+
+### 13.2 `packages/ze-agent/src/ctf/` (new)
+
+Pure core (no pi imports, fully unit-testable):
+
+- `tree/types.ts` — the §10 types plus `Budgets` and defaults (§9).
+- `tree/ids.ts` — hierarchical ID helpers (`t<tree>/a<seq>`, `t<tree>/r<seq>`).
+- `tree/fingerprint.ts` — `normalizeIdeaKey`.
+- `tree/merge.ts` — `mergeRecords` with all validations (§10).
+- `tree/death.ts` — `childrenDead`, `ideaDead`, `treeDead`, `killIdea`,
+  `reviveIdea`.
+- `tree/projection.ts` — `projectionFor`, `stalledTrees`.
+- `tree/flag.ts` — `verifiedRemoteFlag`, `isLocalPlaceholderFlag`.
+- `tree/paths.ts` — `safeArtifactPath` (run-dir confinement checks).
+
+Engine (imports pi):
+
+- `blackboard.ts` — workspace store: run-directory creation, atomic
+  load/save of `blackboard.json` / `forest.json`, mutations only via the pure
+  functions, single merge queue (§14.13).
+- `agent-runner.ts` — tree-agent lifecycle: harness factory (session store,
+  tools, `toolContext`, `streamOptions`), turn dispatch (execute / decompose
+  / refill / wake), `submit_turn_result` tool definition, output capture via
+  `tool_result` hook, timeout and respawn handling.
+- `main-agent.ts` — main-agent harness: seed generation, patrol loop, stall
+  wake, leftover-seed planting, tree archiving, terminal phase.
+- `engine.ts` — intake state machine (collect → confirm → run), `runForest`
+  orchestrator, percolation driver, scheduler (concurrency pool at
+  `maxConcurrentAgents`, turn priority §7), root `AbortController`.
+- `prompts.ts` — prompt builders: worker contract, projection rendering,
+  refill question, seed generation, verify/writeup.
+- `output.ts` — validation and normalization of untrusted turn output into
+  record collections (field-by-field; rejects malformed entries without
+  dropping valid ones).
+- `progress.ts` — console progress renderer (§14.22).
+- `config.ts` — budget/config plumbing (CLI flags + `ze-agent.json`).
+- `web/` — the embedded control-plane server and SPA (F6, §13.8).
+
+### 13.3 Worker prompt contract
+
+Prompt text for tree agents: lineage discipline; read-before-ideate;
+**forward-only ideation** (next steps of your own step only, never
+alternatives parallel to any ancestor step); execute-vs-decompose decision;
+end every turn with exactly one `submit_turn_result` call carrying `action`
+plus record collections; the four mandatory exhaustion fields (blockedAt,
+progress, missing, tried); scoped failure evidence; remote-proof fields for
+flags; never read or write blackboard files directly (and the hook will
+block it); death is final — never argue for or attempt revival.
+
+### 13.4 Run directory layout (workspace)
+
+```text
+<worktree>/.ctf/<runID>/
+  forest.json
+  trees/<rootAgentID>/blackboard.json
+  trees/<rootAgentID>/agents/<agentID>.json
+  trees/<rootAgentID>/sessions/<agentID>.jsonl   # AgentHarness session stores
+  writeup.md
+  exploit/  mirror/  source/  local-lab/
+```
+
+### 13.5 Prompt Architecture
+
+Three layers, kept strictly separate: **system prompts are behavior rules,
+turn prompts are per-turn state, skills are reusable tradecraft** (§13.7).
+All prompt text is written in English — security methodology corpora and
+tool output are English-centric — while repo docs and comments follow the
+project's own conventions.
+
+**Layer 1 — role system prompt.** One per role (`main`, `tree`, `verify`,
+`writeup`), generated by the harness `systemPrompt` function so per-agent
+values (agentID, lineage, scope) interpolate into every turn snapshot. The
+tree-agent skeleton:
+
+```text
+You are agent {agentID} in a CTF solving tree. You own exactly one step
+of one attack chain.
+
+## Protocol
+- You receive a blackboard projection each turn; you never read or write
+  blackboard files (tool policy blocks it).
+- Ideation is FORWARD-ONLY: ideas must be next steps strictly downstream
+  of your own step, never alternatives parallel to your step or any
+  ancestor's.
+- End every turn with exactly one submit_turn_result call:
+  action = executed | decomposed | exhausted | flag.
+
+## Evidence discipline
+- Report only what you actually observed: quote command and raw output.
+- Never claim success without remote evidence; placeholder/local flags
+  do not count.
+- A tool or network failure is not a failure of the idea — say which.
+
+## Tools doctrine
+- One-shot, non-interactive commands only. Listeners run backgrounded
+  with output redirected to a file, then poll the file.
+- Split long scans into chunks; redirect large output to files and read
+  pages.
+- Every command must target the confirmed scope: {scope}.
+
+## Death honesty
+- When stuck, file exhaustion with blockedAt / progress / missing /
+  tried — all four, concretely. Death is final; never argue revival.
+```
+
+The main-agent system prompt covers seed generation (the §2.1 diversity
+rules, priorities, expected observations), the patrol digest format, and
+its scheduling-only decision space (§3.1); verify/writeup prompts mirror
+the §8 contracts.
+
+**Layer 2 — turn prompt**, rendered per turn by `prompts.ts`: the §4.3
+projection, one of four turn templates (task / refill question / wake /
+revival-resume), remaining budgets (depth, ideas), and the loadable-skill
+index (§13.7).
+
+**Layer 3 — doctrine** (embedded in the system prompt): methodology
+cadence (recon → enumerate → hypothesize → exploit → prove), observation
+over hypothesis, every claim carries evidence refs.
+
+**Explicit anti-patterns** (forbidden in the contract; this list kills
+most live-run failure modes): plan-only turns with no tool calls;
+unevidenced success claims; re-treading dead ground (the dead list is
+provided); sideways ideas; fabricated tool output; out-of-scope targets;
+ending a turn without `submit_turn_result`.
+
+### 13.6 Tool Strategy
+
+**The environment is the toolchain.** Individual security tools are not
+wrapped as TS tools; they are invoked through `bash` inside a curated
+attack image.
+
+- **Attack image**: `muteki-worker:latest` — the locally maintained Kali
+  Rolling worker image. Verified inventory: nmap, ffuf, gobuster, sqlmap,
+  nikto, hydra, john/hashcat, pwntools, impacket, gdb, checksec, binwalk,
+  exiftool, foremost, msfconsole, openvpn, proxychains4, responder, plus
+  node 24 + npm. The repo ships only a thin `Dockerfile.attack`
+  derivative — `FROM muteki-worker:latest`, installs `ze-agent` globally,
+  sets `WORKDIR /workspace` and `ENTRYPOINT ["ze-agent"]`. The derivative
+  is required: the base image's own `runtime-agent` entrypoint
+  reverse-connects to its control plane and must be replaced, not reused.
+  For live targets the whole `ze-agent` binary runs inside it (§17).
+  Toolchain upgrades are base-image pulls.
+- **Base tools**: harness `bash` / `read` / `write` / `edit`.
+- **Engine custom tools**:
+  - `submit_turn_result` — the turn-output contract (§14.12);
+  - `load_skill(name)` — returns one skill's body on demand (§13.7);
+  - `save_artifact(relpath, content)` — optional; writes into the run
+    directory's `exploit/ mirror/ source/ local-lab/` categories under
+    `safeArtifactPath` validation.
+- **Role scoping** via `activeToolNames`: verify sessions read-only;
+  recon agents without write/edit.
+- **Policy hooks** (`tool_call`, per tree-agent harness):
+  - `.ctf/` path deny (§14.4);
+  - **scope enforcement** — the intake-confirmed scope (domains, IPs,
+    CIDRs) becomes an allowlist; host literals parsed from bash commands
+    are matched against it and out-of-scope commands are blocked. This is
+    the compliance gate for live targets;
+  - a small dangerous-command denylist as backstop (the container already
+    limits blast radius).
+- **Operational constraints** (enforced via prompts and runner config, not
+  code): one-shot non-interactive commands; listeners backgrounded to
+  files and polled; chunked scans; large output redirected to files and
+  paged; network failure ≠ idea failure (§5.5).
+
+### 13.7 Skill System
+
+**Principle: skills are the user's own tradecraft library.** `ze-agent`
+ships the loading mechanism and format documentation — **never
+pre-written skill content**. All skill knowledge is user-authored.
+
+- **Separation of layers**: prompts = behavior rules; the blackboard =
+  case facts; skills = reusable tradecraft.
+- **Locations**: `~/.ze-agent/skills/` is the primary, user-authored
+  library. The package ships only `skills/README.md` — the format guide
+  plus one commented template `SKILL.md` — and no generated playbooks.
+- **Format** (pi-native): one directory per skill containing `SKILL.md`;
+  frontmatter `name` (must match the directory), `description`, optional
+  `disable-model-invocation`; the body carries the checklist, tool-command
+  cheatsheet (matching the attack image), payload examples, "what looks
+  promising" criteria, and known dead ends; attachments (wordlists,
+  cheatsheets) live beside `SKILL.md` and are referenced relatively.
+- **Loading**: `loadSourcedSkills` into harness `resources`; the system
+  prompt lists only `name` + `description` (progressive disclosure);
+  agents pull a body on demand via the `load_skill` tool — unloaded
+  skills cost no context.
+- **Engine integration**: the main agent loads relevant skills by target
+  type during seed generation; decomposed ideas may name skills, which
+  the child's turn prompt then lists as loadable; the projection records
+  already-loaded skills to avoid reloads.
+
+### 13.8 Web Control Plane (F6)
+
+An embedded HTTP + SSE server **inside the `ze-agent` process** — not a
+separate control-plane process (there is one local engine; a split control
+plane only buys file-watching latency and an IPC problem). Every byte it
+serves already exists — the forest manifest, per-tree blackboards,
+per-agent JSONL sessions, and the §14.22 event bus — so the web layer is a
+pure projection and adds no new state.
+
+- **Observation**: forest overview (per-tree alive/dead, running agents,
+  record counts, budget gauges); tree detail (the agent/idea tree graph —
+  the `t<tree>/a<seq>` hierarchy is a natural tree layout — plus the
+  blackboard record feed with death attributions); per-agent transcripts
+  rendered from the JSONL session; run-artifact and writeup browser.
+- **Control (full scope)** — every action goes through the exact same
+  entry as its CLI equivalent; the browser is just another input device
+  and the engine stays the only writer:
+  - **revive** — a button on dead-idea cards → `reviveIdea` (§5.6);
+  - **abort run** — the root `AbortController` (§7);
+  - **intake confirm** — the scope-confirmation step (§19.6) can be
+    answered in the browser instead of the terminal;
+  - **budget adjustment** — re-applies `config.ts` resolution; the engine
+    admits on the next spawn decision (§9);
+  - **manual wake** — the same wake path the patrol uses (§7), flagged
+    "manual" in the event log.
+- **API sketch**:
+  ```text
+  GET  /api/runs                                   list .ctf/ runs
+  GET  /api/runs/:id/forest                        forest summary
+  GET  /api/runs/:id/trees/:root                   full tree blackboard
+  GET  /api/runs/:id/trees/:root/agents/:aid/transcript
+  GET  /api/runs/:id/events                        SSE live feed
+  POST /api/runs/:id/revive      { recordID, reason }
+  POST /api/runs/:id/abort
+  POST /api/runs/:id/intake/confirm | /budgets | /wake { agentID }
+  ```
+- **Frontend**: a small SPA served by the embedded server (esbuild bundle,
+  no heavy framework): runs list → forest overview → tree detail → agent
+  transcript.
+- **Security**: binds `127.0.0.1` by default; binding anything else
+  requires an explicit flag plus a bearer token — this plane can drive an
+  attack engine.
+- **Discipline**: read paths never mutate; the only write paths are the
+  control actions above; no direct file edits from the browser.
+- **Upgrade path**: splitting the server into a standalone control-plane
+  process (remote workers, muteki-style) requires no API changes — defer
+  until runs must be driven from outside the engine host (§20.2).
+
+## 14. Implementation Decisions and Known Problems
+
+1. **Persistent multi-turn agents.** Solved by `AgentHarness`: one
+   `prompt()` per turn, context accumulates in the harness session. The
+   scheduler must serialize turns per agent — a second `prompt()` while one
+   is in flight throws `busy`; this is a feature (one agent, one turn) and
+   the scheduler treats it as the per-agent mutex.
+2. **Blackboard integrity with mutable status.** Content immutability plus
+   two controlled mutations (`killIdea` by the orchestrator, `reviveIdea` by
+   user action) is enforced by having the store expose no other write path.
+   The orchestrator is the only process writing files, serialized in-process
+   through the merge queue, so no file locking is needed in v1. Atomicity is
+   write-temp + rename; on Windows/9p filesystems where rename semantics
+   differ, fall back to direct write with flush (spiked in P0). The fallback
+   is not atomic against a mid-write kill, so on Windows every save first
+   copies the previous good generation to `<path>.bak` and every load falls
+   back to it on a parse failure — a torn main document recovers the last
+   good generation instead of failing the run.
+3. **Exhaustion honesty.** The four-field format is mandatory and validated;
+   the `missing` field is what makes the parent's refill answer productive
+   instead of a guess. No status flip ever happens without a valid
+   exhaustion payload.
+4. **Blackboard files are visible in the workspace.** Deliberate
+   (user-inspectable state). Isolation is enforced at three levels:
+   projections never contain other trees, prompts forbid looking, and the
+   `tool_call` hook in every tree-agent harness denies read/write/bash
+   access to any path containing `/.ctf/` (main-agent and terminal harnesses
+   are exempt). This hook layer is cheap in pi and is v1, not future
+   hardening.
+5. **Patrol scheduling.** Plain async loop with abort-aware sleep; patrol
+   ticks only schedule turns and never block agent execution. Interruption
+   propagates through the engine's root `AbortController`.
+6. **Context growth.** Lineage projections follow the §4.3 caps; tree-wide
+   sections are count-capped; cross-tree content never appears. Agents on
+   very long chains can additionally be compacted with the harness's
+   `compact()` when per-turn usage shows context pressure.
+7. **Budget admission.** Spawn-time checks against depth, per-tree, total,
+   and concurrency budgets. Refused ideas remain on the blackboard as
+   untried so the final report can surface them.
+8. **Cross-tree duplication.** Accepted as the cost of isolation; mitigated
+   only at seed generation time by the main agent's own dedup and priority
+   ordering.
+9. **Flag race.** The first verified flag record wins; the orchestrator
+   calls `abort()` on every other harness (their JSONL sessions stay on
+   disk) and preserves forest state for the report.
+10. **Crash recovery.** `forest.json` plus per-tree `blackboard.json` plus
+    per-agent JSONL sessions are sufficient to rebuild state — agent
+    sessions being durable is strictly better than the original spec's
+    position. Replay tooling is a follow-up.
+11. **Termination.** The forest ends on: verified flag; or all trees dead
+    and the main agent declines to plant more; or total budget exhaustion.
+    Every path produces a writeup.
+12. **Turn mechanics.** A worker turn is one `prompt()` call = a full
+    agentic loop (tools may run) that must end with exactly one
+    `submit_turn_result` tool call. The tool's TypeBox schema **is** the
+    output contract: `action: "executed" | "decomposed" | "exhausted" |
+    "flag"` plus the record collections (observations, claims, ideas,
+    exhaustion, remoteExploit). The orchestrator captures the call's
+    `details` in the `tool_result` hook and returns `terminate: true`. A
+    turn that ends without the tool call is a parse failure → §14.14.
+13. **Merge serialization.** All blackboard mutations (record merges,
+    status flips, revivals) go through a single async queue drained
+    sequentially, so concurrent agent completions never race a tree
+    document.
+14. **Infrastructure-failure handling.** On provider/parse/timeout failure
+    (§5.5): the turn is retried in a **fresh harness** for the same idea
+    (the failed session is discarded, its file kept for forensics), up to
+    `maxAgentRespawns`. Still failing → the agent is marked `failed` and the
+    idea stays **alive but blocked** — it never flips status, it is
+    highlighted in the patrol digest, and the main agent may wake or leave
+    it; budget exhaustion eventually closes the run. Blocked ideas are
+    listed in the writeup.
+15. **Turn timeout.** `agentTurnTimeoutSec` (default 600s) per turn,
+    enforced via `streamOptions.timeoutMs` with an orchestrator-side
+    `abort()` backstop; a timeout is an execution failure handled by item
+    14, never evidence about the idea.
+16. **Budget-stop semantics.** Budgets are enforced by admission control
+    (§9): when a budget is reached, new spawns and plantings are refused
+    and refused ideas stay untried on the blackboard. In-flight turns are
+    **not** cancelled — the forest winds down naturally to quiescence, and
+    the main agent closes the run through §14.11. The writeup explains the
+    stop and lists the refused and blocked ideas.
+17. **Seed-phase failure.** If the main agent returns no valid seed, it is
+    re-asked once with a stricter prompt; if still nothing, the engine
+    replies to the user asking for direction instead of starting an empty
+    run.
+18. **Model selection.** All harnesses inherit the engine's configured
+    model by default (user settings / CLI `--model`); per-role overrides
+    (`mainModel`, `treeModel`, `verifyModel`) are supported in
+    `ze-agent.json`. All harnesses share one `Models` registry.
+19. **Revival command path.** `revive <recordID> <reason>` typed in the
+    engine's interactive session is intercepted by the input layer before
+    prompt dispatch, validated against the record, and applied through
+    `reviveIdea`; unknown or alive records are rejected with an explanation.
+20. **Fingerprint scope.** Idea dedup compares against every idea record on
+    the tree, alive or dead; identical re-proposals of dead ground are
+    rejected (revival is the user's channel for re-treading).
+21. **Refill accounting.** `TreeAgent.refills` counts refill questions
+    asked for its idea; when `refills >= maxRefillsPerIdea` and all child
+    ideas are dead, the idea flips without another question.
+22. **Progress display.** The run posts console progress updates: per-tree
+    alive/dead status, running agents, records merged this round, refill
+    questions asked, budget usage, and the latest verified/blocked
+    highlights. The same event bus feeds the embedded web control plane
+    (§13.8, F6); the pi-tui dashboard idea is dropped in its favor.
+23. **Structured-output enforcement.** The `submit_turn_result` tool is the
+    only accepted output channel in v1. Rationale: schema-validated at the
+    tool boundary, immune to prose drift, and captured out-of-band via the
+    hook rather than parsed from text. If live runs show models struggling
+    to call the tool, a text-parse fallback can be added behind a config
+    flag.
+24. **No built-in sandbox.** pi executes tools with the launching user's
+    permissions. The engine confines itself: orchestrator writes only under
+    `.ctf/<runID>/` (checked by `safeArtifactPath`), agent file access under
+    `.ctf/` is hook-denied, and for live targets the whole binary should run
+    in a container (§17).
+
+## 15. Design Decisions Resolved
+
+- engine placement: `packages/ze-agent/src/ctf/`, fork of `coding-agent`;
+- runtime: tree agents, main agent, and terminal sessions all on
+  `AgentHarness`; `packages/agent` and `packages/ai` never edited;
+- run storage: `<worktree>/.ctf/<runID>/` in the workspace, including
+  per-agent JSONL session files;
+- isolation: projection + prompt rules + `tool_call` hook deny on `.ctf/`,
+  all v1;
+- structured output: terminating `submit_turn_result` tool only, no text
+  fallback in v1;
+- revival: explicit user action only, per-record, never cascading;
+- wake target: the stalled chain's deepest live agent with untried ideas,
+  root as fallback;
+- refill questioning: capped by `maxRefillsPerIdea` (default 2);
+- seed overflow: seeds carry priority, top `maxTrees` win, leftovers kept
+  for later planting;
+- concurrency: async pool at `maxConcurrentAgents`, per-agent serialization
+  via harness `busy` semantics;
+- async model: plain async/await + `AbortController`, no Effect.
+
+Remaining tuning (values, prompt wording, display format) is
+implementation-time work, not design-blocking.
+
+## 16. Milestones
+
+### P0: Spikes (before F0)
+
+Small, time-boxed verification tasks:
+
+1. **Structured-output turn spike** — build one `AgentHarness` with a
+   `submit_turn_result` tool; run two turns on the same harness (multi-turn
+   confirmed) and two harnesses concurrently; capture `details` via the
+   `tool_result` hook and confirm `terminate: true` ends the turn. Go/no-go
+   for the turn contract (§14.12).
+2. **Workspace FS spike** — write-temp + rename under the workspace
+   (Windows/9p mounts in play); confirm atomic-save durability for
+   `blackboard.json`. Fallback: direct write with flush.
+3. **API surface inventory** — pin the exact pi exports the engine will
+   import (`AgentHarness`, session stores, harness tool factories, `Models`
+   construction, TypeBox) into a single `src/ctf/pi.ts` re-export module, so
+   `packages/agent` internals stay untouched and upstream drift surfaces in
+   one file.
+
+### F0: Fork skeleton
+
+**Status: completed.** (`packages/ze-agent` exists with the renamed boot
+path and `src/ctf/` scaffolded.)
+
+Copy `packages/coding-agent` → `packages/ze-agent`; rename package, binary,
+`APP_NAME`, agent dir; keep upstream remote; repo build and existing tests
+green; the new binary boots to a stub intake prompt. Exit: `ze-agent --help`
+shows CTF flags; nothing references pi's user config dir.
+
+### F1: Core tree algebra
+
+**Status: completed.** (`packages/ze-agent/src/ctf/tree/` + `test/ctf/tree/`.)
+
+`src/ctf/tree/` with the §10 types and pure functions; unit tests for
+percolation AND semantics, refill caps, forward-only validation, mandatory
+exhaustion fields, dedup (alive and dead), projection isolation, status-flip
+and user-revival integrity, flag proof, path confinement. Exit: tree module
+tests green, typecheck green.
+
+### F2: Store, intake, engine skeleton
+
+**Status: completed.** (`blackboard.ts`, `config.ts`, `skills.ts`, the
+collect → confirm → run intake, `skills/` scaffold, `test/ctf/` — 38 tests.
+Windows notes: blackboard saves use direct-write-with-flush per the P0.2
+outcome; user-skill discovery normalizes paths to `/` outside
+`packages/agent` because pi's loader assumes POSIX separators.)
+
+`blackboard.ts` (round-trip + confinement tests), `config.ts`, intake state
+machine in the boot path, run-directory creation; skills scaffold
+(`skills/README.md` format guide + one commented template — content is
+user-authored, §13.7). Exit: store tests green; confirming scope creates
+the run directory and a zero-tree `forest.json`; a user skill dropped into
+`~/.ze-agent/skills/` is discovered.
+
+### F3: Tree execution
+
+**Status: completed.** (`prompts.ts`, `output.ts`, `agent-runner.ts`,
+`engine.ts`, `Dockerfile.attack` — 35 tests; live smoke via
+`scripts/smoke-f3-live.ts` PASS on the Kimi endpoint; derived image built
+and verified: ze-agent runs in-container, nmap/ffuf/sqlmap present — nmap
+needs `--cap-add NET_RAW NET_ADMIN`, entrypoint cleared for F6.)
+
+`prompts.ts` (three-layer prompt system, §13.5), `output.ts`,
+`agent-runner.ts` (incl. `load_skill` and the scope-enforcement hook,
+§13.6); percolation driver; scheduler with concurrency pool; minimal seed
+flow running to quiescence (no patrol yet); attack-image `Dockerfile`
+(§13.6). Exit: engine tests green — decomposition spawns, exhaustion flips
+after a "none" refill, cap forces the flip, forward-only rejection, budget
+refusal, respawn preserves status, `.ctf/` hook deny, out-of-scope command
+blocked, `load_skill` returns a user-authored skill body, missing
+`submit_turn_result` counts as parse failure.
+
+### F4: Main agent loop
+
+**Status: completed.** (`main-agent.ts`, the `runForest` patrol loop in
+`engine.ts`, `run.ts` — 34 new tests: seed truncation, stall targeting,
+planting, archiving, revival accept/reject, ask-user-on-empty-seeds,
+cancel-during-patrol. `Tree.archived` and `Forest.leftoverSeeds` extend the
+run record; `wakeTarget` joins `stalledTrees` in the tree module; the CLI
+boots intake → engine, with `revive` intercepted in the input layer and live
+models wired from ZE_*/SPIKE_* env until the F5 config pass.)
+
+`main-agent.ts`: seed generation with priority truncation, patrol loop, stall
+detection and wake targeting, leftover-seed planting, tree archiving, revival
+command interception. Exit: tests green — stall targeting, planting, revival
+accept/reject, priority truncation, seed-phase failure path.
+
+### F5: Terminal, configuration, polish
+
+**Status: completed.** Live smoke (real model, Kimi coding endpoint) against a
+picoCTF-style local lab (loopback Docker box; `robots.txt` → hidden ping
+diagnostics console → command injection → `/flag.txt`): the forest decomposed
+(recon + injection trees, child agent on the winning lineage), extracted the
+flag via the remote target, passed the deterministic flag gate, and closed
+`run ended: flag` with `terminal verdict: remote-verified`; writeup archived
+under `.ctf/run-20260803-072104-vrxg/`. The smoke surfaced two real defects, both
+fixed and covered by the re-run: live auth pinned the OAuth token at startup
+(long runs died on token rotation — `run.ts` now re-resolves per request), and
+the verify session emitted an out-of-vocabulary verdict (`accepted`) that the
+gate rejected as an invalid structured result (`prompts.ts` now pins the
+verdict vocabulary; `terminal.ts` constrains `submit_verification.verdict` to
+the three literals at the tool boundary).
+
+Verify/writeup sessions, flag gate, unresolved report (blocked ideas,
+refused ideas, revivals listed); budgets plumbed to CLI + config file;
+progress display; full regression; live smoke against a local lab challenge
+(e.g. DVWA / a picoCTF-style box) with artifacts inspected; then incremental
+strip of coding-agent residue. Exit: all suites green; one archived
+end-to-end run.
+
+### F6: Web control plane
+
+**Status: completed.** Live smoke: a full lab run driven through the embedded
+control plane exactly along the exit sequence — browser intake (scope,
+constraints, and the confirm all answered through `POST /api/intake/confirm`),
+watch (`/api/runs`, `/api/runs/:id/forest`, and the live SSE feed), revive
+(dead idea `t1/r11` revived via `POST /api/runs/:id/revive`; the record
+returned to `alive` and the owner was woken), abort (`POST
+/api/runs/:id/abort` → `run ended: aborted`, unresolved writeup archived under
+`.ctf/run-20260803-072607-g5up/`). The target was a deliberately unwinnable
+dead-ends lab (loopback Docker) so ideas exhausted and died, giving the plane
+a genuine dead record to revive.
+
+Embedded HTTP+SSE server (§13.8): runs list, forest overview, tree detail,
+agent transcripts, SSE live feed; control actions — revive, abort, browser
+intake confirm, budget adjustment, manual wake — all through the existing
+engine entries. Exit: a full lab run driven from the browser
+(confirm → watch → revive → abort); regression green.
+
+## 17. Safety Constraints
+
+- Only user-provided paths and authorized CTF targets; generated ideas may
+  not invent new targets. Agent commands are checked against the confirmed
+  target scope at the `tool_call` hook; out-of-scope targets are blocked
+  (§13.6).
+- pi has **no built-in sandbox**: tools run with the launching user's
+  permissions. For live targets, run the whole `ze-agent` binary inside a
+  container (Docker profile shipped with the repo), mounting only the
+  workspace.
+- Run files confined to `<worktree>/.ctf/<runID>/` with `safeArtifactPath`
+  validation on every artifact write.
+- Agent output is untrusted: validated and normalized field by field; no
+  command is executed merely because another agent's record listed it.
+- Agents never read or write blackboard files directly — prompt rule plus
+  `tool_call` hook enforcement.
+- Local placeholder flags are rejected as final results.
+- Revival is reserved to explicit user action.
+- The main agent's global digest is the only cross-tree information flow.
+
+## 18. Test Plan
+
+### Tree module (`packages/ze-agent/src/ctf/tree/` tests)
+
+- an idea stays alive while any child idea is alive;
+- `killIdea` requires all children dead and fills `death` with references;
+- the refill cap suppresses further questions and forces the flip;
+- upward exhaustion report rejected while the author's idea is alive;
+- a valid exhaustion report doubles as a "no new idea" answer;
+- seed idea `dead` makes `treeDead` true;
+- `reviveIdea` restores `alive`, keeps `death` history, never cascades, and
+  un-archives the tree when applied to the seed idea;
+- ideas with `parentStep` other than the author's own step are rejected;
+- exhaustion reports missing any of blockedAt/progress/missing/tried are
+  rejected;
+- duplicate idea fingerprints rejected per tree (alive or dead), allowed
+  across trees;
+- projection contains own lineage and tree evidence, never other trees;
+- no store API edits or deletes record content;
+- `verifiedRemoteFlag` accepts a fully evidenced remote flag and rejects
+  local-only/placeholder/mismatched candidates;
+- `safeArtifactPath` rejects escapes outside the run directory.
+
+### Engine (`packages/ze-agent/test/ctf/`)
+
+- output normalization rejects malformed entries without dropping valid
+  output;
+- a turn ending without `submit_turn_result` is a parse failure and follows
+  the §14.14 respawn path;
+- budget admission refuses spawns beyond depth/tree/total/concurrency caps;
+- refill prompt is issued at most `maxRefillsPerIdea` times per idea;
+- seed overflow keeps the top-priority `maxTrees` seeds;
+- respawned agents retry the same idea without touching its status;
+- the `tool_call` hook blocks tree-agent access to `.ctf/` paths;
+- the scope-enforcement hook blocks tree-agent commands targeting
+  out-of-scope hosts (§13.6);
+- `load_skill` returns the requested user skill body and leaves other
+  skills unloaded;
+- verified flag record ends the forest and triggers the terminal phase;
+- all-dead forest produces the unresolved writeup with per-tree digests;
+- revival command applies `reviveIdea` and rejects unknown/alive records;
+- run files confined to the workspace run directory.
+
+### Verification commands
+
+```bash
+cd packages/ze-agent && npx vitest run && npx tsc --noEmit
+# repo-wide regression before milestones:
+npm test        # exact scripts pinned during F0
+```
+
+## 19. Development Path
+
+This section is the working manual: environment setup, per-phase task lists
+with concrete files and verification commands, and the order to do them in.
+Effort figures are rough solo estimates, not commitments.
+
+### 19.1 Working Rules
+
+- Vertical slices: every phase ends green — focused tests, typecheck,
+  biome on touched files, and the phase's exit criteria actually executed,
+  not assumed.
+- Pure logic lands in `src/ctf/tree/` first and is tested before any engine
+  code consumes it.
+- The riskiest remaining assumption (the structured-output turn contract,
+  §14.12) is spiked before any runner code is written (P0).
+- No commits without user sign-off; conventional commit messages when
+  approved (`feat(ctf-tree): ...`, `feat(ctf-engine): ...`,
+  `test(ctf): ...`). One phase = one feature branch, merged when its exit
+  criteria are green.
+- `packages/agent` and `packages/ai` are never edited (§13.1 rule 1);
+  coding-agent residue is stripped only after the engine runs end-to-end.
+- The upstream remote stays configured; fetch it before each phase, merge
+  upstream only between phases, never mid-phase.
+
+### 19.2 Development Environment
+
+Prerequisites: Node ≥ 22, npm ≥ 10, Git; bun optional (only for binary
+compilation in F5). The FS spike (P0.2) decides the blackboard write
+strategy per platform before any store code is written.
+
+One-time setup:
+
+```bash
+cd pi-main                 # the fork
+npm install                # links all workspaces
+npm run build              # builds packages in dependency order
+npm test                   # baseline: everything green before touching anything
+```
+
+Daily dev loop (from `packages/ze-agent/`):
+
+```bash
+npx tsx src/cli.ts --help          # run the binary without building
+npx vitest run path/to/test.ts     # focused tests
+npx vitest                         # watch mode while iterating
+npx biome check --write src/ctf/   # lint + format touched files
+```
+
+Repo-wide gates before any milestone exit:
+
+```bash
+npx tsgo --noEmit                  # fast native typecheck (repo root)
+npm test                           # all workspaces
+```
+
+If a type error seems to force a change inside `packages/agent` or
+`packages/ai`, stop — there is a hook, option, or wrapper for it (§13.1).
+
+### 19.3 Phase P0: Spikes and Inventory (½–1 day)
+
+Spike code lives in `packages/ze-agent/scripts/` and is either deleted or
+promoted to real tests — never shipped.
+
+**P0.1 Structured-output turn spike** (go/no-go for §14.12):
+
+1. Write `scripts/spike-harness.ts` constructing an `AgentHarness` with an
+   in-memory session, a real model, the harness `bash` tool, and a
+   `submit_turn_result` tool whose TypeBox schema mirrors §14.12 (`action`
+   enum + record collections).
+2. Register a `tool_result` hook that captures `details` when
+   `toolName === "submit_turn_result"` and returns `{ terminate: true }`.
+3. Prompt: "probe the target, then report via `submit_turn_result`".
+   Verify: the hook fired, `details` validated against the schema, the turn
+   ended without trailing prose, and `prompt()` resolved.
+4. Prompt the same harness again ("what did you just report?") and confirm
+   it remembers turn 1 — multi-turn context confirmed.
+5. Run two such harnesses concurrently for a few turns; confirm no
+   cross-talk and correct per-harness serialization (no unhandled `busy`
+   errors).
+
+Pass: all five checks green. Fail → fall back to a prompt-level JSON
+contract with a parse-and-retry loop, and revisit §14.23.
+
+**P0.2 Workspace FS spike**:
+
+1. `scripts/spike-fs.ts`: 1000 iterations of write-temp + rename of a 1 MB
+   JSON under a workspace `.ctf/` directory with concurrent readers; repeat
+   on any 9p/network mount in play.
+2. Any corruption or rename error → adopt direct-write-with-flush in
+   `blackboard.ts` and record the decision in §14.2.
+
+**P0.3 API surface inventory**:
+
+1. Write `src/ctf/pi.ts` re-exporting exactly what the engine imports:
+   `AgentHarness`, `Session`, `JsonlStore`, `MemoryStore`, the harness
+   `bash/read/write/edit` tool factories, `Models`/`Model` construction
+   (mirror how `model-registry.ts` builds them), TypeBox `Type`.
+2. Rule from here on: engine code imports pi APIs only through `pi.ts` —
+   upstream drift surfaces in one file.
+
+Exit: outcomes recorded in the spike files' header comments; fallbacks
+chosen; `pi.ts` compiles.
+
+### 19.4 Phase F0: Fork Skeleton (1–2 days)
+
+**Status: completed.** Kept below for reference; do not redo.
+
+1. `cp -r packages/coding-agent packages/ze-agent`; delete its `dist/`,
+   `node_modules/`, and any test fixtures embedding the old binary name.
+2. Rename, grep-driven, in this order:
+   - `package.json`: `name: "ze-agent"`, `bin: { "ze-agent": "dist/cli.js" }`,
+     dependencies unchanged;
+   - `src/config.ts`: `APP_NAME = "ze-agent"`, user agent dir →
+     `~/.ze-agent`, `CONFIG_DIR_NAME` → `.ze-agent`;
+   - `src/cli.ts`: `process.title`;
+   - self-references: rewrite imports of `@earendil-works/pi-coding-agent`
+     inside the new package to relative imports (check `src/` and
+     `examples/`);
+   - README/banner: display name **澤agent**.
+3. Wire the workspace: root `workspaces` already covers `packages/*`; add
+   `ze-agent` to the root `build` script chain after `coding-agent`; run
+   `npm install` to link.
+4. Green baseline: `npm run build` and `npm test` — the copied suite must
+   pass under the new name **before any behavior change**.
+5. Boot path: parse CTF flags in `src/cli/args.ts` (`--target`,
+   `--scope-file`, `--budget key=value`, `--config`); in `src/main.ts` route
+   the default invocation to a stub `src/ctf/intake.ts` that prints the
+   澤agent banner and "intake (stub)", then exits.
+6. Git: `git remote add upstream <pi repo>`; commit the rename baseline as
+   one commit; all later work lands as reviewed commits (§19.1).
+
+Exit: `npx tsx src/cli.ts --help` shows CTF flags and the 澤agent banner;
+`npm run build` and `npm test` green;
+`grep -ri "pi-coding-agent" packages/ze-agent/src` returns nothing.
+
+### 19.5 Phase F1: Core Tree Algebra (2–3 days)
+
+Directory `packages/ze-agent/src/ctf/tree/` — pure TS, no pi imports.
+Implement in this order, tests alongside each file:
+
+1. `types.ts` — the §10 types verbatim, plus `Budgets` and
+   `DEFAULT_BUDGETS` (§9).
+2. `ids.ts` — `agentId(treeSeq, agentSeq)`, `recordId(treeSeq, recordSeq)`,
+   parse/validate helpers.
+3. `fingerprint.ts` — `normalizeIdeaKey` (NFKC → lowercase → strip
+   punctuation → collapse whitespace); test equivalence classes: case,
+   spacing, and punctuation variants must collide, different titles must
+   not.
+4. `merge.ts` — `mergeRecords` with all §10 validations; the largest file
+   in this phase.
+5. `death.ts` — `childrenDead`, `ideaDead`, `treeDead`, `killIdea`
+   (guard: requires `childrenDead`), `reviveIdea` (guard: record must be
+   dead).
+6. `projection.ts` — `projectionFor` with §4.3 caps; `stalledTrees`.
+7. `flag.ts` — `verifiedRemoteFlag`, `isLocalPlaceholderFlag`.
+8. `paths.ts` — `safeArtifactPath(runDir, candidate)`.
+
+Exit: the full §18 tree-module test matrix green; `npx tsgo --noEmit`
+clean; biome clean on `src/ctf/`.
+
+### 19.6 Phase F2: Store, Intake, Engine Skeleton (~2 days)
+
+**Status: completed.** Exit criteria verified: F2 tests green; confirming a
+scope in the CLI creates `<worktree>/.ctf/<runID>/forest.json` on disk; a
+skill dropped into `~/.ze-agent/skills/` is discovered and listed.
+
+1. `src/ctf/blackboard.ts` — `BlackboardStore`: `createRun(worktree,
+   runID)`, `loadTree` / `saveTree` (atomic per the P0.2 outcome),
+   `loadForest` / `saveForest`, and `mutate(fn)` — a promise-chain merge
+   queue: every call enqueues, one drain at a time (§14.13).
+2. `src/ctf/config.ts` — `Budgets` resolution: CLI flags override
+   `ze-agent.json`, which overrides the §9 defaults.
+3. `src/ctf/intake.ts` — the intake state machine driving the interactive
+   session: `collect` (gather target / scope / constraints in chat) →
+   `confirm` (render the scope, require explicit yes) → `run` (create the
+   run directory, write a zero-tree `forest.json`, hand control to the
+   engine stub).
+4. Tests: store round-trip, confinement (`../..` escapes rejected), queue
+   serialization under concurrent mutations, intake transitions.
+5. Skills scaffold (§13.7): `skills/README.md` format guide plus one
+   commented template `SKILL.md` (no pre-written content — skills are
+   user-authored), and `~/.ze-agent/skills/` discovery via
+   `loadSourcedSkills`.
+
+Exit: F2 tests green; confirming a scope in the CLI creates
+`<worktree>/.ctf/<runID>/forest.json` on disk; a skill dropped into
+`~/.ze-agent/skills/` is discovered and listed.
+
+### 19.7 Phase F3: Tree Execution (4–6 days, the heart)
+
+**Status: completed.** Exit criteria verified: full §18 engine matrix green
+(decomposition spawns, exhaustion flip after a "none" refill, refill-cap
+flip, forward-only rejection, budget refusal, respawn preserves status,
+`.ctf/` hook deny, out-of-scope command blocked, `load_skill` returns a
+user-authored body, missing `submit_turn_result` takes the parse-failure
+path); minimal seed flow runs to quiescence offline (scripted models) AND
+against the live endpoint (`scripts/smoke-f3-live.ts`); derived attack
+image builds and its toolchain verified.
+
+1. `src/ctf/prompts.ts` — the three-layer prompt system (§13.5): role
+   system prompts (main / tree / verify / writeup), the four turn
+   templates (task / refill / wake / revival-resume), projection
+   rendering, doctrine, and the anti-pattern list.
+2. `src/ctf/output.ts` — validators and normalizers from raw tool `details`
+   to typed record collections (§14.12); reject malformed entries without
+   dropping valid ones.
+3. `src/ctf/agent-runner.ts`:
+   - `createTreeAgentHarness(...)` — session on `JsonlStore` under
+     `trees/<root>/sessions/`, `toolContext = { agentID, lineage, runDir }`,
+     `activeToolNames` per role, `streamOptions.timeoutMs` from budgets;
+   - the `submit_turn_result` tool and `tool_result` capture hook (per
+     P0.1);
+   - the `tool_call` policy hooks (§13.6): `.ctf/` path deny (§14.4) and
+     scope enforcement (out-of-scope hosts blocked);
+   - the `load_skill` tool (§13.7) and optional `save_artifact`;
+   - `runTurn(agent, kind, prompt)` returning a typed `TurnOutcome`
+     (`records` | `parseFailure` | `infraFailure`), the §14.14 respawn
+     loop, and a per-turn `AbortController` with the timeout backstop
+     (§14.15).
+4. `src/ctf/engine.ts` scheduler: priority queue (refill > spawn FIFO >
+   wake), a `maxConcurrentAgents` worker pool, per-agent mutex (harness
+   `busy` semantics plus an explicit guard).
+5. Percolation driver: after every merge, evaluate §5 — refill questions
+   (capped), `killIdea`, upward exhaustion, tree death — all decisions via
+   the tree module's pure functions.
+6. Minimal seed flow: a hand-written seed (main agent not built yet) →
+   roots spawn → turns run to quiescence.
+7. Attack image (§13.6): thin `Dockerfile.attack` deriving `FROM
+   muteki-worker:latest` with the entrypoint replaced by `ze-agent`
+   (the base image's `runtime-agent` entrypoint is not reused); smoke —
+   an agent `bash` call inside the derivative image runs nmap/ffuf/sqlmap.
+
+Exit: the full §18 engine matrix green — decomposition spawns children,
+exhaustion flips after a "none" refill, the refill cap forces the flip,
+forward-only rejection, budget refusal, respawn preserves status, `.ctf/`
+hook deny verified, an out-of-scope command is blocked by the scope hook,
+`load_skill` returns a user-authored skill body, missing
+`submit_turn_result` takes the parse-failure path.
+
+### 19.8 Phase F4: Main Agent Loop (3–4 days)
+
+**Status: completed.** Exit criteria verified: the F4 matrix is green (seed
+truncation with leftover retention, stall detection and §7 wake targeting,
+leftover planting, tree archiving with read-only persistence, revival
+accept/reject, ask-user-on-empty-seeds, cancel-during-patrol leak); the full
+ctf suite (212 tests) and repo-wide gates pass. Notes: `maxTrees` counts
+LIVE trees so a dead tree's slot can be replanted (§11); patrol decisions
+are main-agent LLM turns over the §7 digest (submit_seeds / patrol_decision
+tools with the same capture mechanics as submit_turn_result); archiving is
+`Tree.archived` persisted in the blackboard, cleared only by seed revival.
+
+1. `src/ctf/main-agent.ts` — the main-agent harness and the seed-generation
+   prompt; parse and validate seeds (fingerprint dedup, priority,
+   `maxTrees` truncation, leftover retention); the §14.17 failure path
+   (re-ask once, then ask the user).
+2. Patrol loop in `engine.ts`: abort-aware sleep, stall detection via
+   `stalledTrees`, wake targeting (§7), turn priority wired into the F3
+   scheduler.
+3. Leftover-seed planting and tree archiving (blackboard flips read-only).
+4. Revival: the interactive input layer intercepts `revive <recordID>
+   <reason>` before prompt dispatch; validate → `reviveIdea` → wake the
+   owner (§5.6).
+
+Exit: F4 tests green — seed truncation, stall targeting, planting,
+archiving, revival accept/reject, ask-user-on-empty-seeds, and a
+cancel-during-patrol leak test.
+
+### 19.9 Phase F5: Terminal, Configuration, Polish (3–5 days)
+
+**Status: completed.** Exit criteria verified: the §16 F5 live smoke ran two
+end-to-end runs against the picoCTF-style lab — the first surfaced the two
+defects recorded in §16/F5 (token pinning, verify verdict vocabulary), the
+second closed clean: `run ended: flag`, `terminal verdict: remote-verified`,
+writeup and blackboards archived under `.ctf/run-20260803-072104-vrxg/`.
+Regression after the fixes: ze-agent suite 230/230, `tsgo --noEmit` clean.
+
+1. Verify and writeup harnesses (read-only tools for verify); the flag
+   gate; the unresolved report covering blocked ideas, refused ideas, and
+   revivals.
+2. Budgets fully plumbed: CLI flags + `ze-agent.json` + per-role model
+   overrides (`mainModel`, `treeModel`, `verifyModel`).
+3. `src/ctf/progress.ts` — the §14.22 console renderer.
+4. Full regression: `npm test`, `tsgo --noEmit`, biome — then the **live
+   smoke**: one end-to-end run against a local lab target (DVWA or a
+   picoCTF-style VM), artifacts inspected, writeup read by a human.
+5. Residue strip (only now, in batches, full regression after each):
+   coding-specific prompts and modes, skills, package-manager, unused
+   extensions; delete `packages/coding-agent` from the fork once nothing
+   references it.
+6. Binary packaging: adapt `build:binary` (bun compile) to produce
+   `dist/ze-agent`.
+
+Exit: everything green after the strip; one archived end-to-end run under
+`.ctf/`; `ze-agent --target <lab>` boots to intake with no coding-agent
+remnants.
+
+### 19.10 Phase F6: Web Control Plane (3–5 days)
+
+**Status: completed.** Exit criteria verified: the §16 F6 smoke drove a full
+lab run from the control plane — confirm (browser intake), watch (REST + SSE),
+revive (`t1/r11` back to `alive`), abort (`run ended: aborted`, writeup
+archived). Regression green after the F5 fixes (ze-agent 230/230, `tsgo
+--noEmit` clean).
+
+1. `src/ctf/web/server.ts` — the embedded HTTP+SSE server (§13.8): REST
+   reads served from engine state and the run directory; the SSE feed
+   bridged from the §14.22 event bus; bind `127.0.0.1`, port from
+   `ze-agent.json` (`webPort`).
+2. `src/ctf/web/api.ts` — the read endpoints plus the five control
+   actions, each routed to its existing engine entry (§13.8): revive →
+   `reviveIdea`, abort → root `AbortController`, intake confirm → the
+   intake state machine, budgets → `config.ts` re-resolution, wake → the
+   §7 wake path.
+3. `src/ctf/web/ui/` — the SPA (esbuild bundle): runs list, forest
+   overview, tree detail graph, agent transcript; dead-idea cards carry
+   the revive action.
+4. Tests: read endpoints against a fixture run; each control action lands
+   through the same path as its CLI equivalent; the SSE stream carries
+   merge events; non-localhost bind requires flag + token.
+
+Exit: the §16 F6 criteria — a full lab run driven from the browser
+(confirm → watch → revive → abort).
+
+### 19.11 Dependencies and Parallelization
+
+```text
+P0.1 ──────────────► F3
+P0.2 ──────────────► F2
+P0.3 ──────────────► F2, F3
+F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6
+```
+
+Solo order is strictly P0 → F0 → … → F6. With two hands: F1 (pure algebra)
+can run in parallel with F0+F2; the F5 residue strip can start any time
+after F3 is green, on a separate branch; F6's UI shell can start once F4's
+event shapes stabilize.
+
+Rough solo total: **3–4.5 weeks** at the estimates above, dominated by F3.
+
+### 19.12 Risk Register
+
+| Risk                                    | Early mitigation                                          |
+| --------------------------------------- | --------------------------------------------------------- |
+| Turn ends without structured output     | P0.1 spike; strict parse-failure path (§14.14)            |
+| Windows/9p rename semantics             | P0.2 spike + direct-write fallback                        |
+| Upstream merge conflicts in product layer | changes concentrated in `ze-agent`; agent/ai untouched   |
+| No sandbox on live targets              | Docker profile; `tool_call` policy layer; scoped tool sets |
+| Context growth on long chains           | projection caps; harness `compact()` when usage pressures  |
+| Cancel during patrol/agent turn leaks   | root `AbortController` + per-harness abort; tested in F4   |
+| pi internal APIs drift upstream         | P0.3 inventory pins imports; fork pins the base commit     |
+| Residue strip breaks the engine late    | strip last (F5), in batches, full regression per batch     |
+| Control plane exposed to the network    | binds 127.0.0.1 by default; external bind requires flag + bearer token (§13.8) |
+
+## 20. V2 Candidates
+
+Accepted-in-principle directions that are deliberately **not** in v1. Each
+entry records the design as agreed, so adoption later is an implementation
+task, not a redesign.
+
+### 20.1 Level-synchronized bottom-up synthesis (聚合轮)
+
+**Status:** v2 candidate. Replaces the open refill question (§5.2) with a
+structured synthesis turn; nothing else in the protocol changes.
+
+**Background.** v1 implements GoT-style generation (decompose), refinement
+(re-think / refill), and evaluation-driven search (death percolation), but
+deliberately has no **aggregation**: topology stays a forest, and §2.3 / §2.7
+forbid merging reasoning paths. Within a tree, cross-chain synthesis happens
+only implicitly (blackboard reads at turn time, refill answers informed by
+children's `missing` fields). Observed CTF reality — a working exploit often
+combines partial results from two sibling chains — motivates making
+aggregation explicit.
+
+**Design (as agreed):**
+
+- **Trigger:** the same death barrier as §5.2 — all child ideas of idea I
+  (owned by agent X) are dead. No new plumbing; the refill turn's *content*
+  is what changes.
+- **Turn content:** X scores each child's outcome against its step goal —
+  scores must cite blackboard evidence records, not free-text impressions —
+  merges complementary partial results, and produces **at most one**
+  synthesized, forward-only next-step idea (§2.3 unchanged), or answers
+  "none" with the four-field exhaustion payload as today.
+- **Scope rule:** a synthesis turn may only reference records in the
+  agent's **own subtree**. `mergeRecords` validates that `refs` exist, are
+  in the same tree, and lie within the author's subtree. As percolation
+  rises, each level's aggregation scope widens naturally.
+- **Cap:** synthesis turns count against `maxRefillsPerIdea` (rename to
+  `maxSynthesisPerIdea` when adopted).
+- **Escalation:** if the synthesized chain dies, I flips `dead` as usual
+  and percolation recurses upward — each level gets its own synthesis turn;
+  root synthesis failure is tree death. "Aggregate, and if that fails,
+  aggregate one level up" falls out of the existing recursion unchanged.
+- **Cost control:** a pure pre-filter `synthesisViable(tree, ideaID)` skips
+  the synthesis turn when all children died without usable evidence (e.g.
+  zero-observation instant deaths); the idea proceeds straight to the death
+  verdict. Tokens are spent only where failed chains left real material.
+- **Output contract:** the product must be an executable next-step idea,
+  never a polished summary of failures.
+
+**Properties:** true GoT aggregation (multi-source merge) with
+single-parent topology — aggregation as an *operation*, not a *topology
+change*; merged thoughts cite sources via `refs`, keeping death/finding
+auditability intact; cross-tree isolation (§2.7) untouched. Supersedes the
+earlier multi-parent "synthesis node" (DAG-edge) idea, which was rejected
+in favor of this form.
+
+**Implementation surface when adopted:** tree module gains
+`synthesisViable` + subtree-`refs` validation (F1-sized change); worker
+prompt contract gains the synthesis-turn renderer (F3-sized); test matrix
+gains synthesis accept/reject/scope/cap cases (§18).
+
+**Why deferred:** v1 must prove the core loop first; synthesis adds an LLM
+turn at every death barrier, and its scoring prompt needs real-run data to
+tune. **Adoption trigger:** post-mortems of real runs showing losses where
+two chains' partial results were never combined.
+
+### 20.2 Previously noted follow-ups
+
+Already deferred in-place; listed here for completeness:
+
+- Standalone control-plane process for remote workers (§13.8 upgrade
+  path) — only when runs must be driven from outside the engine host.
+- Crash-replay tooling (§14.10) — rebuild/resume from `forest.json` +
+  blackboards + per-agent JSONL sessions.
+- Per-chain budget grants (§9) — if trees prove lopsided.
+- Text-parse fallback for turn output (§14.23) — only if live runs show
+  models struggling with `submit_turn_result`.
