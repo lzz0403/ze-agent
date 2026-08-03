@@ -13,6 +13,9 @@
  *   agents never take direct user prompts.
  * - the §14.17 empty-seed path asks the user THROUGH the same console, so a
  *   pending question always wins the next line over command dispatch.
+ * - a ws(s):// primary target is fronted by a wsrx tunnel before the stack
+ *   starts (F9, §14.28); the enforced scope is rewritten to the loopback
+ *   endpoint and the tunnel dies with the run's abort tree.
  * - live models come from the environment (ZE_* first, the P0/F3 smoke's
  *   SPIKE_* as fallback); the full pi model-registry wiring lands with the
  *   F5 configuration pass (§12.1, §14.18).
@@ -38,6 +41,7 @@ import {
 import { renderProgress } from "./progress.ts";
 import { runTerminalPhase } from "./terminal.ts";
 import type { Budgets } from "./tree/types.ts";
+import { isWebSocketTarget, scopeViaTunnel, startWsrxTunnel, type TunnelHandle } from "./tunnel.ts";
 import type { WebControlPlane } from "./web/server.ts";
 
 // ---------------------------------------------------------------------------
@@ -348,11 +352,32 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		return undefined;
 	}
 
+	const ctl = new AbortController();
+	if (options.signal !== undefined) {
+		if (options.signal.aborted) ctl.abort();
+		else options.signal.addEventListener("abort", () => ctl.abort(), { once: true });
+	}
+	// F9/§14.28: a ws(s):// primary target is fronted by a local wsrx tunnel;
+	// the forest attacks the loopback endpoint, the remote URL stays visible
+	// as a scope constraint, and the tunnel dies with the run's abort tree.
+	let effectiveScope = scope;
+	if (isWebSocketTarget(scope.target)) {
+		let tunnel: TunnelHandle;
+		try {
+			tunnel = await startWsrxTunnel(scope.target, { signal: ctl.signal });
+		} catch (error) {
+			ctl.abort(); // drops the external-signal listener before the throw
+			throw error;
+		}
+		effectiveScope = scopeViaTunnel(scope, tunnel);
+		print(`WebSocket target — tunneling via wsrx: ${scope.target} → ${tunnel.localUrl}`);
+	}
+
 	const store = BlackboardStore.open(run.runDir);
 	const runner = new AgentRunner({
 		worktree: run.worktree,
 		runDir: run.runDir,
-		scope,
+		scope: effectiveScope,
 		skills,
 		models: live.models,
 		model: live.treeModel,
@@ -361,29 +386,24 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	const mainAgent = new MainAgent({
 		worktree: run.worktree,
 		runDir: run.runDir,
-		scope,
+		scope: effectiveScope,
 		skills,
 		models: live.models,
 		model: live.mainModel,
 		budgets,
 	});
-	const ctl = new AbortController();
-	if (options.signal !== undefined) {
-		if (options.signal.aborted) ctl.abort();
-		else options.signal.addEventListener("abort", () => ctl.abort(), { once: true });
-	}
 	let engine: Engine;
 	engine = await Engine.open({
 		store,
 		runner,
 		budgets,
-		scope,
+		scope: effectiveScope,
 		onEvent: (event) => {
 			print(renderProgress(event, engine.state, engine.state.budgets));
 			options.controlPlane?.publishEngineEvent(run.runID, event);
 		},
 	});
-	options.controlPlane?.registerRun({ run, scope, store, engine, abort: ctl });
+	options.controlPlane?.registerRun({ run, scope: effectiveScope, store, engine, abort: ctl });
 
 	const onSigint = () => ctl.abort();
 	if (options.handleSigint !== false) process.once("SIGINT", onSigint);
@@ -400,7 +420,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		const terminal = await runTerminalPhase({
 			worktree: run.worktree,
 			runDir: run.runDir,
-			scope,
+			scope: effectiveScope,
 			skills,
 			models: live.models,
 			model: live.verifyModel,

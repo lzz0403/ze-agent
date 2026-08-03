@@ -241,6 +241,7 @@ type RecordKind =
   | "idea" // proposed next step: title, prompt, fingerprint, status
   | "exhaustion" // agent -> parent: blockedAt, progress, missing, tried
   | "flag" // candidate flag with remote proof fields
+  | "direction" // user steering text broadcast to trees (F8, §14.27)
   | "note" // free-form, low-priority
 
 type BlackboardRecord = {
@@ -287,6 +288,11 @@ Kind-specific payloads:
   reports are rejected.
 - `flag`: the remote-proof shape — `status`, `target`, `command`,
   `candidateFlag`, plus a matching `observation` record (§6).
+- `direction`: `{ text: string, scope: "forest" | string }` — the user's
+  mid-run steering, authored as `"user"`, merged by the orchestrator into
+  the forest digest and every live tree's blackboard (§14.27). Direction
+  records are evidence-neutral: they never satisfy a claim or a flag proof,
+  and agents must treat them as guidance, not as observations.
 
 ### 4.3 Read model (projection)
 
@@ -298,7 +304,9 @@ An agent's prompt context contains exactly:
    ground is not re-tried;
 4. for refill turns: the exhaustion reports of the relevant children —
    including each child's `missing` field, which is the raw material for a
-   refill idea.
+   refill idea;
+5. unresolved user `direction` records (≤ 4, newest first) — steering from
+   the operator, labeled as guidance (§14.27).
 
 It never contains other trees' records, and it never contains the main
 agent's global reasoning.
@@ -418,6 +426,14 @@ this command outside the normal prompt path, §14.19):
   LLM turn over a compact digest of all trees — counts, newest activity,
   dead-idea digest, budget usage. This is the only place global visibility
   enters an LLM context.
+- **Hard-wall escalation** (F8, §14.25): the patrol also computes a
+  deterministic hard-wall signal from the blackboards (no LLM involved).
+  When every live tree's newest verified evidence converges on the same
+  environmental blocker — target unreachable, byte-identical error responses
+  across paths/methods, or a WAF intercepting everything — the engine pauses
+  scheduling and asks the user through the existing `askUser` channel:
+  continue, steer (§14.26), or abort. One escalation per wall signature per
+  run; the user's "continue" snoozes that signature for the rest of the run.
 - Interrupting the engine (Ctrl+C, shutdown) cancels the whole operation
   tree: a root `AbortController` fans out to every harness's `abort()`, and
   each harness's durable session stays on disk.
@@ -784,7 +800,18 @@ attack image.
   is required: the base image's own `runtime-agent` entrypoint
   reverse-connects to its control plane and must be replaced, not reused.
   For live targets the whole `ze-agent` binary runs inside it (§17).
-  Toolchain upgrades are base-image pulls.
+  Toolchain upgrades are base-image pulls. One vendored exception:
+  **wsrx** (WebSocketReflectorX CLI, pinned release + build-time sha256
+  verification, `scripts/fetch-wsrx.sh`) — the tunnel client for
+  WebSocket-reflector targets (F9, §14.28).
+- **WebSocket-reflector targets**: when the primary target is a `ws://` or
+  `wss://` URL (traffic-reflection platforms hand these out; every
+  WebSocket connection is a fresh TCP stream into the internal service),
+  the run starts a `wsrx connect <url>` child bound to an ephemeral
+  loopback port and rewrites the scope's primary target to
+  `http://127.0.0.1:<port>` before the engine starts (§14.28). Agents
+  attack a plain HTTP endpoint; the wsrx child is run infrastructure and
+  dies with the run's abort tree.
 - **Base tools**: harness `bash` / `read` / `write` / `edit`.
 - **Engine custom tools**:
   - `submit_turn_result` — the turn-output contract (§14.12);
@@ -1073,6 +1100,62 @@ posture (`--target`, `--web`) keeps working unchanged.
     `.ctf/<runID>/` (checked by `safeArtifactPath`), agent file access under
     `.ctf/` is hook-denied, and for live targets the whole binary should run
     in a container (§17).
+25. **Hard-wall escalation.** A pure function over the forest (same family
+    as `stalledTrees`) computes the wall signature: all live trees' newest
+    verified observations share one environmental blocker class —
+    `unreachable` (connect/TLS failures on baseline probes), `uniform-error`
+    (byte-identical or size-identical 5xx across ≥ N distinct paths and
+    methods), or `upstream-intercept` (WAF/IDC pages on Host variations).
+    When the signal trips, the engine pauses the scheduler (in-flight turns
+    finish; nothing new is dispatched) and asks the user via the run's
+    `askUser` channel: `continue` (snooze this signature for the run),
+    free-text steering (handled as §14.26/§14.27, then resume), or `abort`
+    (the §14.11 user-abort termination). The detector never kills ideas and
+    never fabricates a
+    verdict — it only escalates; the run's outcome stays flag / all-dead /
+    user-abort. Escalation fires at most once per wall signature per run.
+    Rationale: the run-2 autopsy showed the engine can verify a dead-end
+    target rigorously and still burn the whole budget, because no component
+    owned "tell the operator now".
+26. **Free-text steering input.** The console input layer (and the web
+    console's `console/input` route, which feeds the same stream) gains a
+    third accept class beside `revive` and `quit`: any non-command line is
+    user steering, not an error. The line is wrapped as a `direction` record
+    and handed to the engine's steering entry; the "unrecognized input"
+    reply is dropped. A pending §14.17 question still consumes the next
+    line before command dispatch (unchanged). Steering never targets a tree
+    agent
+    directly — per-agent prompting stays impossible by design; the
+    blackboard is the delivery medium (§14.27).
+27. **User-direction broadcast.** Steering is delivered as data, not as
+    point-to-point messages: the orchestrator merges one `direction` record
+    (author `"user"`) into every live tree's blackboard and into the main
+    agent's digest state. Tree agents see it in their next projection
+    (§4.3.5, capped, labeled as guidance); the main agent sees it on its
+    next patrol turn and is additionally asked to re-seed with the direction
+    as steering text (the §14.17 `direction` option, reused mid-run). No
+    agent is interrupted mid-turn, no new message bus exists, and dead trees
+    stay archived — revival (§5.6) remains the only way back. The run
+    console and the web UI both echo the accepted direction so the operator
+    gets an acknowledgement.
+28. **WebSocket-reflector targets (wsrx tunnel).** A `ws(s)://` primary
+    target (traffic-reflection platforms: each WebSocket connection is one
+    fresh TCP stream into the internal service) cannot be attacked by
+    HTTP-speaking tree agents directly, so `executeRun` fronts it with a
+    `wsrx connect <url> --host 127.0.0.1 --port <ephemeral>` child before
+    the engine stack is assembled, and rewrites the enforced scope to the
+    loopback endpoint (`scopeViaTunnel`): the original URL survives as a
+    constraint line ("never kill the wsrx process") and the remote host is
+    deliberately NOT added to the allowlist — only the wsrx child talks to
+    it. Readiness is a loopback TCP poll (the client binds before it ever
+    dials); spawn failure, early exit, or a missing binary abort the run
+    with an install hint, and the child's pipes are drained continuously
+    (one log line per tunneled connection — an undrained pipe would block
+    the tunnel mid-run). The child hooks the run's abort tree, so quit /
+    Ctrl+C / supervisor abort all kill it. Known limitation: scope
+    enforcement is host-granular, so a tunneled run puts all of loopback in
+    scope — acceptable inside the dedicated attack container, noted for
+    bare-binary use.
 
 ## 15. Design Decisions Resolved
 
@@ -1093,7 +1176,11 @@ posture (`--target`, `--web`) keeps working unchanged.
   for later planting;
 - concurrency: async pool at `maxConcurrentAgents`, per-agent serialization
   via harness `busy` semantics;
-- async model: plain async/await + `AbortController`, no Effect.
+- async model: plain async/await + `AbortController`, no Effect;
+- user steering: broadcast `direction` blackboard records plus a main-agent
+  re-seed, never point-to-point agent messaging (F8, §14.26–27);
+- dead-end targets: deterministic hard-wall detection with user escalation,
+  never silent budget burn (F8, §14.25).
 
 Remaining tuning (values, prompt wording, display format) is
 implementation-time work, not design-blocking.
@@ -1250,6 +1337,64 @@ from the wizard, watch the console, revive and wake from the input line,
 abort the run, and confirm a third concurrent launch is refused at the
 cap; regression green.
 
+### F8: User-in-the-loop — hard-wall escalation and live steering
+
+**Status: planned.** Motivated by the two live-run autopsies: run 1 won on
+a PHP LFI chain while two trees starved; run 2 verified a dead-end target
+(byte-identical global 500, persistent, pre-broken) rigorously and still
+burned the whole budget because no component owned "tell the operator
+now", and the operator had no channel to feed context mid-run other than
+reviving dead records.
+
+Scope: (a) the §14.25 hard-wall detector — a pure forest-level function
+that trips on `unreachable` / `uniform-error` / `upstream-intercept`
+signatures and escalates through `askUser` (continue / steer / abort),
+once per signature per run; (b) §14.26 free-text steering — non-command
+console and web-console input becomes a steering submission instead of an
+error; (c) §14.27 direction broadcast — the steering text is merged as a
+`direction` record into every live tree's blackboard and the main agent's
+digest, appears in projections per §4.3.5, and drives a main-agent re-seed
+with the direction as steering text. Explicitly out of scope: per-agent
+direct prompting, mid-turn interruption of running agents, and any
+auto-kill/auto-verdict from the detector.
+
+Exit: the dead-end lab gains a wall mode (a `ze-ctf-lab-hard` variant or
+flag serving byte-identical 500s on every route) — against it the engine
+escalates before budget exhaustion, the operator answers "steer" with a
+hint, the hint lands as a `direction` record on every live tree's
+blackboard, the main agent plants new seeds reflecting it, and tree agents
+quote the direction in their next turns; free text typed mid-run in both
+the CLI console and the web console is accepted and echoed; "abort" at the
+escalation prompt ends the run cleanly. Negative controls: against the
+standard dead-end lab (varied 200/403/404 dead ends) no escalation fires
+and trees die naturally as before; against the winnable lab the run still
+wins with no false positive. Regression green.
+
+### F9: WebSocket-reflector targets — wsrx tunnel
+
+**Status: completed.** Some platforms (e.g. XDSEC-style traffic
+reflection) hand out `wss://host/api/traffic/<token>?port=80` targets —
+every WebSocket connection is a fresh TCP stream into the internal
+service. Tree agents speak HTTP, so the run converts first: a `wsrx`
+(WebSocketReflectorX, pinned 0.5.17 musl build, sha256-verified at image
+build time) child binds an ephemeral loopback listener and relays each
+accepted TCP connection into a fresh WebSocket dial; the enforced scope is
+rewritten to `http://127.0.0.1:<port>` before the engine starts.
+
+Verified: `tunnel.ts` unit tests (scheme detection, scope rewrite keeps
+the remote host out of the allowlist, listener readiness, close/abort
+lifecycle, early-exit and missing-binary errors) 9/9; ze-agent suite
+264/264; repo `tsgo --noEmit` clean; the attack image rebuild carries
+`wsrx --version` on PATH.
+
+Scope: `src/ctf/tunnel.ts` (`isWebSocketTarget`, `startWsrxTunnel`,
+`scopeViaTunnel`), the `executeRun` integration in `run.ts`, the
+`Dockerfile.attack` wsrx layer plus `scripts/fetch-wsrx.sh`. Exit: a
+`wss://` target given on the CLI or in the web wizard starts the tunnel,
+prints the mapping, attacks the loopback endpoint, and kills the wsrx
+child on run end / abort; a missing wsrx binary aborts the run with an
+install hint before any model call.
+
 ## 17. Safety Constraints
 
 - Only user-provided paths and authorized CTF targets; generated ideas may
@@ -1311,6 +1456,21 @@ cap; regression green.
 - verified flag record ends the forest and triggers the terminal phase;
 - all-dead forest produces the unresolved writeup with per-tree digests;
 - revival command applies `reviveIdea` and rejects unknown/alive records;
+- `hardWallSignal` trips per blocker class only when every live tree's
+  newest verified evidence matches (dead trees ignored), requires the
+  ≥ N-probe threshold for `uniform-error`, and escalates at most once per
+  signature per run (F8, §14.25);
+- free-text console input routes to steering while a pending §14.17
+  question still consumes the next line first (F8, §14.26);
+- `direction` records merge into live trees only, never satisfy claims or
+  flag proofs, and appear in projections capped and labeled as guidance
+  (F8, §14.27);
+- `isWebSocketTarget` accepts ws/wss schemes only; `scopeViaTunnel`
+  rewrites the primary target to the loopback endpoint, keeps the remote
+  URL as a constraint, and never widens the allowlist (F9, §14.28);
+- `startWsrxTunnel` reports the loopback URL once the stub listener is up,
+  closes on `close()` and on the abort signal, and rejects with the stderr
+  tail / install hint on early exit or a missing binary (F9, §14.28);
 - run files confined to the workspace run directory.
 
 ### Verification commands
@@ -1670,24 +1830,109 @@ ships in the same esbuild bundle. Suite: 247/247, tsgo/biome clean.
 Exit: the §16 F7 criteria — a cold `ze-agent --serve` driving configure →
 launch → console control → abort → cap refusal, all from the browser.
 
-### 19.12 Dependencies and Parallelization
+### 19.12 Phase F8: User-in-the-Loop — Hard-Wall Escalation and Live Steering (2–3 days)
+
+**Status: planned.** Spec: §7 (hard-wall escalation), §4.2/§4.3 (the
+`direction` record kind and projection rule), §14.25–27. Design drivers
+are the two live-run autopsies (§16 F8): a dead-end target must surface to
+the operator early, and the operator must be able to feed context mid-run
+without reviving records by hand.
+
+1. `src/ctf/tree/wall.ts` (new) — `hardWallSignal(forest) -> WallSignature
+   | undefined`, a pure function next to `stalledTrees`: per class
+   (`unreachable`, `uniform-error`, `upstream-intercept`), require that
+   every live tree's newest verified observations match the class, with
+   `uniform-error` additionally requiring ≥ N (default 6) distinct
+   path/method probes with identical status+size. No LLM anywhere in this
+   file.
+2. `src/ctf/tree/` record plumbing — accept `kind: "direction"` in the
+   record model and `mergeRecords`; direction records are orchestrator-side
+   (author `"user"`), skip agent-output validation, are evidence-neutral
+   (never satisfy claims or flag proofs), and join projections capped at 4
+   newest, labeled as guidance (§4.3.5).
+3. `src/ctf/engine.ts` — patrol tick evaluates `hardWallSignal` after the
+   stall check; on a trip, pause the scheduler (finish in-flight turns,
+   dispatch nothing new) and ask through `askUser`: `continue` (snooze the
+   signature for the rest of the run), steering text (→ step 4, then
+   resume), or `abort` (the §14.11 user-abort termination). Add `steer(text)`: merge the
+   `direction` record into every live tree's blackboard, append it to the
+   main agent's digest state, and request a main-agent re-seed with the
+   text as the §14.17 `direction` option.
+4. `src/ctf/run.ts` + web console — `InteractiveConsole` routes non-command
+   lines to `engine.steer()` instead of printing "unrecognized input"; the
+   `console/input` route inherits this since it feeds the same stream. Both
+   consoles echo the accepted direction and render the escalation prompt
+   like the §14.17 empty-seed question.
+5. `src/ctf/main-agent.ts` / `prompts.ts` — mid-run re-seed reuses
+   `generateSeeds({ direction })`; new seeds go through normal budget
+   admission (top-`maxTrees` planting does not apply mid-run — trees are
+   already planted; new seeds fill dead trees' slots only after revival,
+   or are kept as leftovers).
+6. Lab — add a wall mode to `lab-hard` (env flag serving byte-identical
+   500s on every route) plus a compose profile; the standard profile stays
+   the negative control.
+7. Tests — `wall.ts` unit tests per class (trip / no-trip, N-probe
+   threshold, dead trees ignored); escalation fires once per signature and
+   snoozes on `continue`; `steer` merges into live trees only and reaches
+   the projection cap; console routing (revive / quit / free text /
+   pending-ask priority); re-seed called with the direction; no escalation
+   on the standard dead-end lab end-to-end.
+
+Exit: the §16 F8 criteria — wall-lab escalation with steer/abort answers,
+direction visible in every live tree and quoted by agents, free text
+accepted in CLI and web consoles, negative controls clean, regression
+green.
+
+### 19.13 Phase F9: WebSocket-Reflector Targets — wsrx Tunnel (~1 day)
+
+**Status: completed.** Spec: §13.6 (WebSocket-reflector targets), §14.28.
+Exit criteria verified per the §16 F9 entry: suite 264/264, tsgo clean,
+attack image rebuilt with `wsrx` on PATH.
+
+1. `src/ctf/tunnel.ts` (new) — `isWebSocketTarget` (scheme check),
+   `startWsrxTunnel` (allocate an ephemeral loopback port, spawn `wsrx
+   connect <url> --host 127.0.0.1 --port <port>`, drain both child pipes
+   continuously, poll the listener for readiness, report the wsrx stderr
+   tail on failure, install hint on ENOENT), `scopeViaTunnel` (pure scope
+   rewrite: loopback target + constraint line, allowlist unchanged).
+2. `src/ctf/run.ts` — in `executeRun`, after the live-model check and
+   before the engine stack is assembled: tunnel start hooked to the run's
+   abort tree, scope rewrite, console line with the mapping; the
+   control-plane registration and the terminal phase both receive the
+   rewritten scope.
+3. `Dockerfile.attack` + `scripts/fetch-wsrx.sh` — vendor the pinned
+   `wsrx-cli` musl tarball into `attack-deps/` (gitignored, like the npm
+   tarballs), verify the sha256 at build time, install to
+   `/usr/local/bin/wsrx`.
+4. Tests — `test/ctf/tunnel.test.ts` with stub wsrx binaries (listener
+   stub, early-exit stub, ENOENT): 9 cases, no real wsrx needed.
+
+Exit: the §16 F9 criteria.
+
+### 19.14 Dependencies and Parallelization
 
 ```text
 P0.1 ──────────────► F3
 P0.2 ──────────────► F2
 P0.3 ──────────────► F2, F3
-F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6 ──► F7
+F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6 ──► F7 ──► F8
+                                             F9 ────────┘ (independent)
 ```
 
-Solo order is strictly P0 → F0 → … → F7. With two hands: F1 (pure algebra)
-can run in parallel with F0+F2; the F5 residue strip can start any time
-after F3 is green, on a separate branch; F6's UI shell can start once F4's
-event shapes stabilize. F7 builds directly on F6's web layer and does not
-parallelize with it.
+Solo order is P0 → F0 → … → F8; F9 is independent of F8 and was pulled
+forward on demand (it touches only `tunnel.ts`, `run.ts`, and the attack
+image). With two hands: F1 (pure algebra) can run in parallel with F0+F2;
+the F5 residue strip can start any time after F3 is green, on a separate
+branch; F6's UI shell can start once F4's event shapes stabilize. F7
+builds directly on F6's web layer and does not parallelize with it. F8
+follows F7 (its steering path reuses the web console input and the §14.17
+ask channel); its `wall.ts` half is pure algebra and can start any time
+after F3.
 
-Rough solo total: **4–6 weeks** at the estimates above, dominated by F3.
+Rough solo total: **4–6 weeks** at the estimates above, dominated by F3
+(F1–F7 and F9 are complete; F8 adds 2–3 days).
 
-### 19.13 Risk Register
+### 19.15 Risk Register
 
 | Risk                                    | Early mitigation                                          |
 | --------------------------------------- | --------------------------------------------------------- |
@@ -1702,6 +1947,10 @@ Rough solo total: **4–6 weeks** at the estimates above, dominated by F3.
 | Control plane exposed to the network    | binds 127.0.0.1 by default; external bind requires flag + bearer token (§13.8) |
 | Supervisor overruns the provider quota  | `maxConcurrentRuns` gate (default 2); console surfaces usage (§13.9) |
 | Resident supervisor is a standing attack entry | loopback-only by default; remote bind requires flag + ≥16-char token from v1 (§13.9) |
+| Hard-wall false positive pauses a winning run | all-live-trees conjunction + ≥N-probe threshold; once per signature; both labs as negative controls (§16 F8) |
+| Direction records pollute the evidence chain | evidence-neutral kind — never satisfies claims/flag proofs; capped and labeled in projections (§4.3.5, §14.27) |
+| Tunneled (wss) run widens scope to all of loopback | host-granular enforcement documented (§14.28); run inside the dedicated attack container |
+| wsrx child dies mid-run, target silently vanishes | connection-reset observations surface in evidence; original URL stays in scope constraints; child on the run's abort tree (§14.28) |
 
 ## 20. V2 Candidates
 

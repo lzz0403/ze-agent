@@ -174,7 +174,38 @@ npx tsx src/cli.ts --target http://127.0.0.1:8080      # 源码
 }
 ```
 
-### 5.4 运行中的输入
+### 5.4 WebSocket 目标(`ws://` / `wss://`)——wsrx 隧道
+
+有些平台发的靶机是一个 WebSocket 流量反射端点,例如
+`wss://ctf.xidian.edu.cn/api/traffic/<token>?port=80`——每一条连到该
+URL 的 WebSocket 连接都是通往内部服务的一条新 TCP 流。直接把它当
+target 传进去即可,ze-agent 会自动转换:
+
+```bash
+ze-agent --target "wss://ctf.xidian.edu.cn/api/traffic/<token>?port=80"
+```
+
+run 启动时引擎会拉起一个 `wsrx`(WebSocketReflectorX)客户端,绑定一
+个临时回环端口,并把确认后的 scope 主目标改写为
+`http://127.0.0.1:<端口>`——控制台会打印映射:
+
+```text
+WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<token>?port=80 → http://127.0.0.1:39127
+```
+
+- 树 agent 打的是普通的 HTTP 回环端点;每条 TCP 连接由 wsrx 通过一次
+  新的 WebSocket 拨号转发出去。
+- 原始 `wss://` URL 会作为 scope 约束保留可见(也会进战报)。远端主机
+  **不会**被加入攻击白名单——只有 wsrx 进程与它通信。
+- wsrx 进程是 run 的基础设施:run 结束或中止时自动回收。运行中千万不
+  要杀掉它——目标会随之消失。
+- `wsrx` 已随攻击镜像发布。裸二进制使用时,把 `wsrx` 可执行文件放进
+  `PATH`(见该项目的 releases);找不到二进制时 run 会在任何模型调用
+  之前中止并给出安装提示。
+- 注意:scope 拦截是主机粒度的,走隧道的 run 会把整个 `127.0.0.1` 放
+  进 scope——这又是应该在专用攻击容器里运行的一个理由。
+
+### 5.5 运行中的输入
 
 | 输入 | 效果 |
 | --- | --- |
@@ -182,7 +213,7 @@ npx tsx src/cli.ts --target http://127.0.0.1:8080      # 源码
 | `quit` / `q` / `exit` / `abort` | 中止 run;所有会话和黑板保留在盘上。 |
 | `Ctrl+C` | 等同 `quit`(根 `AbortController`)。 |
 
-### 5.5 Worktree——在项目文件夹里运行
+### 5.6 Worktree——在项目文件夹里运行
 
 ze-agent 把**启动时所在的工作目录**当作 worktree，它决定三件事:`.ctf/` 建在哪、
 `ze-agent.json` 从哪发现(worktree 里的文件优先于用户级)、以及所有 agent 工具
@@ -209,7 +240,7 @@ ZE_WORKSPACE=/path/to/your-project docker compose up -d
 `.ctf/` 路径被钩子拒绝)——这是为源码审计类挑战设计的,别指向生产代码库;web
 界面按 worktree 分列 run,不同项目文件夹的 run 互不相见。
 
-### 5.6 你会得到什么
+### 5.7 你会得到什么
 
 - **拿到 flag 且远程验证通过** → 森林停火,verify 复核证明标准,writeup 携带 winning lineage。
 - **森林耗尽** → unresolved 报告:每棵树探索过的链、死亡原因、被阻 agent、被拒/未试的 idea、你的全部复活记录。
@@ -332,6 +363,7 @@ docker compose down                     # 运行产物保留在 ./workspace/.ctf
 
 ```bash
 sh packages/ze-agent/scripts/pack-attack-deps.sh
+sh packages/ze-agent/scripts/fetch-wsrx.sh   # 下载 wsrx CLI 包(每台机器一次)
 docker build -t ze-agent-attack -f packages/ze-agent/Dockerfile.attack packages/ze-agent
 ```
 

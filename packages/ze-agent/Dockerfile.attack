@@ -1,10 +1,11 @@
 # Derived attack image for ze-agent (architecture doc §13.6, §17).
 #
 # The environment IS the toolchain: tree agents invoke security tools through
-# the harness `bash` tool inside this image. The toolchain lives entirely in
-# the base image (muteki-worker: nmap, ffuf, gobuster, sqlmap, nikto, hydra,
-# john/hashcat, pwntools, impacket, gdb, binwalk, msfconsole, …, node 24);
-# toolchain upgrades are base-image pulls.
+# the harness `bash` tool inside this image. The toolchain lives in the base
+# image (muteki-worker: nmap, ffuf, gobuster, sqlmap, nikto, hydra,
+# john/hashcat, pwntools, impacket, gdb, binwalk, msfconsole, …, node 24)
+# plus one vendored layer — wsrx, the ws(s):// target tunnel client (F9);
+# base-toolchain upgrades are base-image pulls.
 #
 # Build (dist must exist — run `npm run build` in packages/ze-agent first):
 #   docker build -t ze-agent-attack -f packages/ze-agent/Dockerfile.attack packages/ze-agent
@@ -39,5 +40,16 @@ RUN cd /opt/ze-agent && \
 # entrypoint, so `docker run ze-agent-attack <args…>` appends naturally
 # (`--serve`, `--target`, …); debug with `--entrypoint bash`.
 ENTRYPOINT ["ze-agent"]
+
+# wsrx (WebSocketReflectorX) — the ws(s):// target tunnel client (F9,
+# §14.28). Vendored like the npm tarballs (attack-deps/ is gitignored;
+# fetch with `sh packages/ze-agent/scripts/fetch-wsrx.sh`). The sha256 is
+# pinned and verified at build time.
+COPY attack-deps/wsrx-cli-0.5.17-linux-musl-x86_64.tar.gz /tmp/wsrx.tgz
+RUN echo "298d3aa87bd3789a5032697d7e52e5130494be551b46472978b46b0efd481b24  /tmp/wsrx.tgz" | sha256sum -c - && \
+	tar -xzf /tmp/wsrx.tgz -C /usr/local/bin wsrx && \
+	chmod +x /usr/local/bin/wsrx && \
+	rm /tmp/wsrx.tgz && \
+	wsrx --version
 
 WORKDIR /workspace

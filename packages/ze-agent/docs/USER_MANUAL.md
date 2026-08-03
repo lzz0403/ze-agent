@@ -202,7 +202,40 @@ Pre-seed the intake from JSON (anything missing is still asked):
 }
 ```
 
-### 5.4 During the run
+### 5.4 WebSocket targets (`ws://` / `wss://`) — the wsrx tunnel
+
+Some platforms hand out a WebSocket traffic-reflection endpoint as the
+target, e.g. `wss://ctf.xidian.edu.cn/api/traffic/<token>?port=80` — every
+WebSocket connection to that URL is a fresh TCP stream into the internal
+service. Just pass it as the target; ze-agent converts it automatically:
+
+```bash
+ze-agent --target "wss://ctf.xidian.edu.cn/api/traffic/<token>?port=80"
+```
+
+At run start the engine launches a `wsrx` (WebSocketReflectorX) client
+that binds an ephemeral loopback port, and the confirmed scope is rewritten
+to `http://127.0.0.1:<port>` — the console prints the mapping:
+
+```text
+WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<token>?port=80 → http://127.0.0.1:39127
+```
+
+- The tree agents attack the plain HTTP loopback endpoint; each TCP
+  connection is relayed through a fresh WebSocket dial by wsrx.
+- The original `wss://` URL stays visible as a scope constraint (and in the
+  writeup). The remote host is **not** added to the attack allowlist — only
+  the wsrx process talks to it.
+- The wsrx process is run infrastructure: it dies automatically when the
+  run ends or is aborted. Never kill it mid-run — the target vanishes.
+- `wsrx` ships in the attack image. On a bare binary install, put the
+  `wsrx` executable on `PATH` (see the project's releases); a missing
+  binary aborts the run with an install hint before any model call.
+- Note: scope enforcement is host-granular, so a tunneled run puts all of
+  `127.0.0.1` in scope — another reason to run inside the dedicated attack
+  container.
+
+### 5.5 During the run
 
 | Input | Effect |
 | --- | --- |
@@ -210,7 +243,7 @@ Pre-seed the intake from JSON (anything missing is still asked):
 | `quit` / `q` / `exit` / `abort` | Aborts the run; every session and blackboard stays on disk. |
 | `Ctrl+C` | Same as `quit` (root `AbortController`). |
 
-### 5.5 The worktree — running inside a project folder
+### 5.6 The worktree — running inside a project folder
 
 ze-agent treats the **working directory it starts in** as the worktree. It
 decides three things: where `.ctf/` is created, where `ze-agent.json` is
@@ -239,7 +272,7 @@ write** the project (only `.ctf/` paths are hook-denied) — intended for
 source-audit challenges, so do not point it at production trees; the web UI
 lists runs per worktree, so runs from different project folders stay separate.
 
-### 5.6 What you get
+### 5.7 What you get
 
 - **Flag found & remotely verified** → the forest halts, verify re-checks the
   proof standard, the writeup carries the winning lineage.
@@ -379,6 +412,7 @@ Rebuild after code changes:
 
 ```bash
 sh packages/ze-agent/scripts/pack-attack-deps.sh
+sh packages/ze-agent/scripts/fetch-wsrx.sh   # vendors the wsrx CLI tarball (one-time per machine)
 docker build -t ze-agent-attack -f packages/ze-agent/Dockerfile.attack packages/ze-agent
 ```
 
