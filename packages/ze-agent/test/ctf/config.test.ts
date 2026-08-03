@@ -162,4 +162,13 @@ describe("validation", () => {
 		expect(resolved.token).toBe("tok");
 		expect(resolved.credentials).toBe("c.json");
 	});
+
+	it("the shipped ze-agent.example.json parses clean", async () => {
+		const { readFile } = await import("node:fs/promises");
+		const text = await readFile(new URL("../../ze-agent.example.json", import.meta.url), "utf8");
+		const config = parseZeAgentConfig(text, "ze-agent.example.json");
+		expect(config.model).toBe("k3");
+		expect(config.maxConcurrentRuns).toBe(2);
+		expect(config.budgets?.maxTrees).toBe(4);
+	});
 });

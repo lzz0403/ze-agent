@@ -150,6 +150,7 @@ export class RunManager implements SupervisorApi {
 	private readonly options: RunManagerOptions;
 	private readonly runs = new Map<string, ManagedRun>();
 	private readonly finished = new Map<string, RunConsoleResult>();
+	private pendingLaunches = 0;
 	private plane?: WebControlPlane;
 
 	constructor(options: RunManagerOptions) {
@@ -209,84 +210,92 @@ export class RunManager implements SupervisorApi {
 			};
 		}
 
-		if (this.runs.size >= this.options.maxConcurrentRuns) {
+		// The cap check and the slot reservation must happen BEFORE the first
+		// await in this method: createRun yields to the event loop, and two
+		// concurrent launch() calls would otherwise both pass the check and
+		// exceed maxConcurrentRuns.
+		if (this.runs.size + this.pendingLaunches >= this.options.maxConcurrentRuns) {
 			return {
 				ok: false,
 				problems: [
-					`run cap reached: ${this.runs.size}/${this.options.maxConcurrentRuns} active runs ` +
+					`run cap reached: ${this.runs.size + this.pendingLaunches}/${this.options.maxConcurrentRuns} active runs ` +
 						`(maxConcurrentRuns) — abort a run or raise the cap in settings`,
 				],
 			};
 		}
+		this.pendingLaunches++;
+		try {
+			const budgets: Budgets = { ...this.options.budgets, ...spec.budgets };
+			const scope: ConfirmedScope = { target: spec.target, allowed: spec.scope, constraints: spec.constraints };
+			const now = this.options.now ?? (() => new Date());
+			const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
+			const runID = generateRunID(now(), random);
+			const store = await BlackboardStore.createRun(this.options.worktree, runID, budgets);
 
-		const budgets: Budgets = { ...this.options.budgets, ...spec.budgets };
-		const scope: ConfirmedScope = { target: spec.target, allowed: spec.scope, constraints: spec.constraints };
-		const now = this.options.now ?? (() => new Date());
-		const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
-		const runID = generateRunID(now(), random);
-		const store = await BlackboardStore.createRun(this.options.worktree, runID, budgets);
+			const ctl = new AbortController();
+			const managed: ManagedRun = {
+				run: store.run,
+				scope,
+				ctl,
+				lines: [],
+				waiters: [],
+				task: Promise.resolve(),
+			};
+			ctl.signal.addEventListener(
+				"abort",
+				() => {
+					for (const waiter of managed.waiters.splice(0)) waiter(undefined);
+				},
+				{ once: true },
+			);
 
-		const ctl = new AbortController();
-		const managed: ManagedRun = {
-			run: store.run,
-			scope,
-			ctl,
-			lines: [],
-			waiters: [],
-			task: Promise.resolve(),
-		};
-		ctl.signal.addEventListener(
-			"abort",
-			() => {
-				for (const waiter of managed.waiters.splice(0)) waiter(undefined);
-			},
-			{ once: true },
-		);
-
-		const task = (async (): Promise<void> => {
-			try {
-				const result = await executeRun({
-					run: store.run,
-					scope,
-					budgets,
-					skills: this.options.skills,
-					nextLine: () => {
-						const line = managed.lines.shift();
-						if (line !== undefined) return Promise.resolve(line);
-						if (ctl.signal.aborted) return Promise.resolve(undefined);
-						return new Promise<string | undefined>((resolve) => managed.waiters.push(resolve));
-					},
-					print: (text) => this.publish(runID, "console", text),
-					...(this.options.roleModels !== undefined ? { roleModels: this.options.roleModels } : {}),
-					...(this.options.liveApi !== undefined ? { liveApi: this.options.liveApi } : {}),
-					live,
-					...(this.plane !== undefined ? { controlPlane: this.plane } : {}),
-					onAsk: (question) => {
-						managed.pendingQuestion = question;
-						this.publish(runID, question !== undefined ? "ask" : "console", question ?? "question answered");
-					},
-					handleSigint: false,
-					signal: ctl.signal,
-				});
-				managed.result = {
-					...(result?.end !== undefined ? { end: result.end } : {}),
-					...(result?.flag !== undefined ? { flag: result.flag } : {}),
-					finishedAt: Date.now(),
-				};
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				managed.result = { end: "error", finishedAt: Date.now() };
-				this.publish(runID, "error", `run failed: ${message}`);
-			} finally {
-				if (managed.result !== undefined) this.finished.set(runID, managed.result);
-				this.runs.delete(runID);
-				this.publish(runID, "run", `run ${runID} finished (${managed.result?.end ?? "unknown"})`);
-			}
-		})();
-		managed.task = task;
-		this.runs.set(runID, managed);
-		this.publish(runID, "run", `run ${runID} launched from the wizard`);
-		return { ok: true, runID };
+			const task = (async (): Promise<void> => {
+				try {
+					const result = await executeRun({
+						run: store.run,
+						scope,
+						budgets,
+						skills: this.options.skills,
+						nextLine: () => {
+							const line = managed.lines.shift();
+							if (line !== undefined) return Promise.resolve(line);
+							if (ctl.signal.aborted) return Promise.resolve(undefined);
+							return new Promise<string | undefined>((resolve) => managed.waiters.push(resolve));
+						},
+						print: (text) => this.publish(runID, "console", text),
+						...(this.options.roleModels !== undefined ? { roleModels: this.options.roleModels } : {}),
+						...(this.options.liveApi !== undefined ? { liveApi: this.options.liveApi } : {}),
+						live,
+						...(this.plane !== undefined ? { controlPlane: this.plane } : {}),
+						onAsk: (question) => {
+							managed.pendingQuestion = question;
+							this.publish(runID, question !== undefined ? "ask" : "console", question ?? "question answered");
+						},
+						handleSigint: false,
+						signal: ctl.signal,
+					});
+					managed.result = {
+						...(result?.end !== undefined ? { end: result.end } : {}),
+						...(result?.flag !== undefined ? { flag: result.flag } : {}),
+						finishedAt: Date.now(),
+					};
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					managed.result = { end: "error", finishedAt: Date.now() };
+					this.publish(runID, "error", `run failed: ${message}`);
+				} finally {
+					if (managed.result !== undefined) this.finished.set(runID, managed.result);
+					this.runs.delete(runID);
+					this.publish(runID, "run", `run ${runID} finished (${managed.result?.end ?? "unknown"})`);
+				}
+			})();
+			managed.task = task;
+			this.runs.set(runID, managed);
+			this.publish(runID, "run", `run ${runID} launched from the wizard`);
+			return { ok: true, runID };
+		} finally {
+			this.pendingLaunches--;
+		}
 	}
 
 	consoleView(runID: string): RunConsoleView {
@@ -318,7 +327,9 @@ export class RunManager implements SupervisorApi {
 			this.publish(
 				runID,
 				"wake",
-				result.ok ? `manual wake: ${wake[1]} (console input)` : `manual wake rejected: ${result.error ?? "unknown"}`,
+				result.ok
+					? `manual wake: ${wake[1]} (console input)`
+					: `manual wake rejected: ${result.error ?? "unknown"}`,
 			);
 			return result;
 		}

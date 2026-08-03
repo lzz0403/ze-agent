@@ -1,0 +1,22 @@
+{
+	"model": "k3",
+	"baseUrl": "https://api.kimi.com/coding",
+	"credentials": "C:/Users/YOU/.kimi-code/credentials/kimi-code.json",
+	"mainModel": "kimi/k3",
+	"treeModel": "kimi/k3",
+	"verifyModel": "kimi/k3",
+	"budgets": {
+		"maxTrees": 4,
+		"maxDepth": 5,
+		"maxNodesPerTree": 16,
+		"maxTotalNodes": 48,
+		"maxIdeasPerTurn": 3,
+		"maxRefillsPerIdea": 2,
+		"maxConcurrentAgents": 3,
+		"agentTurnTimeoutSec": 600,
+		"maxAgentRespawns": 2,
+		"patrolIntervalSec": 120
+	},
+	"maxConcurrentRuns": 2,
+	"webPort": 4317
+}

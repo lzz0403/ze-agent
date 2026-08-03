@@ -197,6 +197,32 @@ describe("supervisor launches (§13.9)", () => {
 		}
 	}, 20_000);
 
+	it("two simultaneous launches admit only one at the cap (no check-then-set race)", async () => {
+		const scripts: Record<string, ScriptStep[]> = {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [executedOnce],
+		};
+		const { manager } = await makeRig(scripts, 1);
+		try {
+			// Both launch() calls run synchronously up to the createRun await;
+			// without the pending-slot reservation the second also passes the cap
+			// check and two runs start under maxConcurrentRuns=1.
+			const [first, second] = await Promise.all([
+				manager.launch({ target: "https://target.htb" }),
+				manager.launch({ target: "https://target.htb" }),
+			]);
+			const outcomes = [first, second];
+			expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
+			const refused = outcomes.find((outcome) => !outcome.ok);
+			expect(refused?.problems?.join("\n")).toMatch(/run cap reached: 1\/1/);
+		} finally {
+			await manager.shutdown();
+		}
+	}, 20_000);
+
 	it("keeps two runs' registries isolated: controls address their run by id", async () => {
 		const plane = await startWebControlPlane({ worktree, port: 0 });
 		try {
