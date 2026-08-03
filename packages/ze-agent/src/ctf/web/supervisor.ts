@@ -1,0 +1,337 @@
+/**
+ * supervisor.ts — the F7 run manager (§13.9): the launch wizard's payload
+ * validation (reusing the intake's scope/budget parsers), the per-run
+ * registry (one AbortController per run), the `maxConcurrentRuns` gate
+ * (default 2), and abort-all on supervisor shutdown.
+ *
+ * Runs launch from the wizard, not the chat intake: the validated form IS the
+ * collect → confirm. Each launch creates the run directory up front
+ * (`BlackboardStore.createRun`) and drives the standard engine stack via
+ * `executeRun` in the background — the supervisor reuses the F6 run driver
+ * verbatim, only its I/O is web-shaped: progress prints become bus events,
+ * §14.17 questions surface as answerable console state, and the console
+ * input line feeds the run's line queue (with `wake <agent>` intercepted
+ * before it, mirroring how the CLI input layer intercepts `revive`).
+ */
+
+import { BlackboardStore, type RunInfo } from "../blackboard.ts";
+import { parseBudgetOverrides } from "../config.ts";
+import { type ConfirmedScope, generateRunID } from "../intake.ts";
+import type { Api, Model, Models, Skill } from "../pi.ts";
+import {
+	createLiveModelsFromEnv,
+	executeRun,
+	type LiveApiConfig,
+	type LiveRoleModels,
+	type RoleModelNames,
+} from "../run.ts";
+import type { Budgets } from "../tree/types.ts";
+import type { RunConsoleResult, RunConsoleView, SupervisorApi, SupervisorLaunchOutcome } from "./api.ts";
+import type { WebControlPlane } from "./server.ts";
+
+// ---------------------------------------------------------------------------
+// The launch wizard payload (§13.9)
+// ---------------------------------------------------------------------------
+
+export interface WizardSpec {
+	readonly target: string;
+	readonly scope: readonly string[];
+	readonly constraints: readonly string[];
+	readonly budgets: Partial<Budgets>;
+	readonly roleModels: {
+		readonly model?: string;
+		readonly main?: string;
+		readonly tree?: string;
+		readonly verify?: string;
+	};
+}
+
+function stringListProblem(key: string, value: unknown): string | undefined {
+	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || entry.trim() === "")) {
+		return `"${key}" must be an array of non-empty strings`;
+	}
+	return undefined;
+}
+
+/**
+ * Validate one wizard document. Every problem is reported together (the
+ * config.ts rule: a silently ignored field is a safety problem, §17).
+ */
+export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; problems: string[] } {
+	const problems: string[] = [];
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		return { problems: ["wizard payload must be an object { target, scope?, constraints?, budgets?, ... }"] };
+	}
+	const doc = raw as Record<string, unknown>;
+
+	let target = "";
+	if (typeof doc.target !== "string" || doc.target.trim() === "") {
+		problems.push(`"target" is required and must be a non-empty string`);
+	} else {
+		target = doc.target.trim();
+	}
+
+	let scope: string[] = [];
+	if (doc.scope !== undefined) {
+		const problem = stringListProblem("scope", doc.scope);
+		if (problem !== undefined) problems.push(problem);
+		else scope = (doc.scope as string[]).map((entry) => entry.trim());
+	}
+	let constraints: string[] = [];
+	if (doc.constraints !== undefined) {
+		const problem = stringListProblem("constraints", doc.constraints);
+		if (problem !== undefined) problems.push(problem);
+		else constraints = (doc.constraints as string[]).map((entry) => entry.trim());
+	}
+
+	let budgets: Partial<Budgets> = {};
+	if (doc.budgets !== undefined) {
+		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
+			problems.push(`"budgets" must be an object of §9 budget names to positive integers`);
+		} else {
+			const parsed = parseBudgetOverrides(doc.budgets as Record<string, unknown>);
+			problems.push(...parsed.problems);
+			budgets = parsed.budgets;
+		}
+	}
+
+	const roleModels: { model?: string; main?: string; tree?: string; verify?: string } = {};
+	for (const [key, field] of [
+		["model", "model"],
+		["mainModel", "main"],
+		["treeModel", "tree"],
+		["verifyModel", "verify"],
+	] as const) {
+		const value = doc[key];
+		if (value === undefined) continue;
+		if (typeof value !== "string" || value.trim() === "") {
+			problems.push(`"${key}" must be a non-empty string ("provider/model" or a model id)`);
+			continue;
+		}
+		roleModels[field] = value.trim();
+	}
+
+	if (problems.length > 0) return { problems };
+	return { spec: { target, scope, constraints, budgets, roleModels }, problems: [] };
+}
+
+// ---------------------------------------------------------------------------
+// The run manager
+// ---------------------------------------------------------------------------
+
+interface ManagedRun {
+	readonly run: RunInfo;
+	readonly scope: ConfirmedScope;
+	readonly ctl: AbortController;
+	readonly lines: string[];
+	readonly waiters: ((line: string | undefined) => void)[];
+	pendingQuestion?: string;
+	result?: RunConsoleResult;
+	task: Promise<void>;
+}
+
+export interface RunManagerOptions {
+	readonly worktree: string;
+	/** Base budgets (config file + CLI); wizard overrides merge on top. */
+	readonly budgets: Budgets;
+	/** §13.9 global run cap; launches beyond it are refused with the reason. */
+	readonly maxConcurrentRuns: number;
+	readonly skills: readonly Skill[];
+	/** The shared Models registry (§13.9); launches are refused when absent. */
+	readonly live?: LiveRoleModels | { readonly models: Models; readonly model: Model<Api> };
+	readonly liveApi?: LiveApiConfig;
+	readonly roleModels?: RoleModelNames;
+	/** runID clock / suffix (tests). */
+	readonly now?: () => Date;
+	readonly random?: () => string;
+}
+
+export class RunManager implements SupervisorApi {
+	private readonly options: RunManagerOptions;
+	private readonly runs = new Map<string, ManagedRun>();
+	private readonly finished = new Map<string, RunConsoleResult>();
+	private plane?: WebControlPlane;
+
+	constructor(options: RunManagerOptions) {
+		this.options = options;
+	}
+
+	/** The plane is constructed after the manager (it mounts this API). */
+	attachControlPlane(plane: WebControlPlane): void {
+		this.plane = plane;
+	}
+
+	/** Active run count — the cap gate's measure (§13.9). */
+	get activeCount(): number {
+		return this.runs.size;
+	}
+
+	private publish(runID: string, type: string, message: string): void {
+		this.plane?.events.publish({ type, message, runID });
+	}
+
+	async launch(payload: unknown): Promise<SupervisorLaunchOutcome> {
+		const { spec, problems } = validateWizardPayload(payload);
+		if (spec === undefined) return { ok: false, problems };
+
+		// Models: the shared boot registry, or a per-run build when the wizard
+		// overrides a role model (§13.9 shares one registry by default).
+		const overrides = spec.roleModels;
+		const hasOverrides = Object.values(overrides).some((value) => value !== undefined);
+		let live = this.options.live;
+		if (hasOverrides) {
+			const boot = this.options.roleModels ?? {};
+			live = createLiveModelsFromEnv(
+				{
+					...(overrides.model !== undefined || boot.default !== undefined
+						? { default: overrides.model ?? boot.default! }
+						: {}),
+					...(overrides.main !== undefined || boot.main !== undefined
+						? { main: overrides.main ?? boot.main! }
+						: {}),
+					...(overrides.tree !== undefined || boot.tree !== undefined
+						? { tree: overrides.tree ?? boot.tree! }
+						: {}),
+					...(overrides.verify !== undefined || boot.verify !== undefined
+						? { verify: overrides.verify ?? boot.verify! }
+						: {}),
+				},
+				this.options.liveApi,
+			);
+		}
+		if (live === undefined) {
+			return {
+				ok: false,
+				problems: [
+					"no live model configured — set the model/API settings (model, baseUrl, token or credentials) " +
+						"via PUT /api/settings or the ZE_* environment",
+				],
+			};
+		}
+
+		if (this.runs.size >= this.options.maxConcurrentRuns) {
+			return {
+				ok: false,
+				problems: [
+					`run cap reached: ${this.runs.size}/${this.options.maxConcurrentRuns} active runs ` +
+						`(maxConcurrentRuns) — abort a run or raise the cap in settings`,
+				],
+			};
+		}
+
+		const budgets: Budgets = { ...this.options.budgets, ...spec.budgets };
+		const scope: ConfirmedScope = { target: spec.target, allowed: spec.scope, constraints: spec.constraints };
+		const now = this.options.now ?? (() => new Date());
+		const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
+		const runID = generateRunID(now(), random);
+		const store = await BlackboardStore.createRun(this.options.worktree, runID, budgets);
+
+		const ctl = new AbortController();
+		const managed: ManagedRun = {
+			run: store.run,
+			scope,
+			ctl,
+			lines: [],
+			waiters: [],
+			task: Promise.resolve(),
+		};
+		ctl.signal.addEventListener(
+			"abort",
+			() => {
+				for (const waiter of managed.waiters.splice(0)) waiter(undefined);
+			},
+			{ once: true },
+		);
+
+		const task = (async (): Promise<void> => {
+			try {
+				const result = await executeRun({
+					run: store.run,
+					scope,
+					budgets,
+					skills: this.options.skills,
+					nextLine: () => {
+						const line = managed.lines.shift();
+						if (line !== undefined) return Promise.resolve(line);
+						if (ctl.signal.aborted) return Promise.resolve(undefined);
+						return new Promise<string | undefined>((resolve) => managed.waiters.push(resolve));
+					},
+					print: (text) => this.publish(runID, "console", text),
+					...(this.options.roleModels !== undefined ? { roleModels: this.options.roleModels } : {}),
+					...(this.options.liveApi !== undefined ? { liveApi: this.options.liveApi } : {}),
+					live,
+					...(this.plane !== undefined ? { controlPlane: this.plane } : {}),
+					onAsk: (question) => {
+						managed.pendingQuestion = question;
+						this.publish(runID, question !== undefined ? "ask" : "console", question ?? "question answered");
+					},
+					handleSigint: false,
+					signal: ctl.signal,
+				});
+				managed.result = {
+					...(result?.end !== undefined ? { end: result.end } : {}),
+					...(result?.flag !== undefined ? { flag: result.flag } : {}),
+					finishedAt: Date.now(),
+				};
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				managed.result = { end: "error", finishedAt: Date.now() };
+				this.publish(runID, "error", `run failed: ${message}`);
+			} finally {
+				if (managed.result !== undefined) this.finished.set(runID, managed.result);
+				this.runs.delete(runID);
+				this.publish(runID, "run", `run ${runID} finished (${managed.result?.end ?? "unknown"})`);
+			}
+		})();
+		managed.task = task;
+		this.runs.set(runID, managed);
+		this.publish(runID, "run", `run ${runID} launched from the wizard`);
+		return { ok: true, runID };
+	}
+
+	consoleView(runID: string): RunConsoleView {
+		const managed = this.runs.get(runID);
+		if (managed !== undefined) {
+			return {
+				active: true,
+				...(managed.pendingQuestion !== undefined ? { pendingQuestion: managed.pendingQuestion } : {}),
+				...(managed.result !== undefined ? { result: managed.result } : {}),
+			};
+		}
+		const finished = this.finished.get(runID);
+		return { active: false, ...(finished !== undefined ? { result: finished } : {}) };
+	}
+
+	async consoleInput(runID: string, line: string): Promise<{ ok: boolean; error?: string }> {
+		const managed = this.runs.get(runID);
+		if (managed === undefined) return { ok: false, error: "run is not active" };
+		const text = line.trim();
+		if (text === "") return { ok: false, error: "empty line" };
+		// `wake <agent>` goes straight to the engine (the console input layer
+		// only understands revive/quit); the registry entry appears once the
+		// run's engine stack is up.
+		const wake = /^wake\s+(\S+)\s*$/i.exec(text);
+		if (wake !== null) {
+			const active = this.plane?.getRun(runID);
+			if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
+			const result = await active.engine.wake(wake[1]);
+			this.publish(
+				runID,
+				"wake",
+				result.ok ? `manual wake: ${wake[1]} (console input)` : `manual wake rejected: ${result.error ?? "unknown"}`,
+			);
+			return result;
+		}
+		const waiter = managed.waiters.shift();
+		if (waiter !== undefined) waiter(text);
+		else managed.lines.push(text);
+		return { ok: true };
+	}
+
+	/** Abort every run (§19.11: abort-all on supervisor shutdown). */
+	async shutdown(): Promise<void> {
+		const tasks = [...this.runs.values()].map((managed) => managed.task);
+		for (const managed of this.runs.values()) managed.ctl.abort();
+		await Promise.race([Promise.allSettled(tasks), new Promise((resolve) => setTimeout(resolve, 15_000))]);
+	}
+}

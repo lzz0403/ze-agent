@@ -14,7 +14,8 @@
  *     "baseUrl": "https://api.kimi.com/coding",  // endpoint (§14.18)
  *     "token": "…",                         // direct token (prefer "credentials")
  *     "credentials": "<path-to-json>",      // credentials file with access_token
- *     "webPort": 4317
+ *     "webPort": 4317,
+ *     "maxConcurrentRuns": 2                // supervisor run cap (§13.9, F7)
  *   }
  *
  * Model/API precedence (§14.18): CLI `--model` > config > ZE_* env > built-in
@@ -41,6 +42,7 @@ export interface ZeAgentConfig {
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
+	readonly maxConcurrentRuns?: number;
 }
 
 /** All problems found while reading config, reported together. */
@@ -93,6 +95,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		token?: string;
 		credentials?: string;
 		webPort?: number;
+		maxConcurrentRuns?: number;
 	} = {};
 
 	if (doc.budgets !== undefined) {
@@ -154,6 +157,17 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			config.webPort = doc.webPort;
 		}
 	}
+	if (doc.maxConcurrentRuns !== undefined) {
+		if (
+			typeof doc.maxConcurrentRuns !== "number" ||
+			!Number.isInteger(doc.maxConcurrentRuns) ||
+			doc.maxConcurrentRuns < 1
+		) {
+			problems.push(`${origin}: "maxConcurrentRuns" must be a positive integer`);
+		} else {
+			config.maxConcurrentRuns = doc.maxConcurrentRuns;
+		}
+	}
 
 	if (problems.length > 0) throw new ConfigError(problems);
 	return config;
@@ -196,6 +210,7 @@ export interface ResolvedConfig {
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
+	readonly maxConcurrentRuns?: number;
 	/** The full parsed config file (undefined when no file was found/given). */
 	readonly file?: ZeAgentConfig;
 	/** Where `file` came from. */
@@ -296,6 +311,7 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 		...(file?.token !== undefined ? { token: file.token } : {}),
 		...(file?.credentials !== undefined ? { credentials: file.credentials } : {}),
 		...(file?.webPort !== undefined ? { webPort: file.webPort } : {}),
+		...(file?.maxConcurrentRuns !== undefined ? { maxConcurrentRuns: file.maxConcurrentRuns } : {}),
 		...(file !== undefined ? { file } : {}),
 		...(file !== undefined && filePath !== undefined ? { filePath } : {}),
 	};

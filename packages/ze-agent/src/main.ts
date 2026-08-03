@@ -1,6 +1,7 @@
 import { parseArgs, printHelp } from "./cli/args.ts";
 import { VERSION } from "./config.ts";
 import { runCtfIntake } from "./ctf/intake.ts";
+import { runSupervisor } from "./ctf/serve.ts";
 
 export async function main(argv: readonly string[]): Promise<void> {
 	const parsed = parseArgs(argv);
@@ -15,6 +16,10 @@ export async function main(argv: readonly string[]): Promise<void> {
 	}
 	if (parsed.version) {
 		console.log(VERSION);
+		return;
+	}
+	if (parsed.serve) {
+		await runSupervisor(parsed);
 		return;
 	}
 	await runCtfIntake(parsed);

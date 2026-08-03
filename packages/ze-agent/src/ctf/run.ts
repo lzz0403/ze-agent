@@ -75,17 +75,20 @@ export class InteractiveConsole {
 	private readonly engine: ReviveTarget;
 	private readonly ctl: AbortController;
 	private readonly print: (text: string) => void;
+	private readonly onAsk?: (question: string | undefined) => void;
 
 	constructor(
 		nextLine: () => Promise<string | undefined>,
 		engine: ReviveTarget,
 		ctl: AbortController,
 		print: (text: string) => void,
+		onAsk?: (question: string | undefined) => void,
 	) {
 		this.nextLine = nextLine;
 		this.engine = engine;
 		this.ctl = ctl;
 		this.print = print;
+		this.onAsk = onAsk;
 	}
 
 	/** §14.17: route the engine's question to the user; the next line answers it. */
@@ -96,14 +99,19 @@ export class InteractiveConsole {
 				resolve("");
 				return;
 			}
+			const close = (answer: string) => {
+				this.onAsk?.(undefined);
+				resolve(answer);
+			};
 			const onAbort = () => {
 				this.pendingAsk = undefined;
-				resolve(""); // an empty answer aborts the seed phase (§14.17)
+				close(""); // an empty answer aborts the seed phase (§14.17)
 			};
 			this.ctl.signal.addEventListener("abort", onAbort, { once: true });
+			this.onAsk?.(question);
 			this.pendingAsk = (line: string) => {
 				this.ctl.signal.removeEventListener("abort", onAbort);
-				resolve(line);
+				close(line);
 			};
 		});
 	}
@@ -261,7 +269,7 @@ export function createLiveModelsFromEnv(
 					// under long runs (refreshed externally), so the token captured at
 					// startup must not be pinned for the process lifetime.
 					resolve: async () => {
-						const current = loadAccessToken() ?? token;
+						const current = loadAccessToken(api) ?? token;
 						return { auth: { headers: { Authorization: `Bearer ${current}` } }, source: "env" };
 					},
 				},
@@ -294,6 +302,12 @@ export interface ExecuteRunOptions {
 	readonly controlPlane?: WebControlPlane;
 	/** Model injection point (tests/offline); defaults to the environment. */
 	readonly live?: LiveRoleModels | { models: Models; model: Model<Api> };
+	/** §14.17 question lifecycle hook (the supervisor renders pending questions). */
+	readonly onAsk?: (question: string | undefined) => void;
+	/** Set false when the caller owns SIGINT (the supervisor aborts all runs itself). */
+	readonly handleSigint?: boolean;
+	/** External abort signal (the supervisor's per-run AbortController, §13.9). */
+	readonly signal?: AbortSignal;
 }
 
 function normalizeLiveModels(live: ExecuteRunOptions["live"]): LiveRoleModels | undefined {
@@ -354,6 +368,10 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		budgets,
 	});
 	const ctl = new AbortController();
+	if (options.signal !== undefined) {
+		if (options.signal.aborted) ctl.abort();
+		else options.signal.addEventListener("abort", () => ctl.abort(), { once: true });
+	}
 	let engine: Engine;
 	engine = await Engine.open({
 		store,
@@ -365,11 +383,11 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			options.controlPlane?.publishEngineEvent(run.runID, event);
 		},
 	});
-	options.controlPlane?.attachRun({ run, scope, store, engine, abort: ctl });
+	options.controlPlane?.registerRun({ run, scope, store, engine, abort: ctl });
 
 	const onSigint = () => ctl.abort();
-	process.once("SIGINT", onSigint);
-	const inputConsole = new InteractiveConsole(nextLine, engine, ctl, print);
+	if (options.handleSigint !== false) process.once("SIGINT", onSigint);
+	const inputConsole = new InteractiveConsole(nextLine, engine, ctl, print, options.onAsk);
 	print('the forest is running. Commands: "revive <recordID> <reason>", "quit". Ctrl+C aborts.');
 	const consoleDone = inputConsole.run();
 	try {
@@ -398,7 +416,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		return finalResult;
 	} finally {
 		ctl.abort(); // ends the input loop; idempotent after a normal end
-		options.controlPlane?.detachRun();
+		options.controlPlane?.unregisterRun(run.runID);
 		process.removeListener("SIGINT", onSigint);
 		await consoleDone;
 	}

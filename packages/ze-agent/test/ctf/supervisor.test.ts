@@ -1,0 +1,424 @@
+/**
+ * supervisor.test.ts — the F7 supervisor (§13.9, §19.11): wizard validation
+ * accepts/rejects, the maxConcurrentRuns gate, registry isolation between two
+ * runs, the console input path reaching reviveIdea (and wake), the §14.17
+ * askUser question surfacing as console state, abort-all on shutdown, and the
+ * settings/skills surfaces. Engine drives are offline (scripted models via
+ * the manager's live injection); HTTP paths go through the real control plane.
+ */
+
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Budgets } from "../../src/ctf/tree/types.ts";
+import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
+import { startWebControlPlane, type WebControlPlane } from "../../src/ctf/web/server.ts";
+import { createSettingsStore, createSkillsApi } from "../../src/ctf/web/settings.ts";
+import { RunManager, validateWizardPayload } from "../../src/ctf/web/supervisor.ts";
+import { createScriptedModels, type ScriptStep, submit } from "./fakes.ts";
+
+let worktree: string;
+
+beforeEach(async () => {
+	worktree = await mkdtemp(join(tmpdir(), "ze-f7-supervisor-"));
+});
+
+afterEach(async () => {
+	await rm(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+async function waitFor(cond: () => boolean | Promise<boolean>, timeoutMs = 12_000): Promise<void> {
+	const start = Date.now();
+	for (;;) {
+		if (await cond()) return;
+		if (Date.now() - start > timeoutMs) throw new Error("waitFor: condition not met in time");
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
+// -- scripted steps (same shapes as engine-patrol.test.ts) --------------------
+
+function seedProposalsPayload(...entries: [title: string, priority: number][]): Record<string, unknown> {
+	return {
+		seeds: entries.map(([title, priority]) => ({
+			title,
+			prompt: `probe: ${title}`,
+			rationale: `why ${title}`,
+			expectedObservation: `see ${title}`,
+			priority,
+		})),
+	};
+}
+
+const executedOnce: ScriptStep = submit({ action: "executed", observations: [{ summary: "ok", source: "tool" }] });
+
+const exhausted: ScriptStep = submit({
+	action: "exhausted",
+	exhaustion: {
+		blockedAt: "dead end",
+		progress: "mapped the surface",
+		missing: "nothing left to try",
+		tried: [{ idea: "x", result: "no" }],
+	},
+});
+
+const TEST_BUDGETS: Budgets = {
+	...DEFAULT_BUDGETS,
+	maxTrees: 1,
+	maxRefillsPerIdea: 1,
+	patrolIntervalSec: 1,
+	agentTurnTimeoutSec: 30,
+	maxAgentRespawns: 1,
+};
+
+// ---------------------------------------------------------------------------
+// Wizard validation
+// ---------------------------------------------------------------------------
+
+describe("wizard payload validation (§13.9)", () => {
+	it("accepts a minimal payload and applies defaults", () => {
+		const { spec, problems } = validateWizardPayload({ target: " https://lab.htb " });
+		expect(problems).toEqual([]);
+		expect(spec).toMatchObject({ target: "https://lab.htb", scope: [], constraints: [], budgets: {} });
+	});
+
+	it("accepts a full payload", () => {
+		const { spec, problems } = validateWizardPayload({
+			target: "https://lab.htb",
+			scope: ["lab.htb", "10.0.0.0/24"],
+			constraints: ["no brute force"],
+			budgets: { maxTrees: 2 },
+			mainModel: "kimi/k3",
+		});
+		expect(problems).toEqual([]);
+		expect(spec?.scope).toEqual(["lab.htb", "10.0.0.0/24"]);
+		expect(spec?.budgets).toEqual({ maxTrees: 2 });
+		expect(spec?.roleModels.main).toBe("kimi/k3");
+	});
+
+	it("rejects malformed fields with every problem listed", () => {
+		const { spec, problems } = validateWizardPayload({
+			scope: [""],
+			budgets: { maxTrees: -1, bogusBudget: 3 },
+			mainModel: 42,
+		});
+		expect(spec).toBeUndefined();
+		expect(problems.join("\n")).toMatch(/"target" is required/);
+		expect(problems.join("\n")).toMatch(/"scope" must be an array/);
+		expect(problems.join("\n")).toMatch(/maxTrees/);
+		expect(problems.join("\n")).toMatch(/unknown budget "bogusBudget"/);
+		expect(problems.join("\n")).toMatch(/"mainModel" must be a non-empty string/);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Launch, cap, console — through the real control plane
+// ---------------------------------------------------------------------------
+
+interface Rig {
+	manager: RunManager;
+	plane: WebControlPlane;
+}
+
+async function makeRig(
+	scripts: Record<string, ScriptStep[]>,
+	maxConcurrentRuns = 2,
+	budgetOverrides: Partial<Budgets> = {},
+): Promise<Rig> {
+	const { models, model } = createScriptedModels(scripts);
+	const manager = new RunManager({
+		worktree,
+		budgets: { ...TEST_BUDGETS, ...budgetOverrides },
+		maxConcurrentRuns,
+		skills: [],
+		live: { models, model },
+	});
+	const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+	manager.attachControlPlane(plane);
+	return { manager, plane };
+}
+
+async function post(plane: WebControlPlane, path: string, body: Record<string, unknown>): Promise<Response> {
+	return fetch(`${plane.url}${path}`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+}
+
+async function getJSON(plane: WebControlPlane, path: string): Promise<unknown> {
+	const response = await fetch(`${plane.url}${path}`);
+	return response.json();
+}
+
+describe("supervisor launches (§13.9)", () => {
+	it("refuses an invalid wizard payload with the problem list", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", { budgets: { maxTrees: 0 } });
+			expect(response.status).toBe(409);
+			const body = (await response.json()) as { error: string; problems: string[] };
+			expect(body.error).toMatch(/launch refused/);
+			expect(body.problems.join("\n")).toMatch(/"target" is required/);
+			expect(body.problems.join("\n")).toMatch(/maxTrees/);
+			expect(manager.activeCount).toBe(0);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	it("refuses launches beyond maxConcurrentRuns with the reason", async () => {
+		const scripts: Record<string, ScriptStep[]> = {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [executedOnce],
+		};
+		const { manager, plane } = await makeRig(scripts, 1);
+		try {
+			const first = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(first.status).toBe(201);
+			const { runID } = (await first.json()) as { runID: string };
+			await waitFor(async () => {
+				const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as { active: boolean };
+				return view.active === true;
+			});
+
+			const second = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(second.status).toBe(409);
+			const body = (await second.json()) as { problems: string[] };
+			expect(body.problems.join("\n")).toMatch(/run cap reached: 1\/1/);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 20_000);
+
+	it("keeps two runs' registries isolated: controls address their run by id", async () => {
+		const plane = await startWebControlPlane({ worktree, port: 0 });
+		try {
+			const mkEngine = () => ({
+				state: { runID: "", trees: {}, budgets: DEFAULT_BUDGETS },
+				revive: vi.fn(async () => ({ ok: true })),
+				wake: vi.fn(async () => ({ ok: true })),
+				updateBudgets: vi.fn(async () => ({ ok: true })),
+			});
+			const engineA = mkEngine();
+			const engineB = mkEngine();
+			const { BlackboardStore } = await import("../../src/ctf/blackboard.ts");
+			const runA = await BlackboardStore.createRun(worktree, "run-a", DEFAULT_BUDGETS);
+			const runB = await BlackboardStore.createRun(worktree, "run-b", DEFAULT_BUDGETS);
+			plane.registerRun({
+				run: runA.run,
+				scope: { target: "a", allowed: [], constraints: [] },
+				store: runA,
+				engine: engineA,
+				abort: new AbortController(),
+			});
+			plane.registerRun({
+				run: runB.run,
+				scope: { target: "b", allowed: [], constraints: [] },
+				store: runB,
+				engine: engineB,
+				abort: new AbortController(),
+			});
+
+			const revive = await post(plane, "/api/runs/run-a/revive", { recordID: "t1/r9", reason: "why" });
+			expect(revive.status).toBe(200);
+			expect(engineA.revive).toHaveBeenCalledWith("t1/r9", "why");
+			expect(engineB.revive).not.toHaveBeenCalled();
+
+			const runs = (await getJSON(plane, "/api/runs")) as { runs: { id: string; active: boolean }[] };
+			expect(runs.runs.find((run) => run.id === "run-a")?.active).toBe(true);
+			expect(runs.runs.find((run) => run.id === "run-b")?.active).toBe(true);
+
+			plane.unregisterRun("run-a");
+			const after = (await getJSON(plane, "/api/runs")) as { runs: { id: string; active: boolean }[] };
+			expect(after.runs.find((run) => run.id === "run-a")?.active).toBe(false);
+			expect(after.runs.find((run) => run.id === "run-b")?.active).toBe(true);
+		} finally {
+			await plane.close();
+		}
+	});
+
+	it("drives wake and revive from the console input line (§13.9, §14.19)", async () => {
+		const scripts: Record<string, ScriptStep[]> = {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9], ["seed B", 8]), "submit_seeds"),
+				...Array.from({ length: 600 }, () => submit({}, "patrol_decision")),
+			],
+			// turn 1: the exhaustion report doubles as a "none" refill answer
+			// (§14.13) → the seed idea dies immediately; step 2+ are the
+			// post-revival wake turns (must NOT re-kill the idea).
+			"t1/a0": [exhausted, executedOnce, executedOnce, executedOnce],
+			"t2/a0": Array.from({ length: 10 }, () => executedOnce),
+		};
+		const { manager, plane } = await makeRig(scripts, 2, { maxTrees: 2 });
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+
+			// Wait for t1's seed idea to die while t2 stays alive (the run
+			// remains active, holding the dead idea revivable) — and for t2/a0
+			// to have merged its first turn and gone waiting, since engine.wake
+			// rejects an agent that is currently running.
+			await waitFor(async () => {
+				const forest = (await getJSON(plane, `/api/runs/${runID}/forest`)) as {
+					trees: { root: string; dead: boolean; activeAgents: number; records: number }[];
+				};
+				const t1 = forest.trees.find((tree) => tree.root === "t1/a0");
+				const t2 = forest.trees.find((tree) => tree.root === "t2/a0");
+				return t1?.dead === true && t2 !== undefined && t2.records >= 2 && t2.activeAgents === 0;
+			});
+
+			// wake via the console input line (t2/a0 is alive and waiting).
+			const wake = await post(plane, `/api/runs/${runID}/console/input`, { line: "wake t2/a0" });
+			expect(wake.status).toBe(200);
+			expect(((await wake.json()) as { ok: boolean }).ok).toBe(true);
+
+			// revive the dead seed idea via the console input line.
+			const revive = await post(plane, `/api/runs/${runID}/console/input`, {
+				line: "revive t1/r1 fresh intel: re-probe slowly",
+			});
+			expect(revive.status).toBe(200);
+			expect(((await revive.json()) as { ok: boolean }).ok).toBe(true);
+
+			// The seed idea is alive again (reviveIdea landed, §5.6).
+			await waitFor(async () => {
+				const tree = (await getJSON(plane, `/api/runs/${runID}/trees/t1%2Fa0`)) as {
+					tree: { records: Record<string, { payload?: { status?: string } }> };
+				};
+				return tree.tree.records["t1/r1"]?.payload?.status === "alive";
+			}, 30_000);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 60_000);
+
+	it("surfaces the §14.17 askUser question in the console and consumes the answer", async () => {
+		const scripts: Record<string, ScriptStep[]> = {
+			main: [
+				submit({ seeds: [] }, "submit_seeds"),
+				submit({ seeds: [] }, "submit_seeds"),
+				submit(seedProposalsPayload(["directed seed", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [executedOnce],
+		};
+		const { manager, plane } = await makeRig(scripts, 1);
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			const { runID } = (await launched.json()) as { runID: string };
+
+			await waitFor(async () => {
+				const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as { pendingQuestion?: string };
+				return typeof view.pendingQuestion === "string" && view.pendingQuestion.length > 0;
+			});
+
+			const answer = await post(plane, `/api/runs/${runID}/console/input`, {
+				line: "probe the backup-file surface",
+			});
+			expect(((await answer.json()) as { ok: boolean }).ok).toBe(true);
+
+			// The question clears and the directed seed gets planted.
+			await waitFor(async () => {
+				const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as { pendingQuestion?: string };
+				const forest = (await getJSON(plane, `/api/runs/${runID}/forest`)) as { trees: unknown[] };
+				return view.pendingQuestion === undefined && forest.trees.length === 1;
+			});
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// Settings and skills surfaces
+// ---------------------------------------------------------------------------
+
+describe("settings store (§13.9)", () => {
+	it("round-trips ze-agent.json and keeps a .bak of the previous generation", async () => {
+		await writeFile(join(worktree, "ze-agent.json"), JSON.stringify({ budgets: { maxTrees: 3 }, webPort: 4444 }));
+		const store = createSettingsStore({
+			cwd: worktree,
+			userConfigPath: join(worktree, "user-home", "ze-agent.json"),
+		});
+
+		const before = (await store.get()) as { path: string; exists: boolean; config: { budgets?: object } };
+		expect(before.exists).toBe(true);
+		expect(before.path).toBe(join(worktree, "ze-agent.json"));
+		expect(before.config.budgets).toEqual({ maxTrees: 3 });
+
+		const put = await store.put({ budgets: { maxTrees: 5 }, model: "k3" });
+		expect(put).toMatchObject({ ok: true });
+		const after = (await store.get()) as { config: { budgets?: object; model?: string } };
+		expect(after.config.budgets).toEqual({ maxTrees: 5 });
+		expect(after.config.model).toBe("k3");
+
+		const bak = JSON.parse(await readFile(`${join(worktree, "ze-agent.json")}.bak`, "utf8")) as {
+			budgets: object;
+		};
+		expect(bak.budgets).toEqual({ maxTrees: 3 });
+	});
+
+	it("rejects an invalid document with the full problem list and leaves the file untouched", async () => {
+		await writeFile(join(worktree, "ze-agent.json"), JSON.stringify({ budgets: { maxTrees: 5 } }));
+		const store = createSettingsStore({ cwd: worktree, userConfigPath: join(worktree, "u", "ze-agent.json") });
+
+		const result = await store.put({ budgets: { maxTrees: -1, bogus: 1 }, webPort: 99999 });
+		expect(result.ok).toBe(false);
+		if (!result.ok) {
+			expect(result.problems.join("\n")).toMatch(/maxTrees/);
+			expect(result.problems.join("\n")).toMatch(/webPort/);
+		}
+		const current = (await store.get()) as { config: { budgets?: object } };
+		expect(current.config.budgets).toEqual({ maxTrees: 5 });
+	});
+
+	it("reports problems for an unreadable existing file and creates the user-level file when none exists", async () => {
+		const userPath = join(worktree, "user-home", "ze-agent.json");
+		const cwd = join(worktree, "empty-cwd");
+		await mkdir(cwd, { recursive: true });
+		const store = createSettingsStore({ cwd, userConfigPath: userPath });
+
+		const missing = (await store.get()) as { path: string; exists: boolean; config: object };
+		expect(missing.exists).toBe(false);
+		expect(missing.path).toBe(userPath);
+
+		const put = await store.put({ maxConcurrentRuns: 3 });
+		expect(put).toMatchObject({ ok: true, path: userPath });
+		const created = (await store.get()) as { config: { maxConcurrentRuns?: number } };
+		expect(created.config.maxConcurrentRuns).toBe(3);
+
+		await writeFile(userPath, "{ not json");
+		const broken = (await store.get()) as { exists: boolean; problems: string[] };
+		expect(broken.exists).toBe(true);
+		expect(broken.problems.length).toBeGreaterThan(0);
+	});
+});
+
+describe("skills API (§13.9, §13.7)", () => {
+	it("lists the user library and returns bodies", async () => {
+		const skillsDir = join(worktree, "skills");
+		await mkdir(join(skillsDir, "web-sqli"), { recursive: true });
+		await writeFile(
+			join(skillsDir, "web-sqli", "SKILL.md"),
+			"---\nname: web-sqli\ndescription: SQL injection tradecraft\n---\nuse error-based probes first\n",
+		);
+		const api = createSkillsApi(skillsDir);
+
+		const list = (await api.list()) as { skills: { name: string; description: string }[] };
+		expect(list.skills).toHaveLength(1);
+		expect(list.skills[0]).toMatchObject({ name: "web-sqli", description: "SQL injection tradecraft" });
+
+		const body = (await api.body("web-sqli")) as { content: string };
+		expect(body.content).toContain("error-based probes");
+		expect(await api.body("nope")).toBeUndefined();
+	});
+});

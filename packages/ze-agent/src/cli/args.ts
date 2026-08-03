@@ -6,6 +6,7 @@ export interface Args {
 	readonly budget?: readonly string[];
 	readonly config?: string;
 	readonly model?: string;
+	readonly serve: boolean;
 	readonly web: boolean;
 	readonly webIntake: boolean;
 	readonly webHost?: string;
@@ -22,6 +23,7 @@ export function parseArgs(argv: readonly string[]): Args {
 	let model: string | undefined;
 	let help = false;
 	let version = false;
+	let serve = false;
 	let web = false;
 	let webIntake = false;
 	let webHost: string | undefined;
@@ -37,6 +39,10 @@ export function parseArgs(argv: readonly string[]): Args {
 		}
 		if (arg === "--version" || arg === "-v") {
 			version = true;
+			continue;
+		}
+		if (arg === "--serve") {
+			serve = true;
 			continue;
 		}
 		if (arg === "--web") {
@@ -75,11 +81,13 @@ export function parseArgs(argv: readonly string[]): Args {
 	}
 
 	// Implications: browser intake and an explicit bind host both need the
-	// control plane running; --web is the master switch.
+	// control plane running; --web is the master switch. The resident
+	// supervisor (--serve, §13.9) implies --web too.
 	return {
 		help,
 		version,
-		web: web || webIntake || webHost !== undefined,
+		serve,
+		web: web || webIntake || webHost !== undefined || serve,
 		webIntake,
 		diagnostics,
 		...(target !== undefined ? { target } : {}),
@@ -97,6 +105,7 @@ export function printHelp(): void {
 
 Usage:
   ${APP_NAME} [--target <url|host>] [options]
+  ${APP_NAME} --serve [--web-host <host>] [--web-token <token>]
 
 Options:
   --target <url|host>       Authorized CTF target
@@ -104,6 +113,7 @@ Options:
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json
   --model <provider/model>  Default model for all roles
+  --serve                   Resident supervisor: web UI + N in-process runs (§13.9)
   --web                     Start the web control plane (default 127.0.0.1:4317)
   --web-intake              Answer intake questions in the browser (implies --web)
   --web-host <host>         Bind a non-localhost host (implies --web; requires --web-token)

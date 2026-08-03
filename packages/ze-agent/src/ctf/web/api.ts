@@ -36,12 +36,52 @@ export interface ActiveRun {
 	readonly abort: AbortController;
 }
 
+/** §13.9 supervisor surface (F7): launch + per-run console. */
+export interface SupervisorLaunchOutcome {
+	readonly ok: boolean;
+	readonly runID?: string;
+	readonly problems?: readonly string[];
+}
+
+export interface RunConsoleResult {
+	readonly end?: string;
+	readonly flag?: string;
+	readonly finishedAt: number;
+}
+
+export interface RunConsoleView {
+	readonly active: boolean;
+	readonly pendingQuestion?: string;
+	readonly result?: RunConsoleResult;
+}
+
+export interface SupervisorApi {
+	launch(payload: unknown): Promise<SupervisorLaunchOutcome>;
+	consoleView(runID: string): RunConsoleView;
+	consoleInput(runID: string, line: string): Promise<{ ok: boolean; error?: string }>;
+}
+
+/** §13.9 settings surface (F7): ze-agent.json CRUD. */
+export interface SettingsApi {
+	get(): Promise<unknown>;
+	put(document: unknown): Promise<{ ok: true; path: string } | { ok: false; problems: readonly string[] }>;
+}
+
+/** §13.9 user skill library reads (F7). */
+export interface SkillsApi {
+	list(): Promise<unknown>;
+	body(name: string): Promise<unknown | undefined>;
+}
+
 export interface ApiContext {
 	readonly worktree: string;
 	readonly events: WebEventBus;
 	readonly token?: string;
 	readonly intake?: IntakeController;
-	getActiveRun(): ActiveRun | undefined;
+	getRun(runID: string): ActiveRun | undefined;
+	readonly supervisor?: SupervisorApi;
+	readonly settings?: SettingsApi;
+	readonly skills?: SkillsApi;
 }
 
 interface RunSummary {
@@ -91,8 +131,8 @@ function safeRunDir(worktree: string, runID: string): string | undefined {
 }
 
 async function loadForest(context: ApiContext, runID: string): Promise<Forest | undefined> {
-	const active = context.getActiveRun();
-	if (active?.run.runID === runID) return active.engine.state;
+	const active = context.getRun(runID);
+	if (active !== undefined) return active.engine.state;
 	const runDir = safeRunDir(context.worktree, runID);
 	if (runDir === undefined) return undefined;
 	try {
@@ -111,7 +151,6 @@ async function listRuns(context: ApiContext): Promise<readonly RunSummary[]> {
 		if ((cause as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw cause;
 	}
-	const activeID = context.getActiveRun()?.run.runID;
 	const summaries = await Promise.all(
 		entries
 			.filter((entry) => entry.isDirectory())
@@ -129,7 +168,7 @@ async function listRuns(context: ApiContext): Promise<readonly RunSummary[]> {
 					agents: snapshot.totalAgents,
 					records: snapshot.totalRecords,
 					...(forest.flag !== undefined ? { flag: forest.flag } : {}),
-					active: entry.name === activeID,
+					active: context.getRun(entry.name) !== undefined,
 				};
 			}),
 	);
@@ -277,9 +316,48 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		return result.ok ? json({ ok: true }) : error(result.error ?? "intake answer rejected", 409);
 	}
 
+	// ---- §13.9 supervisor routes (F7) --------------------------------------
+	if (url.pathname === "/api/settings") {
+		if (context.settings === undefined) return error("settings are not available", 409);
+		if (request.method === "GET") return json(await context.settings.get());
+		if (request.method === "PUT") {
+			const result = await context.settings.put(await readBody(request));
+			return result.ok ? json(result) : json({ error: "settings rejected", problems: result.problems }, 400);
+		}
+		return error("not found", 404);
+	}
+	if (request.method === "GET" && url.pathname === "/api/skills") {
+		if (context.skills === undefined) return error("skills are not available", 409);
+		return json(await context.skills.list());
+	}
+	const skillMatch = /^\/api\/skills\/([^/]+)$/.exec(url.pathname);
+	if (skillMatch !== null && request.method === "GET") {
+		if (context.skills === undefined) return error("skills are not available", 409);
+		const body = await context.skills.body(decodeURIComponent(skillMatch[1]!));
+		return body === undefined ? error(`skill not found: ${decodeURIComponent(skillMatch[1]!)}`, 404) : json(body);
+	}
+	if (request.method === "POST" && url.pathname === "/api/runs") {
+		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
+		const outcome = await context.supervisor.launch(await readBody(request));
+		return outcome.ok
+			? json({ ok: true, runID: outcome.runID }, 201)
+			: json({ error: "launch refused", problems: outcome.problems ?? [] }, 409);
+	}
+
 	const parsed = runPath(url.pathname);
 	if (parsed === undefined) return error("not found", 404);
 	const { runID, rest } = parsed;
+	if (request.method === "GET" && rest.length === 1 && rest[0] === "console") {
+		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
+		return json(context.supervisor.consoleView(runID));
+	}
+	if (request.method === "POST" && rest.join("/") === "console/input") {
+		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
+		const body = await readBody(request);
+		if (typeof body.line !== "string" || body.line.trim() === "") return error("line is required");
+		const result = await context.supervisor.consoleInput(runID, body.line);
+		return result.ok ? json(result) : error(result.error ?? "console input rejected", 409);
+	}
 	if (request.method === "POST" && rest.join("/") === "intake/confirm") {
 		if (context.intake === undefined || context.intake.view().runID !== runID)
 			return error("intake is not waiting for this run", 409);
@@ -291,8 +369,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const forest = await loadForest(context, runID);
 	if (forest === undefined) return error(`run not found: ${runID}`, 404);
 	const runDir = safeRunDir(context.worktree, runID)!;
-	const active = context.getActiveRun();
-	const controls = active?.run.runID === runID ? active : undefined;
+	const controls = context.getRun(runID);
 
 	if (request.method === "GET" && rest.length === 1 && rest[0] === "forest") return json(forestView(forest));
 	if (request.method === "GET" && rest.length === 2 && rest[0] === "trees") {
