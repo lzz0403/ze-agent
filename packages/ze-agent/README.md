@@ -43,7 +43,10 @@ npx tsx src/cli.ts --web-host 0.0.0.0 --web-token <strong-random-token> --target
 
 ## Configuration
 
-`ze-agent.json` may define budgets and role models:
+On first boot ze-agent seeds `~/.ze-agent/ze-agent.json` with safe defaults
+when no config exists anywhere (never credentials — add those yourself);
+edit it directly or via the settings page. `ze-agent.json` may define budgets
+and role models:
 
 ```json
 {

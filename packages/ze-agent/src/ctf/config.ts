@@ -26,9 +26,9 @@
  * a silently ignored budget is a safety problem (§17).
  */
 
-import { access, readFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
 
@@ -187,6 +187,53 @@ export async function loadZeAgentConfig(path: string): Promise<ZeAgentConfig> {
 /** The user-level config location: ~/.ze-agent/ze-agent.json (§1 naming). */
 export function getUserConfigPath(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "ze-agent.json");
+}
+
+/** The document seeded on first boot: safe defaults only — never
+ * `token`/`credentials`, which each user adds themselves (a placeholder
+ * credentials path would shadow the real default credential file). */
+export function defaultUserConfigDocument(): Record<string, unknown> {
+	return {
+		model: "k3",
+		baseUrl: "https://api.kimi.com/coding",
+		budgets: { ...DEFAULT_BUDGETS },
+		maxConcurrentRuns: 2,
+		webPort: 4317,
+	};
+}
+
+export interface EnsureUserConfigOptions {
+	/** Explicit --config path: never generate (missing file is a hard error there). */
+	readonly configPath?: string;
+	/** Discovery directory for `<cwd>/ze-agent.json` (defaults to process.cwd()). */
+	readonly cwd?: string;
+	/** User-level fallback (tests); defaults to ~/.ze-agent/ze-agent.json. */
+	readonly userConfigPath?: string;
+}
+
+/**
+ * First-boot self-check: when no config exists anywhere (no --config, no
+ * `<cwd>/ze-agent.json`, no `~/.ze-agent/ze-agent.json`), seed the user-level
+ * file with `defaultUserConfigDocument()` so there is something concrete to
+ * edit — directly or via the web settings page. Never clobbers.
+ */
+export async function ensureUserConfig(options: EnsureUserConfigOptions = {}): Promise<{
+	readonly created: boolean;
+	readonly path?: string;
+}> {
+	if (options.configPath !== undefined) return { created: false };
+	const cwdPath = join(options.cwd ?? process.cwd(), "ze-agent.json");
+	if (await fileExists(cwdPath)) return { created: false };
+	const userPath = options.userConfigPath ?? getUserConfigPath();
+	if (await fileExists(userPath)) return { created: false };
+	const body = `${JSON.stringify(defaultUserConfigDocument(), null, 2)}\n`;
+	await mkdir(dirname(userPath), { recursive: true });
+	try {
+		await writeFile(userPath, body, { encoding: "utf8", flag: "wx" });
+	} catch {
+		return { created: false }; // lost a creation race — it exists now either way
+	}
+	return { created: true, path: userPath };
 }
 
 export interface ResolveBudgetsOptions {

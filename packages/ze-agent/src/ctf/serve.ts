@@ -10,7 +10,7 @@
 
 import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
-import { ConfigError, type ResolvedConfig, resolveBudgets } from "./config.ts";
+import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import { printZeBanner } from "./intake.ts";
 import { createLiveModelsFromEnv, type LiveApiConfig, type RoleModelNames } from "./run.ts";
 import { discoverUserSkills } from "./skills.ts";
@@ -20,6 +20,10 @@ import { RunManager } from "./web/supervisor.ts";
 
 export async function runSupervisor(parsed: Args): Promise<void> {
 	printZeBanner();
+	const ensured = await ensureUserConfig({ configPath: parsed.config });
+	if (ensured.created) {
+		console.log(chalk.dim(`created default config: ${ensured.path} — edit it directly or in the web settings page`));
+	}
 	const worktree = process.cwd();
 
 	let resolved: ResolvedConfig;

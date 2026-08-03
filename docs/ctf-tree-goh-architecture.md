@@ -677,7 +677,8 @@ Engine (imports pi):
   record collections (field-by-field; rejects malformed entries without
   dropping valid ones).
 - `progress.ts` — console progress renderer (§14.22).
-- `config.ts` — budget/config plumbing (CLI flags + `ze-agent.json`).
+- `config.ts` — budget/config plumbing (CLI flags + `ze-agent.json`); the
+  first-boot self-check seeds the user-level config when none exists.
 - `web/` — the embedded control-plane server and SPA (F6, §13.8).
 
 ### 13.3 Worker prompt contract

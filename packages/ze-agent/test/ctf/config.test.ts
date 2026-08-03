@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	ConfigError,
+	ensureUserConfig,
 	parseBudgetFlag,
 	parseBudgetOverrides,
 	parseZeAgentConfig,
@@ -170,5 +171,47 @@ describe("validation", () => {
 		expect(config.model).toBe("k3");
 		expect(config.maxConcurrentRuns).toBe(2);
 		expect(config.budgets?.maxTrees).toBe(4);
+	});
+});
+
+describe("ensureUserConfig (first-boot self-check)", () => {
+	const userConfig = () => join(cwd, "user", "ze-agent.json");
+
+	it("seeds the user-level config when none exists anywhere", async () => {
+		const result = await ensureUserConfig({ cwd, userConfigPath: userConfig() });
+		expect(result.created).toBe(true);
+		expect(result.path).toBe(userConfig());
+		const { readFile } = await import("node:fs/promises");
+		const config = parseZeAgentConfig(await readFile(userConfig(), "utf8"), userConfig());
+		expect(config.model).toBe("k3");
+		expect(config.maxConcurrentRuns).toBe(2);
+		expect(config.token).toBeUndefined(); // seeded files never carry credentials
+		expect(config.credentials).toBeUndefined();
+	});
+
+	it("clobbers nothing: an existing cwd file wins, no user file is created", async () => {
+		await writeConfig(JSON.stringify({ model: "custom" }));
+		const result = await ensureUserConfig({ cwd, userConfigPath: userConfig() });
+		expect(result.created).toBe(false);
+		const { access } = await import("node:fs/promises");
+		await expect(access(userConfig())).rejects.toThrow();
+	});
+
+	it("clobbers nothing: an existing user file is left untouched", async () => {
+		const { mkdir, readFile } = await import("node:fs/promises");
+		await mkdir(join(cwd, "user"), { recursive: true });
+		await writeFile(userConfig(), JSON.stringify({ model: "mine" }), "utf8");
+		const result = await ensureUserConfig({ cwd, userConfigPath: userConfig() });
+		expect(result.created).toBe(false);
+		expect(JSON.parse(await readFile(userConfig(), "utf8"))).toEqual({ model: "mine" });
+	});
+
+	it("never generates when --config is given explicitly", async () => {
+		const result = await ensureUserConfig({
+			cwd,
+			configPath: join(cwd, "elsewhere.json"),
+			userConfigPath: userConfig(),
+		});
+		expect(result.created).toBe(false);
 	});
 });

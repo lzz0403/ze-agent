@@ -35,7 +35,7 @@ import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
 import { VERSION } from "../config.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
-import { ConfigError, type ResolvedConfig, resolveBudgets } from "./config.ts";
+import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
 import { discoverUserSkills } from "./skills.ts";
@@ -336,6 +336,10 @@ function createReadlineIo(): IntakeIo & { nextLine(): Promise<string | undefined
 /** CLI entry: run the intake interactively, then drive the run (F4). */
 export async function runCtfIntake(parsed: Args): Promise<void> {
 	printZeBanner();
+	const ensured = await ensureUserConfig({ configPath: parsed.config });
+	if (ensured.created) {
+		console.log(chalk.dim(`created default config: ${ensured.path} — edit it directly or in the web settings page`));
+	}
 	const io = createReadlineIo();
 	// The control plane is opt-in (--web / --web-intake / --web-host, with
 	// implications resolved in args.ts): an always-on listener would collide
