@@ -1,7 +1,7 @@
 # CTF Recursive Tree-GoT Architecture (Pi Edition)
 
-> Status: implemented (v1) — P0–F6 complete. Phase status markers live in
-> §16 and §19; live-smoke outcomes are recorded with F5/F6 there.
+> Status: implemented (v1) — P0–F7 complete. Phase status markers live in
+> §16 and §19; live-smoke outcomes are recorded with F5/F6/F7 there.
 >
 > Base: a fork of **pi** (`pi-main`), rebuilt into a **dedicated CTF agent** —
 > the binary boots straight into the CTF engine. It is not a pi feature,
@@ -876,9 +876,66 @@ pure projection and adds no new state.
   attack engine.
 - **Discipline**: read paths never mutate; the only write paths are the
   control actions above; no direct file edits from the browser.
-- **Upgrade path**: splitting the server into a standalone control-plane
-  process (remote workers, muteki-style) requires no API changes — defer
-  until runs must be driven from outside the engine host (§20.2).
+- **Upgrade path**: the resident supervisor and full product frontend are
+  F7 (§13.9); splitting further into remote workers (muteki-style) stays a
+  v2 candidate (§20.3) and requires no API changes.
+
+### 13.9 Web UI: Supervisor and Full Frontend (F7)
+
+F6's embedded server is tied to one run's process lifetime: it can observe
+and control, but it cannot exist before a run does. F7 turns the web layer
+into the product: a **resident supervisor process** (`ze-agent --serve`)
+that hosts the frontend plus **N in-process engines** — `Engine`,
+`AgentRunner`, `BlackboardStore`, and `MainAgent` are classes and are
+simply instantiated per run. There is no IPC and no worker protocol; all
+engines in the supervisor share one `Models` registry. The F6 single-run
+posture (`--target`, `--web`) keeps working unchanged.
+
+- **Why in-process, not daemon+workers**: every F6 contract (the
+  `ActiveRun` controls, `BrowserIntake`, the SSE bus) is reused as-is; a
+  worker protocol buys nothing until runs must live on other hosts. That
+  split (muteki-style remote workers) stays a v2 candidate (§20.3) and
+  needs no API changes.
+- **Run manager** (`src/ctf/web/supervisor.ts`): the run registry —
+  create, list, stop. Runs launch from the **launch wizard**, not the chat
+  intake: a form (target, extra scope, constraints, budget overrides,
+  role-model overrides) validated by the same parsers the intake uses,
+  confirmed, then `BlackboardStore.createRun` + `engine.runForest` in the
+  background. The wizard *is* the collect → confirm; the chat intake
+  remains for the CLI posture and for §14.17's empty-seed question, which
+  surfaces in the run's console.
+- **Global concurrency cap**: `maxConcurrentRuns` (default 2). Engine
+  budgets are per-run; without a supervisor-level gate, N runs would each
+  claim `maxConcurrentAgents` LLM turns and overrun the provider quota.
+  Launches beyond the cap are refused with the reason.
+- **Settings**: `GET/PUT /api/settings` reads and rewrites `ze-agent.json`
+  through `parseZeAgentConfig` (invalid documents rejected with the full
+  problem list; writes are atomic temp+rename with a `.bak` kept).
+  `GET /api/skills[/:name]` lists the user library and returns bodies.
+- **Auth**: the F6 rule, now for the whole supervisor API — loopback is
+  open to the local user; any other bind requires an explicit host flag
+  plus a ≥16-char bearer token.
+- **Frontend** (`src/ctf/web/ui/`, componentized, esbuild only): four
+  views —
+  - **Settings**: model/API (`model`, `baseUrl`, `credentials`, the role
+    models), budgets, `webPort`;
+  - **Launch**: the wizard → `POST /api/runs` → navigate to the new run's
+    console;
+  - **Console** (per active run): the live event stream and progress
+    snapshot, an input line accepting `revive`/`wake` commands plus
+    quick-action buttons (abort, budget edit), and any pending
+    intake/askUser question rendered as an answerable form;
+  - **Forest**: the F6 views (forest overview, tree graph, transcript,
+    artifacts) in the same shell.
+- **New API surface** (F6 endpoints unchanged):
+  ```text
+  GET  /api/settings            effective ze-agent.json
+  PUT  /api/settings            validate + atomic rewrite
+  GET  /api/skills[/:name]      user skill library
+  POST /api/runs                launch a run from the wizard → { runID }
+  ```
+  F6's single `activeRun` becomes a per-run registry; controls address
+  their run by `:id` exactly as before.
 
 ## 14. Implementation Decisions and Known Problems
 
@@ -1154,6 +1211,28 @@ agent transcripts, SSE live feed; control actions — revive, abort, browser
 intake confirm, budget adjustment, manual wake — all through the existing
 engine entries. Exit: a full lab run driven from the browser
 (confirm → watch → revive → abort); regression green.
+
+### F7: Web UI — supervisor and full frontend
+
+**Status: completed.** Live acceptance from a cold `ze-agent --serve` (real
+model, picoCTF-style dead-ends lab on loopback Docker): settings configured
+through `PUT /api/settings` (round-trip verified; invalid documents rejected
+with the full problem list); two lab runs launched from the wizard (`POST
+/api/runs`); a third launch refused at the `maxConcurrentRuns=2` cap with the
+reason; the run console watched over REST + SSE; a dead idea (`t1/r1`)
+revived from the console input line (back to `alive`, owner woken); an idle
+agent woken from the input line; the run aborted from the input line
+(`end: "aborted"`). Regression: ze-agent suite 247/247, repo `tsgo
+--noEmit` clean, biome clean.
+
+Resident supervisor (`ze-agent --serve`) hosting N in-process engines plus
+the four-view frontend (§13.9): settings CRUD, launch wizard, per-run
+console with command input, the F6 forest views; the `maxConcurrentRuns`
+gate (default 2); the F6 auth rule. Exit: from a cold start with only
+`ze-agent --serve` — configure settings in the browser, launch a lab run
+from the wizard, watch the console, revive and wake from the input line,
+abort the run, and confirm a third concurrent launch is refused at the
+cap; regression green.
 
 ## 17. Safety Constraints
 
@@ -1549,23 +1628,50 @@ archived). Regression green after the F5 fixes (ze-agent 230/230, `tsgo
 Exit: the §16 F6 criteria — a full lab run driven from the browser
 (confirm → watch → revive → abort).
 
-### 19.11 Dependencies and Parallelization
+### 19.11 Phase F7: Web UI — Supervisor and Full Frontend (5–8 days)
+
+**Status: completed.** Exit criteria verified: the §16 F7 cold-start
+acceptance drove configure → launch → console control (revive + wake from
+the input line) → abort → cap refusal, all through the supervisor API the
+SPA consumes; the four-view frontend (settings / launch / console / forest)
+ships in the same esbuild bundle. Suite: 247/247, tsgo/biome clean.
+
+1. `src/ctf/web/supervisor.ts` — the run manager: wizard payload
+   validation (reuse the intake's scope/budget parsers), the run registry
+   (create / list / stop, one `AbortController` per run), the
+   `maxConcurrentRuns` gate (default 2), abort-all on supervisor shutdown.
+2. `src/ctf/web/settings.ts` — `GET/PUT /api/settings` (parse-validated,
+   atomic write with `.bak`), `GET /api/skills[/:name]`.
+3. `src/ctf/web/server.ts` + `api.ts` — mount the supervisor routes;
+   replace F6's single `activeRun` with the per-run registry; every F6
+   endpoint stays behavior-identical.
+4. `src/ctf/web/ui/` — reorganize into views (`settings`, `launch`,
+   `console`, `forest`) with shared components; esbuild bundle unchanged.
+5. Tests: wizard validation accepts/rejects; run-cap refusal; settings
+   round-trip and invalid rejection; registry isolation between two runs;
+   console input reaches `reviveIdea`.
+
+Exit: the §16 F7 criteria — a cold `ze-agent --serve` driving configure →
+launch → console control → abort → cap refusal, all from the browser.
+
+### 19.12 Dependencies and Parallelization
 
 ```text
 P0.1 ──────────────► F3
 P0.2 ──────────────► F2
 P0.3 ──────────────► F2, F3
-F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6
+F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6 ──► F7
 ```
 
-Solo order is strictly P0 → F0 → … → F6. With two hands: F1 (pure algebra)
+Solo order is strictly P0 → F0 → … → F7. With two hands: F1 (pure algebra)
 can run in parallel with F0+F2; the F5 residue strip can start any time
 after F3 is green, on a separate branch; F6's UI shell can start once F4's
-event shapes stabilize.
+event shapes stabilize. F7 builds directly on F6's web layer and does not
+parallelize with it.
 
-Rough solo total: **3–4.5 weeks** at the estimates above, dominated by F3.
+Rough solo total: **4–6 weeks** at the estimates above, dominated by F3.
 
-### 19.12 Risk Register
+### 19.13 Risk Register
 
 | Risk                                    | Early mitigation                                          |
 | --------------------------------------- | --------------------------------------------------------- |
@@ -1578,6 +1684,8 @@ Rough solo total: **3–4.5 weeks** at the estimates above, dominated by F3.
 | pi internal APIs drift upstream         | P0.3 inventory pins imports; fork pins the base commit     |
 | Residue strip breaks the engine late    | strip last (F5), in batches, full regression per batch     |
 | Control plane exposed to the network    | binds 127.0.0.1 by default; external bind requires flag + bearer token (§13.8) |
+| Supervisor overruns the provider quota  | `maxConcurrentRuns` gate (default 2); console surfaces usage (§13.9) |
+| Resident supervisor is a standing attack entry | loopback-only by default; remote bind requires flag + ≥16-char token from v1 (§13.9) |
 
 ## 20. V2 Candidates
 
@@ -1683,8 +1791,9 @@ total tokens before adopting.
 
 Already deferred in-place; listed here for completeness:
 
-- Standalone control-plane process for remote workers (§13.8 upgrade
-  path) — only when runs must be driven from outside the engine host.
+- Remote-worker split (muteki-style daemon + workers) — the resident
+  in-process supervisor is F7 (§13.9); worker-ization stays v2 until runs
+  must live on hosts other than the supervisor's.
 - Crash-replay tooling (§14.10) — rebuild/resume from `forest.json` +
   blackboards + per-agent JSONL sessions.
 - Per-chain budget grants (§9) — if trees prove lopsided.
