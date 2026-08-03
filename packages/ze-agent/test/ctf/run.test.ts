@@ -5,8 +5,13 @@
  * an explanation; quit aborts through the root AbortController.
  */
 
-import { describe, expect, it } from "vitest";
-import { InteractiveConsole, parseReviveCommand, type ReviveTarget } from "../../src/ctf/run.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	createLiveModelsFromEnv,
+	InteractiveConsole,
+	parseReviveCommand,
+	type ReviveTarget,
+} from "../../src/ctf/run.ts";
 
 describe("parseReviveCommand (§14.19)", () => {
 	it("parses `revive <recordID> <reason>` with a multi-word reason", () => {
@@ -106,5 +111,36 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 		const runDone = hanging.run();
 		ctl.abort();
 		await runDone; // must resolve despite the never-resolving nextLine
+	});
+});
+
+describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it("ze-agent.json token/baseUrl win over env and defaults", () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", undefined);
+		vi.stubEnv("SPIKE_KIMI_TOKEN", undefined);
+		vi.stubEnv("ZE_KIMI_CREDENTIALS", "C:/nonexistent/creds.json");
+		vi.stubEnv("SPIKE_KIMI_CREDENTIALS", undefined);
+		const live = createLiveModelsFromEnv({}, { token: "cfg-token", baseUrl: "https://cfg.example.com" });
+		expect(live?.mainModel.baseUrl).toBe("https://cfg.example.com");
+	});
+
+	it("env baseUrl beats the built-in default when config has none", () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", "env-token");
+		vi.stubEnv("ZE_BASE_URL", "https://env.example.com");
+		const live = createLiveModelsFromEnv({});
+		expect(live?.mainModel.baseUrl).toBe("https://env.example.com");
+	});
+
+	it("config credentials path is used for the token file", () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", undefined);
+		vi.stubEnv("SPIKE_KIMI_TOKEN", undefined);
+		vi.stubEnv("ZE_KIMI_CREDENTIALS", "C:/nonexistent/env-creds.json");
+		vi.stubEnv("SPIKE_KIMI_CREDENTIALS", undefined);
+		// a credentials path that does not exist either → no token → undefined
+		expect(createLiveModelsFromEnv({}, { credentials: "C:/nonexistent/cfg-creds.json" })).toBeUndefined();
 	});
 });

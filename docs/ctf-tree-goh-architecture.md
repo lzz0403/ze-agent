@@ -967,9 +967,13 @@ pure projection and adds no new state.
     replies to the user asking for direction instead of starting an empty
     run.
 18. **Model selection.** All harnesses inherit the engine's configured
-    model by default (user settings / CLI `--model`); per-role overrides
-    (`mainModel`, `treeModel`, `verifyModel`) are supported in
-    `ze-agent.json`. All harnesses share one `Models` registry.
+    model by default; precedence is CLI `--model` > `ze-agent.json` > `ZE_*`
+    env > built-in defaults. `ze-agent.json` carries the endpoint settings —
+    `model` (default for all roles), per-role overrides (`mainModel`,
+    `treeModel`, `verifyModel`), `baseUrl`, and credentials (`token` direct
+    or `credentials` file path, with `ZE_KIMI_TOKEN` /
+    `ZE_KIMI_CREDENTIALS` as env fallbacks). All harnesses share one
+    `Models` registry.
 19. **Revival command path.** `revive <recordID> <reason>` typed in the
     engine's interactive session is intercepted by the input layer before
     prompt dispatch, validated against the record, and applied through
@@ -1639,7 +1643,43 @@ turn at every death barrier, and its scoring prompt needs real-run data to
 tune. **Adoption trigger:** post-mortems of real runs showing losses where
 two chains' partial results were never combined.
 
-### 20.2 Previously noted follow-ups
+### 20.2 Prompt diet: schema-as-docs and a field-ops skill
+
+**Status:** v2 candidate. Origin: a proposal to move the blackboard
+protocol out of the tree-agent system prompt into a loadable skill to
+save context tokens.
+
+**Rejected alternative (recorded so it is not re-proposed):** the
+blackboard protocol itself — the turn contract (exactly one
+`submit_turn_result` per turn), forward-only ideation, death honesty
+(the four-field exhaustion), evidence discipline, and the scope
+constraint — **stays in the system prompt**. It is constitutional
+knowledge every turn requires, not situational knowledge a skill can
+defer: engine enforcement (a turn without the submit call is a parse
+failure → respawn) means protocol slips cost whole respawn turns, which
+outweighs any prompt saving; system prompts sit in provider prefix-cache
+territory while tool results cache worse; and the projection — not the
+~500-token protocol text — dominates turn context, so §4.3 cap tuning is
+the larger lever anyway.
+
+**Candidate 1 — schema-as-docs.** Drop the record-shape descriptions
+from the tree-agent system prompt; the `submit_turn_result` TypeBox
+schema is in context every turn and already documents the fields. Keep
+only the action semantics and the rules. Zero-risk trim (~100–200
+tokens).
+
+**Candidate 2 — `field-ops` skill.** Move the situational ops doctrine
+(listener backgrounding with file polling, chunked scans, paging large
+output) from the system prompt into a user-authored `field-ops` skill;
+the system prompt keeps one pointer line ("load `field-ops` before
+long-running ops"). This is progressive disclosure applied to genuinely
+situational content.
+
+**Validation requirement:** A/B both changes on the same lab target
+(scripted-model harness is the rig) comparing parse-failure rate and
+total tokens before adopting.
+
+### 20.3 Previously noted follow-ups
 
 Already deferred in-place; listed here for completeness:
 

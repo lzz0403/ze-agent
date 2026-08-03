@@ -62,12 +62,19 @@ npx tsx src/cli.ts --web-host 0.0.0.0 --web-token <strong-random-token> --target
   "mainModel": "kimi/k3",
   "treeModel": "kimi/k3",
   "verifyModel": "kimi/k3",
+  "model": "k3",
+  "baseUrl": "https://api.kimi.com/coding",
+  "credentials": "C:/Users/you/.kimi-code/credentials/kimi-code.json",
   "webPort": 4317
 }
 ```
 
-CLI `--budget key=value` overrides the file. CLI `--model` supplies the default
-for all roles, while the three role settings override it. The current live
+CLI `--budget key=value` overrides the file. Model/API precedence is CLI
+`--model` > config > `ZE_*` env > built-in defaults: `model` is the default
+for all roles while the three role settings override it per role; `baseUrl`
+picks the endpoint; `token` (direct) or `credentials` (a JSON file with an
+`access_token`) authenticates — prefer `credentials` over committing a raw
+token into a config file. The current live wiring is Kimi-compatible only;
 adapter supports the Kimi-compatible endpoint only; configure credentials with
 `ZE_KIMI_TOKEN` or `ZE_KIMI_CREDENTIALS` and optionally `ZE_BASE_URL`.
 

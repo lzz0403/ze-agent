@@ -7,10 +7,18 @@
  * `ze-agent.json` shape:
  *   {
  *     "budgets": { "maxTrees": 4, ... },   // all keys optional, §9 names only
- *     "mainModel": "provider/model",        // per-role overrides (§14.18,
- *     "treeModel": "...",                   //  consumed by the engine from F3;
- *     "verifyModel": "..."                  //  carried here so the file parses)
+ *     "model": "k3",                        // default model id for all roles
+ *     "mainModel": "provider/model",        // per-role overrides (§14.18)
+ *     "treeModel": "...",
+ *     "verifyModel": "...",
+ *     "baseUrl": "https://api.kimi.com/coding",  // endpoint (§14.18)
+ *     "token": "…",                         // direct token (prefer "credentials")
+ *     "credentials": "<path-to-json>",      // credentials file with access_token
+ *     "webPort": 4317
  *   }
+ *
+ * Model/API precedence (§14.18): CLI `--model` > config > ZE_* env > built-in
+ * defaults. A direct `token` beats the credentials file.
  *
  * Discovery: explicit `--config <path>` wins; otherwise `<cwd>/ze-agent.json`,
  * then `~/.ze-agent/ze-agent.json`. Invalid keys or values are hard errors —
@@ -25,9 +33,13 @@ import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
 
 export interface ZeAgentConfig {
 	readonly budgets?: Partial<Budgets>;
+	readonly model?: string;
 	readonly mainModel?: string;
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
+	readonly baseUrl?: string;
+	readonly token?: string;
+	readonly credentials?: string;
 	readonly webPort?: number;
 }
 
@@ -73,9 +85,13 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 	const doc = raw as Record<string, unknown>;
 	const config: {
 		budgets?: Partial<Budgets>;
+		model?: string;
 		mainModel?: string;
 		treeModel?: string;
 		verifyModel?: string;
+		baseUrl?: string;
+		token?: string;
+		credentials?: string;
 		webPort?: number;
 	} = {};
 
@@ -100,14 +116,31 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		}
 	}
 
-	for (const role of ["mainModel", "treeModel", "verifyModel"] as const) {
+	for (const role of ["model", "mainModel", "treeModel", "verifyModel"] as const) {
 		const value = doc[role];
 		if (value === undefined) continue;
 		if (typeof value !== "string" || value.trim() === "") {
-			problems.push(`${origin}: "${role}" must be a non-empty string ("provider/model")`);
+			problems.push(`${origin}: "${role}" must be a non-empty string ("provider/model" or a model id)`);
 			continue;
 		}
 		config[role] = value;
+	}
+
+	if (doc.baseUrl !== undefined) {
+		if (typeof doc.baseUrl !== "string" || !/^https?:\/\/\S+$/.test(doc.baseUrl)) {
+			problems.push(`${origin}: "baseUrl" must be an http(s) URL`);
+		} else {
+			config.baseUrl = doc.baseUrl;
+		}
+	}
+	for (const field of ["token", "credentials"] as const) {
+		const value = doc[field];
+		if (value === undefined) continue;
+		if (typeof value !== "string" || value.trim() === "") {
+			problems.push(`${origin}: "${field}" must be a non-empty string`);
+			continue;
+		}
+		config[field] = value;
 	}
 	if (doc.webPort !== undefined) {
 		if (
@@ -155,9 +188,13 @@ export interface ResolveBudgetsOptions {
 
 export interface ResolvedConfig {
 	readonly budgets: Budgets;
+	readonly model?: string;
 	readonly mainModel?: string;
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
+	readonly baseUrl?: string;
+	readonly token?: string;
+	readonly credentials?: string;
 	readonly webPort?: number;
 	/** The full parsed config file (undefined when no file was found/given). */
 	readonly file?: ZeAgentConfig;
@@ -251,9 +288,13 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 	if (problems.length > 0) throw new ConfigError(problems);
 	return {
 		budgets: { ...DEFAULT_BUDGETS, ...file?.budgets, ...cli },
+		...(file?.model !== undefined ? { model: file.model } : {}),
 		...(file?.mainModel !== undefined ? { mainModel: file.mainModel } : {}),
 		...(file?.treeModel !== undefined ? { treeModel: file.treeModel } : {}),
 		...(file?.verifyModel !== undefined ? { verifyModel: file.verifyModel } : {}),
+		...(file?.baseUrl !== undefined ? { baseUrl: file.baseUrl } : {}),
+		...(file?.token !== undefined ? { token: file.token } : {}),
+		...(file?.credentials !== undefined ? { credentials: file.credentials } : {}),
 		...(file?.webPort !== undefined ? { webPort: file.webPort } : {}),
 		...(file !== undefined ? { file } : {}),
 		...(file !== undefined && filePath !== undefined ? { filePath } : {}),

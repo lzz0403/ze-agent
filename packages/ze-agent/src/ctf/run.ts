@@ -162,10 +162,18 @@ export class InteractiveConsole {
 // Live model wiring
 // ---------------------------------------------------------------------------
 
-function loadAccessToken(): string | undefined {
-	const direct = process.env.ZE_KIMI_TOKEN ?? process.env.SPIKE_KIMI_TOKEN;
+/** Endpoint/credential overrides from ze-agent.json (§14.18). */
+export interface LiveApiConfig {
+	readonly baseUrl?: string;
+	readonly token?: string;
+	readonly credentials?: string;
+}
+
+function loadAccessToken(api?: LiveApiConfig): string | undefined {
+	const direct = api?.token ?? process.env.ZE_KIMI_TOKEN ?? process.env.SPIKE_KIMI_TOKEN;
 	if (direct) return direct;
 	const credPath =
+		api?.credentials ??
 		process.env.ZE_KIMI_CREDENTIALS ??
 		process.env.SPIKE_KIMI_CREDENTIALS ??
 		join(homedir(), ".kimi-code", "credentials", "kimi-code.json");
@@ -181,10 +189,11 @@ function loadAccessToken(): string | undefined {
 
 /**
  * Build the live Models registry from the Kimi-compatible endpoint configured
- * through ZE_BASE_URL / ZE_MODEL / ZE_KIMI_TOKEN / ZE_KIMI_CREDENTIALS.
- * `ze-agent.json` role overrides currently support `kimi/<model>` only; a
- * provider-neutral credential/model registry is deferred until a provider
- * other than the shipped endpoint is enabled.
+ * through ze-agent.json (`model`, `baseUrl`, `token`, `credentials`, and the
+ * role overrides) with ZE_* env as the next fallback (§14.18).
+ * Role overrides currently support `kimi/<model>` only; a provider-neutral
+ * credential/model registry is deferred until a provider other than the
+ * shipped endpoint is enabled.
  */
 export interface RoleModelNames {
 	readonly default?: string;
@@ -208,10 +217,14 @@ function splitModelName(value: string | undefined, fallback: string): { provider
 		: { provider: selected.slice(0, slash), id: selected.slice(slash + 1) };
 }
 
-export function createLiveModelsFromEnv(roleModels: RoleModelNames = {}): LiveRoleModels | undefined {
-	const token = loadAccessToken();
+export function createLiveModelsFromEnv(
+	roleModels: RoleModelNames = {},
+	api?: LiveApiConfig,
+): LiveRoleModels | undefined {
+	const token = loadAccessToken(api);
 	if (token === undefined) return undefined;
-	const baseUrl = process.env.ZE_BASE_URL ?? process.env.SPIKE_BASE_URL ?? "https://api.kimi.com/coding";
+	const baseUrl =
+		api?.baseUrl ?? process.env.ZE_BASE_URL ?? process.env.SPIKE_BASE_URL ?? "https://api.kimi.com/coding";
 	const fallback = roleModels.default ?? process.env.ZE_MODEL ?? process.env.SPIKE_MODEL ?? "k3";
 	const selected = {
 		main: splitModelName(roleModels.main, fallback),
@@ -277,6 +290,7 @@ export interface ExecuteRunOptions {
 	readonly nextLine: () => Promise<string | undefined>;
 	readonly print: (text: string) => void;
 	readonly roleModels?: RoleModelNames;
+	readonly liveApi?: LiveApiConfig;
 	readonly controlPlane?: WebControlPlane;
 	/** Model injection point (tests/offline); defaults to the environment. */
 	readonly live?: LiveRoleModels | { models: Models; model: Model<Api> };
@@ -311,7 +325,7 @@ function renderResult(result: EngineResult, runDir: string): string {
  */
 export async function executeRun(options: ExecuteRunOptions): Promise<EngineResult | undefined> {
 	const { run, scope, budgets, skills, nextLine, print } = options;
-	const live = normalizeLiveModels(options.live) ?? createLiveModelsFromEnv(options.roleModels);
+	const live = normalizeLiveModels(options.live) ?? createLiveModelsFromEnv(options.roleModels, options.liveApi);
 	if (live === undefined) {
 		print(
 			"no live model configured — set ZE_KIMI_TOKEN (or ZE_KIMI_CREDENTIALS); " +

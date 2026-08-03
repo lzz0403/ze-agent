@@ -131,4 +131,35 @@ describe("validation", () => {
 		expect(parseBudgetOverrides({ maxTrees: 0, nope: 1 }).problems).toHaveLength(2);
 		expect(() => parseZeAgentConfig(JSON.stringify({ webPort: 70_000 }), "t")).toThrow(ConfigError);
 	});
+
+	it("parses the model API fields and validates their shape (§14.18)", () => {
+		const config = parseZeAgentConfig(
+			JSON.stringify({
+				model: "k3",
+				baseUrl: "https://api.kimi.com/coding",
+				token: "tok-abc",
+				credentials: "C:/creds/kimi.json",
+			}),
+			"t",
+		);
+		expect(config.model).toBe("k3");
+		expect(config.baseUrl).toBe("https://api.kimi.com/coding");
+		expect(config.token).toBe("tok-abc");
+		expect(config.credentials).toBe("C:/creds/kimi.json");
+		expect(() => parseZeAgentConfig(JSON.stringify({ model: "" }), "t")).toThrow(ConfigError);
+		expect(() => parseZeAgentConfig(JSON.stringify({ baseUrl: "ftp://x" }), "t")).toThrow(ConfigError);
+		expect(() => parseZeAgentConfig(JSON.stringify({ token: 42 }), "t")).toThrow(ConfigError);
+		expect(() => parseZeAgentConfig(JSON.stringify({ credentials: "  " }), "t")).toThrow(ConfigError);
+	});
+
+	it("propagates the model API fields through resolved config", async () => {
+		await writeConfig(
+			JSON.stringify({ model: "k3-turbo", baseUrl: "https://api.example.com", token: "tok", credentials: "c.json" }),
+		);
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
+		expect(resolved.model).toBe("k3-turbo");
+		expect(resolved.baseUrl).toBe("https://api.example.com");
+		expect(resolved.token).toBe("tok");
+		expect(resolved.credentials).toBe("c.json");
+	});
 });

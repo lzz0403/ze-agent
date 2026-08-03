@@ -397,10 +397,15 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 			scope: scope!,
 			budgets: budgets!,
 			roleModels: {
-				default: parsed.model,
+				default: parsed.model ?? config?.model,
 				main: config?.mainModel,
 				tree: config?.treeModel,
 				verify: config?.verifyModel,
+			},
+			liveApi: {
+				baseUrl: config?.baseUrl,
+				token: config?.token,
+				credentials: config?.credentials,
 			},
 			skills: skills ?? [],
 			nextLine: () => io.nextLine(),
