@@ -182,7 +182,34 @@ npx tsx src/cli.ts --target http://127.0.0.1:8080      # 源码
 | `quit` / `q` / `exit` / `abort` | 中止 run;所有会话和黑板保留在盘上。 |
 | `Ctrl+C` | 等同 `quit`(根 `AbortController`)。 |
 
-### 5.5 你会得到什么
+### 5.5 Worktree——在项目文件夹里运行
+
+ze-agent 把**启动时所在的工作目录**当作 worktree，它决定三件事:`.ctf/` 建在哪、
+`ze-agent.json` 从哪发现(worktree 里的文件优先于用户级)、以及所有 agent 工具
+(`bash`、`read`、`write`、`edit`)的工作目录。
+
+```bash
+cd /path/to/your-project
+ze-agent --serve                 # 或:ze-agent --target <url>
+# run 产物落在 /path/to/your-project/.ctf/<runID>/
+# /path/to/your-project/ze-agent.json(可选)覆盖 ~/.ze-agent 的设置
+# 树 agent 以你的项目文件夹为 cwd 工作
+```
+
+Docker 方式:把项目文件夹挂载进容器(替换默认 workspace):
+
+```bash
+docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN -p 4317:4317 \
+  -v "/path/to/your-project:/workspace" -w /workspace ze-agent-attack --serve
+# 或用 compose 栈:
+ZE_WORKSPACE=/path/to/your-project docker compose up -d
+```
+
+注意:把 `.ctf/` 加进项目的 `.gitignore`;agent 对项目**可读也可写**(只有
+`.ctf/` 路径被钩子拒绝)——这是为源码审计类挑战设计的,别指向生产代码库;web
+界面按 worktree 分列 run,不同项目文件夹的 run 互不相见。
+
+### 5.6 你会得到什么
 
 - **拿到 flag 且远程验证通过** → 森林停火,verify 复核证明标准,writeup 携带 winning lineage。
 - **森林耗尽** → unresolved 报告:每棵树探索过的链、死亡原因、被阻 agent、被拒/未试的 idea、你的全部复活记录。

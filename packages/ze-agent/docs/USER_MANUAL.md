@@ -210,7 +210,36 @@ Pre-seed the intake from JSON (anything missing is still asked):
 | `quit` / `q` / `exit` / `abort` | Aborts the run; every session and blackboard stays on disk. |
 | `Ctrl+C` | Same as `quit` (root `AbortController`). |
 
-### 5.5 What you get
+### 5.5 The worktree — running inside a project folder
+
+ze-agent treats the **working directory it starts in** as the worktree. It
+decides three things: where `.ctf/` is created, where `ze-agent.json` is
+discovered (a worktree file beats the user-level one), and the working
+directory of every agent tool (`bash`, `read`, `write`, `edit`).
+
+```bash
+cd /path/to/your-project
+ze-agent --serve                 # or: ze-agent --target <url>
+# runs land in /path/to/your-project/.ctf/<runID>/
+# /path/to/your-project/ze-agent.json (optional) overrides ~/.ze-agent settings
+# tree agents operate with cwd = your project folder
+```
+
+With Docker, mount the project folder instead of the default workspace:
+
+```bash
+docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN -p 4317:4317 \
+  -v "/path/to/your-project:/workspace" -w /workspace ze-agent-attack --serve
+# or with the compose stack:
+ZE_WORKSPACE=/path/to/your-project docker compose up -d
+```
+
+Notes: add `.ctf/` to the project's `.gitignore`; agents may **read and
+write** the project (only `.ctf/` paths are hook-denied) — intended for
+source-audit challenges, so do not point it at production trees; the web UI
+lists runs per worktree, so runs from different project folders stay separate.
+
+### 5.6 What you get
 
 - **Flag found & remotely verified** → the forest halts, verify re-checks the
   proof standard, the writeup carries the winning lineage.
