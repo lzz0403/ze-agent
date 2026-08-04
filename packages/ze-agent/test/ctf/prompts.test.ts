@@ -41,6 +41,13 @@ describe("treeAgentSystemPrompt (§13.5 layer 1)", () => {
 		expect(prompt).toContain("Out-of-scope targets");
 		expect(prompt).toContain("(no skills in the library)");
 	});
+
+	it("pushes decompose-early and forbids exhausted+idea self-contradiction (F-autopsy guidance)", () => {
+		const prompt = treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: SCOPE, skills: [] });
+		expect(prompt).toContain("Decompose EARLY");
+		expect(prompt).toContain("Never file exhaustion in the same turn you propose ideas");
+		expect(prompt).toContain("Solo-grinding");
+	});
 });
 
 describe("turn templates (§13.5 layer 2)", () => {

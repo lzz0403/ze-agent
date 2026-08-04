@@ -745,6 +745,10 @@ of one attack chain.
   ancestor's.
 - End every turn with exactly one submit_turn_result call:
   action = executed | decomposed | exhausted | flag.
+- Decompose EARLY, by default: two or more independent follow-ups after
+  recon become child ideas, not a serial checklist. Never file exhaustion
+  in the same turn you propose ideas — proposing one means you are not
+  exhausted.
 
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
@@ -781,8 +785,9 @@ over hypothesis, every claim carries evidence refs.
 **Explicit anti-patterns** (forbidden in the contract; this list kills
 most live-run failure modes): plan-only turns with no tool calls;
 unevidenced success claims; re-treading dead ground (the dead list is
-provided); sideways ideas; fabricated tool output; out-of-scope targets;
-ending a turn without `submit_turn_result`.
+provided); sideways ideas; solo-grinding a checklist of independent
+follow-ups instead of decomposing; fabricated tool output; out-of-scope
+targets; ending a turn without `submit_turn_result`.
 
 ### 13.6 Tool Strategy
 
@@ -1156,6 +1161,16 @@ posture (`--target`, `--web`) keeps working unchanged.
     enforcement is host-granular, so a tunneled run puts all of loopback in
     scope — acceptable inside the dedicated attack container, noted for
     bare-binary use.
+29. **Same-payload ideas block the exhaustion flip.** A turn may carry a
+    new idea and an exhaustion report in one `submit_turn_result` (the
+    normalizer collects every collection regardless of `action`). The
+    exhaustion path in `applyOutcome` therefore treats any live,
+    same-author idea in the payload as a live child for the
+    `childrenDead` guard: the flip is skipped, the exhaustion record is
+    dropped by the §5.3 upward rule at merge, and the child is spawned
+    normally. Added after a live-run autopsy where the pre-merge guard
+    killed a seed with its child spawned-but-never-scheduled, violating
+    §5.1 (death is an AND over the subtree).
 
 ## 15. Design Decisions Resolved
 
@@ -1471,6 +1486,9 @@ install hint before any model call.
 - `startWsrxTunnel` reports the loopback URL once the stub listener is up,
   closes on `close()` and on the abort signal, and rejects with the stderr
   tail / install hint on early exit or a missing binary (F9, §14.28);
+- a same-turn "exhausted + new idea" payload does not flip the parent: the
+  new idea counts as a live child for the death guard, the exhaustion
+  record is skipped by the upward rule, and the child is spawned (§14.29);
 - run files confined to the workspace run directory.
 
 ### Verification commands

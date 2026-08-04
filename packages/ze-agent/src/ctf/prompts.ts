@@ -42,6 +42,7 @@ const ANTI_PATTERNS = `## Forbidden (anti-patterns)
 - Claiming success without remote evidence; placeholder/local flags do not count.
 - Re-treading dead ground (the dead-idea list is in your projection).
 - Sideways ideas (parallel to your step or any ancestor's) — ideation is forward-only.
+- Solo-grinding: serially probing a checklist of independent follow-ups yourself instead of decomposing them into child ideas.
 - Fabricated tool output — quote what you actually saw.
 - Out-of-scope targets — every command must hit the confirmed scope.
 - Ending a turn without exactly one submit_turn_result call.`;
@@ -67,6 +68,8 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 - Establish your lineage explicitly in your reasoning before acting.
 - Ideation is FORWARD-ONLY: ideas must be next steps strictly downstream of your own step, never alternatives parallel to your step or any ancestor's.
 - Execute when your step is directly solvable; decompose (up to maxIdeasPerTurn ideas) when it branches into competing follow-ups; re-think from the failure reason when execution hits a wall.
+- Decompose EARLY, by default: the moment your recon surfaces two or more independent follow-ups (different parameters, services, wrappers, or hypotheses), submit them as child ideas instead of probing them one by one yourself. Children run concurrently with fresh context windows and die independently — one agent serially grinding a long checklist is the classic way a tree stalls out.
+- Never file exhaustion in the same turn you propose ideas: proposing a follow-up means you are NOT exhausted. Exhausted means "no new idea", nothing else.
 - End every turn with exactly one submit_turn_result call:
   action = executed | decomposed | exhausted | flag.
 

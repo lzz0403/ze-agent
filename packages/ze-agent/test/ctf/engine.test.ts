@@ -125,6 +125,39 @@ describe("death percolation (§5, §18)", () => {
 		expect(ideaPayloadOf(tree.records["t1/r1"])?.death?.evidence.length).toBeGreaterThan(0);
 	});
 
+	it("a same-turn 'exhausted + new idea' payload does not flip the parent (§5.1 regression)", async () => {
+		// Live-run t7 autopsy: the agent proposed a child idea AND filed
+		// exhaustion in one payload; the flip ran against the pre-merge tree,
+		// killed the seed, and stranded the spawned child forever.
+		const { engine } = await makeEngine({
+			"t1/a0": [
+				submit({
+					action: "exhausted",
+					ideas: [{ title: "Find the flag file location", prompt: "probe /flag aliases", parentStep: SEED.title }],
+					exhaustion: {
+						blockedAt: "regex filter",
+						progress: "mapped methods",
+						missing: "a filter bypass",
+						tried: [{ idea: "x", result: "no" }],
+					},
+				}),
+			],
+			"t1/a1": [submit({ action: "executed", observations: [{ summary: "found an alias", source: "remote" }] })],
+		});
+		await engine.plantSeed(SEED);
+		const result = await engine.runUntilQuiescent();
+
+		const tree = engine.state.trees["t1/a0"];
+		// the parent stays alive — the new idea is a live child (§5.1)
+		expect(result.trees["t1/a0"].dead).toBe(false);
+		expect(ideaPayloadOf(tree.records["t1/r1"])?.status).toBe("alive");
+		// the child idea merged, its agent spawned and ran its turn
+		expect(Object.keys(tree.agents).sort()).toEqual(["t1/a0", "t1/a1"]);
+		expect(tree.agents["t1/a0"].children).toEqual(["t1/a1"]);
+		// the exhaustion report is skipped by the §5.3 upward rule
+		expect(Object.values(tree.records).some((record) => record.kind === "exhaustion")).toBe(false);
+	});
+
 	it("the refill cap forces the flip without another question (§14.21)", async () => {
 		const { engine } = await makeEngine(
 			{

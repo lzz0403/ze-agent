@@ -709,10 +709,19 @@ export class Engine {
 		if (normalized.action === "exhausted") {
 			// §5.1: a valid exhaustion report doubles as a "no new idea" answer —
 			// flip the reporter's idea FIRST (childrenDead is the guard), so the
-			// upward report then merges legally (§5.3).
+			// upward report then merges legally (§5.3). The guard must also see
+			// ideas proposed in the SAME payload: they extend this agent's own
+			// step, so they are live children — a self-contradicting
+			// "exhausted + new idea" turn must not flip (the tree would die with
+			// the child spawned-but-never-scheduled). With no flip, the
+			// exhaustion record is skipped at merge by the §5.3 upward rule and
+			// the new child is spawned instead.
 			const ownIdea = agent.ideaRecord;
 			const exhaustion = normalized.records.find((record) => record.kind === "exhaustion");
-			if (!ideaDead(next, ownIdea) && childrenDead(next, ownIdea) && exhaustion) {
+			const proposesLiveChild = normalized.records.some(
+				(record) => record.kind === "idea" && record.author === agentID && ideaOf(record)?.status === "alive",
+			);
+			if (!proposesLiveChild && !ideaDead(next, ownIdea) && childrenDead(next, ownIdea) && exhaustion) {
 				const evidence = this.deathEvidence(next, ownIdea, exhaustion.id);
 				next = killIdea(next, ownIdea, { reason: "agent exhausted: no new idea", evidence, at: this.now() });
 			}
