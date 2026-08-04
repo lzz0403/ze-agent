@@ -104,9 +104,10 @@ export function stalledTrees(forest: Forest, now: number, windowSec: number): st
  * suggested here: they are highlighted in the patrol digest as blocked and
  * the main agent may name them explicitly (§14.14).
  */
-export function wakeTarget(tree: Tree): string {
+export function wakeTarget(tree: Tree, maxConsecutiveAgentFailures = Number.POSITIVE_INFINITY): string | undefined {
 	let best: { id: string; depth: number; seq: number } | undefined;
 	for (const agent of Object.values(tree.agents)) {
+		if (agent.consecutiveFailures >= maxConsecutiveAgentFailures) continue;
 		if (agent.state !== "waiting") continue;
 		if (ideaPayloadOf(tree.records[agent.ideaRecord])?.status !== "alive") continue;
 		const seq = Number(agent.id.split("/a")[1] ?? 0);
@@ -114,5 +115,7 @@ export function wakeTarget(tree: Tree): string {
 			best = { id: agent.id, depth: agent.lineage.length, seq };
 		}
 	}
-	return best?.id ?? tree.root;
+	if (best) return best.id;
+	const root = tree.agents[tree.root];
+	return root && (root.consecutiveFailures ?? 0) < maxConsecutiveAgentFailures ? tree.root : undefined;
 }

@@ -103,6 +103,24 @@ describe("decomposition (§2.4, §18)", () => {
 		expect(Object.keys(tree.agents)).toEqual(["t1/a0"]);
 		expect(Object.keys(tree.records)).toEqual(["t1/r1"]); // the idea was rejected at the gate
 	});
+
+	it("merges valid partial records from the third rejected submit (F10)", async () => {
+		const invalidDecomposition = submit({
+			action: "decomposed",
+			observations: [{ summary: "useful partial evidence", source: "tool" }],
+		});
+		const { engine } = await makeEngine({
+			"t1/a0": [invalidDecomposition, invalidDecomposition, invalidDecomposition],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		const tree = engine.state.trees["t1/a0"];
+		expect(Object.values(tree.records).some((record) => record.payload.summary === "useful partial evidence")).toBe(
+			true,
+		);
+		expect(tree.agents["t1/a0"].state).toBe("waiting");
+		expect(tree.agents["t1/a0"].consecutiveFailures).toBe(0);
+	});
 });
 
 describe("death percolation (§5, §18)", () => {

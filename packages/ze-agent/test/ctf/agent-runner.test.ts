@@ -20,7 +20,15 @@ import { BlackboardStore } from "../../src/ctf/blackboard.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import type { TreeAgent } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
-import { createScriptedModels, fauxAssistantMessage, fauxToolCall, prose, providerError, submit } from "./fakes.ts";
+import {
+	createScriptedModels,
+	fauxAssistantMessage,
+	fauxToolCall,
+	lastPromptText,
+	prose,
+	providerError,
+	submit,
+} from "./fakes.ts";
 
 const SCOPE: ConfirmedScope = {
 	target: "https://target.htb",
@@ -49,6 +57,7 @@ function makeAgent(id = "t1/a0"): TreeAgent {
 		children: [],
 		refills: 0,
 		respawns: 0,
+		consecutiveFailures: 0,
 		state: "waiting",
 		lastTurnAt: 0,
 	};
@@ -82,11 +91,59 @@ describe("runTurn — the §14.12 turn contract", () => {
 		expect(outcome.details.observations).toHaveLength(1);
 	});
 
-	it("a turn ending without submit_turn_result is a parse failure (§14.14)", async () => {
-		const { runner } = makeRunner({ "t1/a0": [prose()] });
+	it("nudges once after a missing submit and accepts the healed result (§14.31)", async () => {
+		const { runner, calls } = makeRunner({
+			"t1/a0": [prose(), submit({ action: "executed", observations: [] })],
+		});
+		const handle = await runner.handleFor(makeAgent());
+		const outcome = await runner.runTurn(handle, "do the thing");
+		expect(outcome.type).toBe("records");
+		expect(calls.get("t1/a0")?.[1]).toBeDefined();
+	});
+
+	it("declares a parse failure after the nudge also ends empty (§14.31)", async () => {
+		const { runner } = makeRunner({ "t1/a0": [prose(), prose()] });
 		const handle = await runner.handleFor(makeAgent());
 		const outcome = await runner.runTurn(handle, "do the thing");
 		expect(outcome.type).toBe("parseFailure");
+	});
+
+	it("returns rejection feedback and accepts a corrected resubmission (§14.30)", async () => {
+		const { runner, calls } = makeRunner({
+			"t1/a0": [
+				submit({ action: "decomposed", ideas: [{ title: "bad", prompt: "x", parentStep: "wrong" }] }),
+				submit({ action: "decomposed", ideas: [{ title: "good", prompt: "x", parentStep: "right" }] }),
+			],
+		});
+		const handle = await runner.handleFor(makeAgent());
+		const outcome = await runner.runTurn(handle, "do the thing", undefined, (details) => ({
+			rejections:
+				(details as { ideas?: { parentStep?: string }[] }).ideas?.[0]?.parentStep === "right"
+					? []
+					: ['ideas[0]: parentStep must be "right"'],
+		}));
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.rejections).toEqual([]);
+		expect(outcome.details.ideas?.[0]?.title).toBe("good");
+		expect(calls.get("t1/a0")).toHaveLength(2);
+	});
+
+	it("terminates on the third rejected submit and captures the last payload (§14.30)", async () => {
+		const { runner, calls } = makeRunner({
+			"t1/a0": [
+				submit({ action: "executed", observations: [{ summary: "one", source: "tool" }] }),
+				submit({ action: "executed", observations: [{ summary: "two", source: "tool" }] }),
+				submit({ action: "executed", observations: [{ summary: "three", source: "tool" }] }),
+			],
+		});
+		const handle = await runner.handleFor(makeAgent());
+		const outcome = await runner.runTurn(handle, "do the thing", undefined, () => ({ rejections: ["still bad"] }));
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.details.observations?.[0]?.summary).toBe("three");
+		expect(outcome.rejections).toEqual(["still bad"]);
+		expect(calls.get("t1/a0")).toHaveLength(3);
 	});
 
 	it("a provider error is an infrastructure failure (§5.5)", async () => {
@@ -97,22 +154,36 @@ describe("runTurn — the §14.12 turn contract", () => {
 	});
 });
 
-describe("runAgentTurn — the §14.14 respawn loop", () => {
-	it("retries the same turn in a fresh harness; respawn preserves the turn", async () => {
+describe("runAgentTurn — the §14.32 salvage loop", () => {
+	it("continues on the same harness after an infrastructure failure", async () => {
 		const { runner, calls } = makeRunner({
-			"t1/a0": [prose(), submit({ action: "executed", observations: [{ summary: "ok", source: "tool" }] })],
+			"t1/a0": [
+				providerError("timeout"),
+				submit({ action: "executed", observations: [{ summary: "ok", source: "tool" }] }),
+			],
 		});
 		const agent = makeAgent();
+		const handle = await runner.handleFor(agent);
+		let compactAttempts = 0;
+		handle.harness.compact = async () => {
+			compactAttempts++;
+			throw new Error("Nothing to compact");
+		};
 		const { outcome, respawns } = await runner.runAgentTurn(agent, "do the thing");
 		expect(outcome.type).toBe("records");
 		expect(respawns).toBe(1);
-		expect(calls.get("t1/a0")).toHaveLength(2); // initial + one respawn
+		expect(compactAttempts).toBe(1);
+		expect(calls.get("t1/a0")).toHaveLength(2);
+		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("most valuable half of the remaining scope");
+		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("submit partial results early");
 	});
 
 	it("gives up after maxAgentRespawns and reports the last failure", async () => {
-		const { runner } = makeRunner({ "t1/a0": [prose(), prose(), prose()] });
+		const { runner } = makeRunner({
+			"t1/a0": [providerError("one"), providerError("two"), providerError("three")],
+		});
 		const { outcome, respawns } = await runner.runAgentTurn(makeAgent(), "do the thing");
-		expect(outcome.type).toBe("parseFailure");
+		expect(outcome.type).toBe("infraFailure");
 		expect(respawns).toBe(DEFAULT_BUDGETS.maxAgentRespawns);
 	});
 });

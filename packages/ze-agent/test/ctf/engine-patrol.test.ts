@@ -17,7 +17,7 @@ import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import { MainAgent } from "../../src/ctf/main-agent.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
-import { createScriptedModels, lastPromptText, prose, type ScriptStep, submit } from "./fakes.ts";
+import { createScriptedModels, lastPromptText, providerError, type ScriptStep, submit } from "./fakes.ts";
 
 const SCOPE: ConfirmedScope = { target: "https://target.htb", allowed: [], constraints: [] };
 
@@ -471,8 +471,8 @@ describe("blocked agents (§14.14)", () => {
 					submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
 					...Array.from({ length: 300 }, () => patrolStep),
 				],
-				// three parse failures -> agent failed; the wake turn recovers it
-				"t1/a0": [prose(), prose(), prose(), executedOnce],
+				// three provider failures -> agent failed; the wake turn recovers it
+				"t1/a0": [providerError("one"), providerError("two"), providerError("three"), executedOnce],
 			},
 			{ maxAgentRespawns: 2 },
 		);
@@ -482,8 +482,29 @@ describe("blocked agents (§14.14)", () => {
 		// the wake turn completed and the agent is back to waiting
 		await waitFor(() => rig.engine.state.trees["t1/a0"]?.agents["t1/a0"]?.state === "waiting");
 		expect(sawBlocked).toBe(true);
+		expect(rig.engine.state.trees["t1/a0"].agents["t1/a0"].consecutiveFailures).toBe(0);
 		// failure is not exhaustion (§5.5): the idea was never flipped
 		expect(ideaPayloadOf(rig.engine.state.trees["t1/a0"].records["t1/r1"])?.status).toBe("alive");
+		rig.ctl.abort();
+		expect((await run).end).toBe("aborted");
+	});
+
+	it("refuses wakes after the retry circuit opens", async () => {
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+					...Array.from({ length: 50 }, () => submit({}, "patrol_decision")),
+				],
+				"t1/a0": [providerError("hard failure")],
+			},
+			{ maxAgentRespawns: 0, maxConsecutiveAgentFailures: 1 },
+		);
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		await waitFor(() => rig.engine.state.trees["t1/a0"]?.agents["t1/a0"]?.state === "failed");
+		const result = await rig.engine.wake("t1/a0");
+		expect(result).toMatchObject({ ok: false });
+		expect(result.error).toContain("circuit open");
 		rig.ctl.abort();
 		expect((await run).end).toBe("aborted");
 	});

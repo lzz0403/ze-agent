@@ -334,9 +334,20 @@ export function createPolicyHook(
 // ---------------------------------------------------------------------------
 
 export type TurnOutcome =
-	| { readonly type: "records"; readonly details: SubmitTurnResultInput; readonly usage?: Usage }
+	| {
+			readonly type: "records";
+			readonly details: SubmitTurnResultInput;
+			readonly usage?: Usage;
+			readonly rejections: readonly string[];
+	  }
 	| { readonly type: "parseFailure"; readonly reason: string }
 	| { readonly type: "infraFailure"; readonly reason: string };
+
+export interface SubmissionValidation {
+	readonly rejections: readonly string[];
+}
+
+export type ValidateSubmission = (details: unknown) => SubmissionValidation;
 
 export interface AgentHandle {
 	readonly agentID: string;
@@ -344,6 +355,9 @@ export interface AgentHandle {
 	readonly sessionFile: string;
 	/** Details captured by the tool_result hook from the last submit call. */
 	captured?: unknown;
+	validateSubmission?: ValidateSubmission;
+	submitCount: number;
+	rejections: readonly string[];
 }
 
 export interface AgentRunnerDeps {
@@ -432,6 +446,8 @@ export class AgentRunner {
 				...(deps.activeToolNames ? { activeToolNames: [...deps.activeToolNames] } : {}),
 			}),
 			sessionFile: sessionsRoot,
+			submitCount: 0,
+			rejections: [],
 		};
 
 		const policy = createPolicyHook(deps.scope);
@@ -439,7 +455,22 @@ export class AgentRunner {
 		handle.harness.on("tool_result", (event) => {
 			if (event.toolName !== "submit_turn_result") return undefined;
 			handle.captured = event.details;
-			return { terminate: true };
+			handle.submitCount++;
+			const validation = handle.validateSubmission?.(event.details) ?? { rejections: [] };
+			handle.rejections = validation.rejections;
+			if (validation.rejections.length === 0 || handle.submitCount >= 3) return { terminate: true };
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text:
+							"Submission rejected. Correct the listed entries and call submit_turn_result again. " +
+							`Attempts remaining: ${3 - handle.submitCount}.\n- ${validation.rejections.join("\n- ")}`,
+					},
+				],
+				isError: true,
+				terminate: false,
+			};
 		});
 		return handle;
 	}
@@ -449,19 +480,37 @@ export class AgentRunner {
 	 * a turn ending without submit_turn_result is a parse failure; provider/
 	 * timeout/abort failures are infrastructure failures (§5.5, §14.15).
 	 */
-	async runTurn(handle: AgentHandle, promptText: string, timeoutMs?: number): Promise<TurnOutcome> {
+	async runTurn(
+		handle: AgentHandle,
+		promptText: string,
+		timeoutMs?: number,
+		validateSubmission?: ValidateSubmission,
+	): Promise<TurnOutcome> {
 		const budgetTimeout = this.deps.budgets.agentTurnTimeoutSec * 1000;
 		const effectiveTimeout = timeoutMs ?? budgetTimeout;
 		handle.captured = undefined;
+		handle.validateSubmission = validateSubmission;
+		handle.submitCount = 0;
+		handle.rejections = [];
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			void handle.harness.abort();
 		}, effectiveTimeout);
 		try {
-			const message = await handle.harness.prompt(promptText);
+			let message = await handle.harness.prompt(promptText);
+			if (handle.captured === undefined && message.stopReason === "stop") {
+				message = await handle.harness.prompt(
+					"You ended without submit_turn_result. Call submit_turn_result now with what you have; empty collections are allowed.",
+				);
+			}
 			if (handle.captured !== undefined) {
-				return { type: "records", details: handle.captured as SubmitTurnResultInput, usage: message.usage };
+				return {
+					type: "records",
+					details: handle.captured as SubmitTurnResultInput,
+					usage: message.usage,
+					rejections: handle.rejections,
+				};
 			}
 			if (message.stopReason === "error") {
 				return { type: "infraFailure", reason: message.errorMessage ?? "provider error" };
@@ -480,6 +529,7 @@ export class AgentRunner {
 			return { type: "infraFailure", reason: (error as Error).message };
 		} finally {
 			clearTimeout(timer);
+			handle.validateSubmission = undefined;
 		}
 	}
 
@@ -493,27 +543,34 @@ export class AgentRunner {
 		agent: TreeAgent,
 		promptText: string,
 		timeoutMs?: number,
+		validateSubmission?: ValidateSubmission,
 	): Promise<{ outcome: TurnOutcome; respawns: number }> {
-		let handle = await this.handleFor(agent);
+		const handle = await this.handleFor(agent);
 		for (let respawns = 0; ; respawns++) {
-			const outcome = await this.runTurn(handle, promptText, timeoutMs);
+			const attemptPrompt =
+				respawns === 0
+					? promptText
+					: "Continue from the compacted session after the failed attempt. Work only on the most valuable half of the remaining scope, preserve prior evidence, and submit partial results early with submit_turn_result.";
+			const outcome = await this.runTurn(handle, attemptPrompt, timeoutMs, validateSubmission);
 			if (outcome.type === "records" || respawns >= this.deps.budgets.maxAgentRespawns) {
+				if (outcome.type !== "records") this.discardHandle(agent.id);
 				return { outcome, respawns };
 			}
-			handle = await this.respawn(agent, respawns + 1);
+			try {
+				await handle.harness.compact(
+					"Preserve concrete tool output, partial findings, attempted commands, and the exact CTF step. Remove repetition.",
+				);
+			} catch {
+				// Best effort: short or failed sessions may have nothing compactable.
+			}
 		}
 	}
 
-	/** Discard the agent's harness (session file stays on disk) and build a fresh one. */
-	private async respawn(agent: TreeAgent, generation: number): Promise<AgentHandle> {
-		const old = this.handles.get(agent.id);
-		if (old) {
-			old.harness.requestShutdown();
-			this.handles.delete(agent.id);
-		}
-		const handle = await this.createHarness(agent, `${agent.id}-r${generation}`);
-		this.handles.set(agent.id, handle);
-		return handle;
+	private discardHandle(agentID: string): void {
+		const handle = this.handles.get(agentID);
+		if (!handle) return;
+		handle.harness.requestShutdown();
+		this.handles.delete(agentID);
 	}
 
 	/** §7/§14.16: abort every in-flight turn; sessions stay on disk. */

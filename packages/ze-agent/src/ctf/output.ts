@@ -115,7 +115,13 @@ export type NormalizedTurn =
 			readonly records: readonly BlackboardRecord[];
 			readonly rejected: readonly RejectedEntry[];
 	  }
-	| { readonly ok: false; readonly reason: string; readonly rejected: readonly RejectedEntry[] };
+	| {
+			readonly ok: false;
+			readonly reason: string;
+			readonly rejected: readonly RejectedEntry[];
+			readonly action?: TurnAction;
+			readonly records: readonly BlackboardRecord[];
+	  };
 
 function nonEmpty(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
@@ -142,18 +148,24 @@ function nextRecordSeq(tree: Tree): number {
 export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): NormalizedTurn {
 	const rejected: RejectedEntry[] = [];
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-		return { ok: false, reason: "turn output is not an object", rejected };
+		return { ok: false, reason: "turn output is not an object", rejected, records: [] };
 	}
 	const input = raw as Record<string, unknown>;
 	const action = input.action;
 	if (action !== "executed" && action !== "decomposed" && action !== "exhausted" && action !== "flag") {
-		return { ok: false, reason: `unknown action ${JSON.stringify(action)}`, rejected };
+		return { ok: false, reason: `unknown action ${JSON.stringify(action)}`, rejected, records: [] };
 	}
 
 	// record IDs share the tree's t<seq> prefix (§10); the seed idea always parses.
 	const parsedTreeSeq = parseRecordId(ctx.tree.seedIdea)?.treeSeq;
 	if (parsedTreeSeq === undefined) {
-		return { ok: false, reason: `cannot derive tree sequence from seed idea id "${ctx.tree.seedIdea}"`, rejected };
+		return {
+			ok: false,
+			reason: `cannot derive tree sequence from seed idea id "${ctx.tree.seedIdea}"`,
+			rejected,
+			action,
+			records: [],
+		};
 	}
 	const treeSeq: number = parsedTreeSeq;
 	let nextSeq = nextRecordSeq(ctx.tree);
@@ -341,13 +353,25 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 
 	// -- action payload requirements -------------------------------------------
 	if (action === "decomposed" && validIdeaCount.count === 0) {
-		return { ok: false, reason: 'action "decomposed" without a single valid idea', rejected };
+		return { ok: false, reason: 'action "decomposed" without a single valid idea', rejected, action, records };
 	}
 	if (action === "exhausted" && !exhaustionValid) {
-		return { ok: false, reason: 'action "exhausted" without a valid four-field exhaustion payload (§5.1)', rejected };
+		return {
+			ok: false,
+			reason: 'action "exhausted" without a valid four-field exhaustion payload (§5.1)',
+			rejected,
+			action,
+			records,
+		};
 	}
 	if (action === "flag" && !exploitValid) {
-		return { ok: false, reason: 'action "flag" without a valid remoteExploit payload (§6)', rejected };
+		return {
+			ok: false,
+			reason: 'action "flag" without a valid remoteExploit payload (§6)',
+			rejected,
+			action,
+			records,
+		};
 	}
 	return { ok: true, action, records, rejected };
 }

@@ -131,7 +131,8 @@ Default credential file: `~/.kimi-code/credentials/kimi-code.json`.
 | `maxRefillsPerIdea` | 2 | Refill questions per idea before forced death. |
 | `maxConcurrentAgents` | 3 | Agent turns running at once per run. |
 | `agentTurnTimeoutSec` | 600 | Per-turn timeout; a timeout is an execution failure. |
-| `maxAgentRespawns` | 2 | Harness respawns for infrastructure failures. |
+| `maxAgentRespawns` | 2 | Same-session salvage continuations after timeout/provider failures. |
+| `maxConsecutiveAgentFailures` | 3 | Failed turns before the agent's wake circuit opens. |
 | `patrolIntervalSec` | 120 | Main-agent patrol cadence. |
 
 CLI override: `--budget maxTrees=2 --budget maxTotalNodes=12` (repeatable).
@@ -475,11 +476,20 @@ credentials file is not expired.
 patrol automatically (up to ~`patrolIntervalSec`). You can also wake a
 specific agent manually: Console input `wake t1/a2`, or the wake form.
 
-**`parse failure` / respawns in the log** — a turn ended without
-`submit_turn_result`; the engine retries in a fresh harness
-(`maxAgentRespawns`). Repeated failures leave the idea **alive but blocked**
-(highlighted in the digest) — wake it, or revive an ancestor with new
-direction.
+**`parse failure` / salvage retries in the log** — a turn that ends without
+`submit_turn_result` receives one same-session nudge. Timeout/provider
+failures retry in the same harness after best-effort compaction
+(`maxAgentRespawns`), preserving partial work. A final failure starts fresh
+only on a later turn.
+
+**`circuit open` when waking an agent** — the agent reached
+`maxConsecutiveAgentFailures` (default 3). It stays alive-but-blocked and is
+excluded from patrol wake suggestions. Plant another tree or revive a dead
+idea with new direction; a successful later turn resets the counter.
+
+**`submit_turn_result` reports rejected entries** — correct the listed
+collection/index reasons and resubmit in the same turn. The third submit ends
+the turn and keeps any valid entries from the last payload.
 
 **Port already in use on 4317** — another ze-agent holds the web port; set a
 different `webPort` (config or `ze-agent.json`).

@@ -169,4 +169,18 @@ describe("wakeTarget (§7 confirmed rule)", () => {
 		};
 		expect(wakeTarget(tree)).toBe("t1/a0");
 	});
+
+	it("excludes circuit-open agents and returns no target when all are open (F10)", () => {
+		const base = makeTree();
+		const tree = {
+			...base,
+			agents: Object.fromEntries(
+				Object.entries(base.agents).map(([id, agent]) => [
+					id,
+					{ ...agent, state: "failed" as const, consecutiveFailures: 3 },
+				]),
+			),
+		};
+		expect(wakeTarget(tree, 3)).toBeUndefined();
+	});
 });

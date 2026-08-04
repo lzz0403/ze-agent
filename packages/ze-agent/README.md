@@ -62,6 +62,7 @@ and role models:
     "maxConcurrentAgents": 3,
     "agentTurnTimeoutSec": 600,
     "maxAgentRespawns": 2,
+    "maxConsecutiveAgentFailures": 3,
     "patrolIntervalSec": 120
   },
   "mainModel": "kimi/k3",

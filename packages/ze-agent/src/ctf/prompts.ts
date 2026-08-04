@@ -45,7 +45,7 @@ const ANTI_PATTERNS = `## Forbidden (anti-patterns)
 - Solo-grinding: serially probing a checklist of independent follow-ups yourself instead of decomposing them into child ideas.
 - Fabricated tool output — quote what you actually saw.
 - Out-of-scope targets — every command must hit the confirmed scope.
-- Ending a turn without exactly one submit_turn_result call.`;
+- Ending a turn without a valid submit_turn_result call.`;
 
 // ---------------------------------------------------------------------------
 // Layer 1 — role system prompts
@@ -70,8 +70,10 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 - Execute when your step is directly solvable; decompose (up to maxIdeasPerTurn ideas) when it branches into competing follow-ups; re-think from the failure reason when execution hits a wall.
 - Decompose EARLY, by default: the moment your recon surfaces two or more independent follow-ups (different parameters, services, wrappers, or hypotheses), submit them as child ideas instead of probing them one by one yourself. Children run concurrently with fresh context windows and die independently — one agent serially grinding a long checklist is the classic way a tree stalls out.
 - Never file exhaustion in the same turn you propose ideas: proposing a follow-up means you are NOT exhausted. Exhausted means "no new idea", nothing else.
-- End every turn with exactly one submit_turn_result call:
+- Finish every turn with a valid submit_turn_result call:
   action = executed | decomposed | exhausted | flag.
+- The engine validates each submission immediately. Rejected entries return per-entry reasons; correct them and resubmit in the SAME turn. At most 3 submissions are accepted, and the last submission wins.
+- Chunk long work into bounded commands. Submit useful partial observations early instead of risking the whole turn to timeout.
 
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
@@ -232,6 +234,11 @@ function renderBudgets(ctx: TurnPromptContext): string {
 	return `Budgets: depth left ${ctx.depthLeft}; up to ${ctx.ideasPerTurn} new ideas this turn.`;
 }
 
+function renderSubmitContract(ctx: TurnPromptContext): string {
+	return `For every idea you submit, copy this step string VERBATIM into parentStep: ${JSON.stringify(ctx.stepTitle)}
+If a submission is rejected, correct the reported entries and resubmit in this same turn (maximum 3 submissions; last submission wins). Chunk long work and submit partial results early.`;
+}
+
 /** The standard turn: work your step, then submit_turn_result. */
 export function renderTaskTurn(ctx: TurnPromptContext): string {
 	return `${renderProjection(ctx.projection)}
@@ -241,7 +248,8 @@ export function renderTaskTurn(ctx: TurnPromptContext): string {
 ${ctx.stepPrompt}
 
 ${renderBudgets(ctx)}
-Act on your step now: execute it, or decompose it into forward-only next steps, or file exhaustion if you are truly stuck. End the turn with exactly one submit_turn_result call.`;
+${renderSubmitContract(ctx)}
+Act on your step now: execute it, or decompose it into forward-only next steps, or file exhaustion if you are truly stuck. End the turn with a valid submit_turn_result call.`;
 }
 
 /** The §5.2 refill question, asked when every child idea of the agent's step is dead. */
@@ -253,6 +261,7 @@ All follow-up ideas of your step are dead. Reading your children's exhaustion re
 - If yes: submit_turn_result with action "decomposed" and at most ONE idea (forward-only, extends your own step).
 - If no: submit_turn_result with action "exhausted" carrying the four-field payload (blockedAt / progress / missing / tried).
 
+${renderSubmitContract(ctx)}
 Refill questions left for this idea after this one: ${refillsLeft}. ${renderBudgets(ctx)}`;
 }
 
@@ -262,7 +271,8 @@ export function renderWakeTurn(ctx: TurnPromptContext, reason: string): string {
 
 ## Wake from the patrol
 ${reason}
-Re-read the projection, then continue your step "${ctx.stepTitle}". End the turn with exactly one submit_turn_result call.
+${renderSubmitContract(ctx)}
+Re-read the projection, then continue your step "${ctx.stepTitle}". End the turn with a valid submit_turn_result call.
 ${renderBudgets(ctx)}`;
 }
 
@@ -272,7 +282,8 @@ export function renderRevivalResumeTurn(ctx: TurnPromptContext, revivalReason: s
 
 ## The user revived your step "${ctx.stepTitle}"
 Revival reason: ${revivalReason}
-Your step is live again — its death record stays on the blackboard as history. Dead child ideas stay dead (revival never cascades). Resume from this point: re-think, then act. End the turn with exactly one submit_turn_result call.
+${renderSubmitContract(ctx)}
+Your step is live again — its death record stays on the blackboard as history. Dead child ideas stay dead (revival never cascades). Resume from this point: re-think, then act. End the turn with a valid submit_turn_result call.
 ${renderBudgets(ctx)}`;
 }
 

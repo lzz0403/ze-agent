@@ -177,7 +177,7 @@ describe("forestDigest (§7)", () => {
 		expect(digest).toContain('[1] (priority 2) "leftover-two"');
 		expect(digest).toContain("STALLED — suggested wake target: t1/a0");
 		expect(digest).toContain(
-			'BLOCKED agent t1/a2 (idea alive, infrastructure failure) — "time-based blind injection"',
+			'BLOCKED agent t1/a2 (0 consecutive failures) — "time-based blind injection"; may be woken',
 		);
 		expect(digest).toContain('"error-based injection" — WAF on every encoding');
 		expect(digest).toContain('t1/r8 "second-order injection"'); // untried section

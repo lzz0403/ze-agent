@@ -109,6 +109,7 @@ export interface TreeAgent {
 	readonly children: readonly string[];
 	readonly refills: number;
 	readonly respawns: number;
+	readonly consecutiveFailures: number;
 	readonly state: AgentState;
 	readonly lastTurnAt: number;
 }
@@ -165,6 +166,7 @@ export interface Budgets {
 	readonly maxConcurrentAgents: number; // agent turns running at once across the forest
 	readonly agentTurnTimeoutSec: number; // per-turn timeout; a timeout is execution failure
 	readonly maxAgentRespawns: number; // harness respawns for infrastructure failures
+	readonly maxConsecutiveAgentFailures: number; // failed turns before the wake circuit opens
 	readonly patrolIntervalSec: number; // main agent patrol cadence
 }
 
@@ -178,6 +180,7 @@ export const DEFAULT_BUDGETS: Budgets = {
 	maxConcurrentAgents: 3,
 	agentTurnTimeoutSec: 600,
 	maxAgentRespawns: 2,
+	maxConsecutiveAgentFailures: 3,
 	patrolIntervalSec: 120,
 };
 

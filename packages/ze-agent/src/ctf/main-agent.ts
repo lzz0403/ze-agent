@@ -325,13 +325,18 @@ export function forestDigest(forest: Forest, now: number, windowSec: number): st
 				`newest activity: ${ageSec(now, newest)} ago`,
 		);
 		if (stalled.has(tree.root)) {
-			lines.push(`  STALLED — suggested wake target: ${wakeTarget(tree)}`);
+			lines.push(
+				`  STALLED — suggested wake target: ${wakeTarget(tree, forest.budgets.maxConsecutiveAgentFailures) ?? "none (all eligible agents circuit-open)"}`,
+			);
 		}
 		for (const agent of agents) {
 			if (agent.state === "failed") {
 				const title = ideaPayloadOf(tree.records[agent.ideaRecord])?.title ?? agent.ideaRecord;
+				const circuitOpen = agent.consecutiveFailures >= forest.budgets.maxConsecutiveAgentFailures;
 				lines.push(
-					`  BLOCKED agent ${agent.id} (idea alive, infrastructure failure) — "${title}"; may be woken (§14.14)`,
+					circuitOpen
+						? `  CIRCUIT OPEN agent ${agent.id} (${agent.consecutiveFailures} consecutive failures) — "${title}"; plant elsewhere instead of waking`
+						: `  BLOCKED agent ${agent.id} (${agent.consecutiveFailures} consecutive failures) — "${title}"; may be woken (§14.14)`,
 				);
 			}
 		}

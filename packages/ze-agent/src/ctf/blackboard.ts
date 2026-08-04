@@ -67,6 +67,18 @@ export interface StoreSession {
 const RUN_DIR_NAME = ".ctf";
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+function withLoadDefaults(tree: Tree): Tree {
+	return {
+		...tree,
+		agents: Object.fromEntries(
+			Object.entries(tree.agents).map(([agentID, agent]) => [
+				agentID,
+				{ ...agent, consecutiveFailures: agent.consecutiveFailures ?? 0 },
+			]),
+		),
+	};
+}
+
 /** runIDs become directory names — reject separators, dots-only, escapes. */
 export function assertValidRunID(runID: string): void {
 	if (!RUN_ID_PATTERN.test(runID) || runID.includes("..")) {
@@ -254,7 +266,7 @@ export class BlackboardStore {
 			const forest: Forest = {
 				runID: manifest.runID,
 				trees,
-				budgets: manifest.budgets,
+				budgets: { ...DEFAULT_BUDGETS, ...manifest.budgets },
 				...(manifest.leftoverSeeds !== undefined ? { leftoverSeeds: manifest.leftoverSeeds } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
@@ -270,7 +282,10 @@ export class BlackboardStore {
 			};
 			await writeJsonAtomic(this.forestPath, manifest);
 		},
-		loadTree: (root: string): Promise<Tree | undefined> => readJson<Tree>(this.treeBlackboardPath(root)),
+		loadTree: async (root: string): Promise<Tree | undefined> => {
+			const tree = await readJson<Tree>(this.treeBlackboardPath(root));
+			return tree === undefined ? undefined : withLoadDefaults(tree);
+		},
 		saveTree: async (tree: Tree): Promise<void> => {
 			await writeJsonAtomic(this.treeBlackboardPath(tree.root), tree);
 		},

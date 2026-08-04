@@ -19,6 +19,7 @@ const forest: Forest = {
 					children: [],
 					refills: 1,
 					respawns: 0,
+					consecutiveFailures: 1,
 					state: "failed",
 					lastTurnAt: 1,
 				},

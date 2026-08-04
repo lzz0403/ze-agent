@@ -13,6 +13,7 @@ export const BUDGET_KEYS = [
 	["maxConcurrentAgents", "并发代理数"],
 	["agentTurnTimeoutSec", "回合超时 (s)"],
 	["maxAgentRespawns", "代理重生上限"],
+	["maxConsecutiveAgentFailures", "连续失败熔断阈值"],
 	["patrolIntervalSec", "巡逻间隔 (s)"],
 ];
 

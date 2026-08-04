@@ -4,7 +4,14 @@
 
 import { describe, expect, it } from "vitest";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
-import { renderProjection, renderRefillTurn, renderTaskTurn, treeAgentSystemPrompt } from "../../src/ctf/prompts.ts";
+import {
+	renderProjection,
+	renderRefillTurn,
+	renderRevivalResumeTurn,
+	renderTaskTurn,
+	renderWakeTurn,
+	treeAgentSystemPrompt,
+} from "../../src/ctf/prompts.ts";
 import { projectionFor } from "../../src/ctf/tree/projection.ts";
 import { makeExhaustion, makeTree } from "./tree/helpers.ts";
 
@@ -95,6 +102,29 @@ describe("turn templates (§13.5 layer 2)", () => {
 		expect(text).toContain("missing=a transport-level evasion");
 		expect(text).toContain("at most ONE idea");
 		expect(text).toContain("Refill questions left for this idea after this one: 1");
+	});
+
+	it("every turn template carries the verbatim parentStep and self-healing contract (F10)", () => {
+		const tree = makeTree();
+		const agent = tree.agents["t1/a0"];
+		const ctx = {
+			agent,
+			stepTitle: 'Probe "quoted" step',
+			stepPrompt: "probe",
+			projection: projectionFor(tree, "t1/a0"),
+			depthLeft: 5,
+			ideasPerTurn: 3,
+		};
+		for (const text of [
+			renderTaskTurn(ctx),
+			renderRefillTurn(ctx, 1),
+			renderWakeTurn(ctx, "stalled"),
+			renderRevivalResumeTurn(ctx, "user evidence"),
+		]) {
+			expect(text).toContain('copy this step string VERBATIM into parentStep: "Probe \\"quoted\\" step"');
+			expect(text).toContain("maximum 3 submissions");
+			expect(text).toContain("submit partial results early");
+		}
 	});
 });
 

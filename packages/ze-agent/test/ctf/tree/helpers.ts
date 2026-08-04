@@ -58,6 +58,7 @@ export function makeAgent(
 		children: options.children ?? [],
 		refills: options.refills ?? 0,
 		respawns: 0,
+		consecutiveFailures: 0,
 		state: options.state ?? "waiting",
 		lastTurnAt: options.lastTurnAt ?? 1000,
 	};

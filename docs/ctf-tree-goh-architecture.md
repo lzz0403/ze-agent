@@ -366,7 +366,8 @@ blackboard kept read-only for the final report.
 A provider error, parse failure, timeout, or tool failure is an execution
 failure recorded in the orchestrator's agent state; it never counts as an
 exhaustion report and never flips a status. Handling is defined in
-Section 14.14.
+Section 14.14, with the F10 additions in §14.31–33 (missing-submit nudge,
+salvage continuation, and the retry circuit breaker).
 
 ### 5.6 User-initiated revival
 
@@ -470,7 +471,8 @@ is called done.
 | `maxRefillsPerIdea`   | 2       | refill questions per idea before forced death    |
 | `maxConcurrentAgents` | 3       | agent turns running at once across the forest    |
 | `agentTurnTimeoutSec` | 600     | per-turn timeout; a timeout is execution failure |
-| `maxAgentRespawns`    | 2       | harness respawns for infrastructure failures     |
+| `maxAgentRespawns`    | 2       | same-session salvage continuations                |
+| `maxConsecutiveAgentFailures` | 3 | failed turns before the wake circuit opens     |
 | `patrolIntervalSec`   | 120     | main agent patrol cadence                        |
 
 Enforcement is **admission control at spawn time**: the orchestrator refuses
@@ -789,6 +791,14 @@ provided); sideways ideas; solo-grinding a checklist of independent
 follow-ups instead of decomposing; fabricated tool output; out-of-scope
 targets; ending a turn without `submit_turn_result`.
 
+**F10 contract revisions (completed):** every turn template states the
+agent's step string verbatim (`copy VERBATIM into parentStep` — a live run
+lost 6/6 ideas to an agent-ID-prefixed `parentStep`); the submit contract
+will say that rejected entries come back with per-entry reasons and may be
+corrected and resubmitted within the same turn, up to 3 submits (§14.30);
+and a turn-time discipline will ask agents to chunk long work and submit
+partial results early rather than lose the turn to the timeout (§14.32).
+
 ### 13.6 Tool Strategy
 
 **The environment is the toolchain.** Individual security tools are not
@@ -1050,13 +1060,20 @@ posture (`--target`, `--web`) keeps working unchanged.
     sequentially, so concurrent agent completions never race a tree
     document.
 14. **Infrastructure-failure handling.** On provider/parse/timeout failure
-    (§5.5): the turn is retried in a **fresh harness** for the same idea
-    (the failed session is discarded, its file kept for forensics), up to
-    `maxAgentRespawns`. Still failing → the agent is marked `failed` and the
-    idea stays **alive but blocked** — it never flips status, it is
-    highlighted in the patrol digest, and the main agent may wake or leave
-    it; budget exhaustion eventually closes the run. Blocked ideas are
-    listed in the writeup.
+    (§5.5) the idea's status is never touched — failure is not exhaustion
+    (§5.5) — and the turn is retried up to `maxAgentRespawns`. Retries are
+    salvage-first (F10): a turn that ends without `submit_turn_result` on a
+    healthy harness gets one nudge prompt before the parse failure is
+    declared (§14.31); other failures continue in the SAME harness after a
+    best-effort `compact()`, with a resume prompt at half scope (§14.32).
+    A fresh harness is created only for the NEXT turn after the turn is
+    finally marked `failed` (the failed session is discarded, its file
+    kept for forensics). A failed agent's idea stays **alive but
+    blocked** — it never flips status, it is highlighted in the patrol
+    digest, and the main agent may wake or leave it, until
+    `consecutiveFailures` reaches `maxConsecutiveAgentFailures` and the
+    wake circuit opens (§14.33); budget exhaustion eventually closes the
+    run. Blocked ideas are listed in the writeup.
 15. **Turn timeout.** `agentTurnTimeoutSec` (default 600s) per turn,
     enforced via `streamOptions.timeoutMs` with an orchestrator-side
     `abort()` backstop; a timeout is an execution failure handled by item
@@ -1171,6 +1188,50 @@ posture (`--target`, `--web`) keeps working unchanged.
     normally. Added after a live-run autopsy where the pre-merge guard
     killed a seed with its child spawned-but-never-scheduled, violating
     §5.1 (death is an AND over the subtree).
+30. **In-turn rejection feedback (F10, completed).** The former
+    `submit_turn_result` tool result is a fixed "turn result recorded" and
+    the `tool_result` hook terminates unconditionally, so an agent is never
+    told that entries were rejected (a live run lost 6/6 ideas to a
+    `parentStep` format slip, repeated identically the next turn). F10
+    changes the hook to validate the submission first, using a per-turn
+    closure injected by the engine (the pure `normalizeTurnOutput`, called
+    for validation only): a clean submission terminates the turn as today;
+    any rejection returns a result patch (`{ content, isError: true }`) with
+    the per-entry reasons and the turn continues — the agent corrects and
+    resubmits, last capture wins. Submits are capped at 3 per turn; the
+    third terminates regardless and merges what is valid, bounding a model
+    that ignores the feedback.
+31. **Missing-submit nudge (F10, completed).** A turn ending without
+    `submit_turn_result` while the harness is healthy (`stopReason`
+    endTurn) is no longer an instant parse failure: the same harness gets
+    one nudge prompt ("call `submit_turn_result` now with what you have,
+    empty collections allowed"). Only a second empty ending is the §14.14
+    parse failure. Live evidence: several 3–8-minute turns died this way
+    with all work discarded, although one extra prompt would have saved
+    them.
+32. **Salvage continuation instead of fresh-harness respawn (F10,
+    completed; revises §14.14).** Within a turn's retry budget
+    (`maxAgentRespawns`), failure retries (timeout, provider error, parse
+    failure) keep the SAME harness: after the abort the harness is idle,
+    so a best-effort `compact()` (errors swallowed, including "Nothing to
+    compact") is followed by a resume prompt — continue from the compacted
+    session and scope the attempt to half the remaining budget, submitting
+    partial results early. The fresh-harness respawn remains the
+    cross-turn path only (after the turn is finally marked failed), so
+    in-turn work accumulates instead of resetting — the zombie loop
+    (timeout → context zeroed → redo → timeout) observed live is broken at
+    its root. Cross-turn restarts stay fresh to bound context growth.
+33. **Retry circuit breaker (F10, completed).** `TreeAgent` gains a
+    persisted `consecutiveFailures` counter (defaulted on load for old
+    runs). Failure outcomes increment it, a records outcome resets it. At
+    `maxConsecutiveAgentFailures` (new budget, default 3) the agent is left
+    `failed` and goes dormant: excluded from `wakeTarget` suggestions,
+    patrol/main-agent wakes for it are refused with a `circuit open` log,
+    and the digest lists it separately as blocked so the main agent plants
+    instead of re-waking. The idea stays alive-but-blocked (§14.14 death
+    honesty unchanged) and user revival (§5.6) is unaffected. Motivated by
+    a live run where a failed agent was woken into the same failure 10+
+    times, burning all concurrency.
 
 ## 15. Design Decisions Resolved
 
@@ -1410,6 +1471,45 @@ prints the mapping, attacks the loopback endpoint, and kills the wsrx
 child on run end / abort; a missing wsrx binary aborts the run with an
 install hint before any model call.
 
+### F10: Turn robustness — self-healing turns and the retry circuit breaker
+
+**Status: completed (2026-08-04).** Motivated by the live-run autopsy of
+`run-20260804-115858-0684`: three model-layer failure modes burned all
+concurrency — turns ending without `submit_turn_result` (parse failure,
+full loss, fresh-harness restart), 600s timeouts whose fresh-harness
+respawn discarded the accumulated recon (the timeout → redo → timeout
+zombie loop), and silent idea rejections (6/6 ideas lost to a
+`parentStep` format slip the agent was never told about, repeated
+identically the next turn). With F9's prompts fixed, the remaining
+failures are contractual, not behavioral — so F10 hardens the contract
+itself.
+
+Scope: (a) §14.30 in-turn rejection feedback — the `submit_turn_result`
+hook validates before terminating and returns per-entry rejection reasons
+to the agent, which corrects and resubmits within the same turn (≤ 3
+submits); (b) §14.31 missing-submit nudge — a healthy harness that ends
+its turn without submitting gets one nudge prompt before the parse
+failure is declared; (c) §14.32 salvage continuation — failure retries
+keep the same harness (best-effort `compact()` + resume prompt at
+half scope) instead of discarding the session; the fresh-harness respawn
+becomes cross-turn only; (d) §14.33 retry circuit breaker —
+`consecutiveFailures` per agent, dormant at `maxConsecutiveAgentFailures`
+(default 3): excluded from wake suggestions, wakes refused with a
+`circuit open` log, digest lists it as blocked; (e) §13.5 contract
+precision — the verbatim step string for `parentStep` in every turn
+template, the resubmit-aware submit semantics, and the turn-time
+discipline (chunk long work, submit partial results early).
+
+Exit: new engine/runner tests green (rejection feedback with correction,
+the 3-submit cap, the nudge path, salvage continuation reusing one
+harness with no `-r1` session, circuit-breaker exclusion and reset, the
+verbatim step string in turn prompts); full suite, tsgo, biome clean;
+binary and attack image rebuilt. Live comparison on a lab or wss target:
+no parentStep-class rejections left uncorrected, parse failures drop
+materially, a timed-out attempt continues from its compacted session, and
+three consecutive failures surface `circuit open` instead of an endless
+wake loop.
+
 ## 17. Safety Constraints
 
 - Only user-provided paths and authorized CTF targets; generated ideas may
@@ -1489,6 +1589,21 @@ install hint before any model call.
 - a same-turn "exhausted + new idea" payload does not flip the parent: the
   new idea counts as a live child for the death guard, the exhaustion
   record is skipped by the upward rule, and the child is spawned (§14.29);
+- a rejected `submit_turn_result` does not terminate the turn: the agent
+  sees the per-entry reasons, corrects, and resubmits; the third submit
+  terminates regardless and merges what is valid (F10, §14.30);
+- a turn ending without `submit_turn_result` on a healthy harness gets
+  exactly one nudge prompt before the parse failure is declared (F10,
+  §14.31);
+- a timed-out attempt continues in the SAME harness (no `-r1` session),
+  with `compact()` attempted and the resume prompt scoping the retry to
+  half the budget (F10, §14.32);
+- `consecutiveFailures` increments on failure outcomes and resets on a
+  records outcome; at the cap the agent is excluded from `wakeTarget`,
+  wakes for it are refused with `circuit open`, and a later success
+  restores wake eligibility (F10, §14.33);
+- every tree-agent turn template carries the agent's step string verbatim
+  for `parentStep` (F10, §13.5);
 - run files confined to the workspace run directory.
 
 ### Verification commands
@@ -1927,30 +2042,85 @@ attack image rebuilt with `wsrx` on PATH.
 
 Exit: the §16 F9 criteria.
 
-### 19.14 Dependencies and Parallelization
+### 19.14 Phase F10: Turn Robustness — Self-Healing Turns and the Retry Circuit Breaker (2–3 days)
+
+**Status: completed (2026-08-04).** Spec: §14.30–33, §13.5 (contract revisions), §5.5 /
+§14.14 (revised retry semantics). Design drivers are the three
+model-layer failure modes from the `run-20260804-115858-0684` autopsy
+(§16 F10): missing submits, timeout amnesia, silent rejections.
+
+1. `src/ctf/agent-runner.ts` — the `submit_turn_result` `tool_result`
+   hook gains per-turn validation (a `validateSubmission` closure stored
+   on the handle): clean submit → capture + terminate as today; any
+   rejection → return a `{ content, isError: true }` patch with the
+   per-entry reasons and leave the turn open (≤ 3 submits per turn,
+   counted on the handle; the third terminates regardless). `runTurn`
+   gains the missing-submit nudge: stopReason endTurn with no capture →
+   one nudge prompt on the same harness, then the §14.14 path.
+   `runAgentTurn` replaces the fresh-harness retry with salvage
+   continuation: best-effort `compact()` (errors swallowed) + resume
+   prompt (continue, half scope, submit early) on the same harness;
+   fresh harness only on the next turn after a final failure.
+2. `src/ctf/engine.ts` — `executeTurn` injects the `validateSubmission`
+   closure (tree/author/lineage/now bound, delegating to the pure
+   `normalizeTurnOutput`); `applyOutcome` keeps `consecutiveFailures`
+   (increment on failure outcomes, reset on records); rejection entries
+   are emitted as events for the console.
+3. `src/ctf/tree/types.ts` — `TreeAgent.consecutiveFailures`;
+   `Budgets.maxConsecutiveAgentFailures` (default 3);
+   `src/ctf/blackboard.ts` defaults the counter on load for old runs;
+   `src/ctf/config.ts` + web settings schema expose the new budget.
+4. `src/ctf/tree/projection.ts` — `wakeTarget` excludes circuit-open
+   agents; the patrol wake path refuses them with a `circuit open` log;
+   the main-agent digest lists them separately as blocked.
+5. `src/ctf/prompts.ts` — every turn template adds the verbatim step
+   string for `parentStep`; the system prompt states the resubmit-aware
+   submit semantics and the turn-time discipline (chunk long work, submit
+   partial results early).
+6. Tests — rejection feedback with correction and the 3-submit cap; the
+   nudge path (healed once, then parse failure); salvage continuation
+   (same harness, no `-r1` session, compact attempted, resume prompt
+   contents); circuit-breaker exclusion/refusal/reset; the verbatim step
+   string in turn prompts.
+7. Docs — §14.14/§5.5 marked revised; this section and the §16 F10 entry
+   flipped to completed; manuals gain the new budget and the
+   troubleshooting notes (EN + zh-CN).
+
+Exit: the §16 F10 criteria — new tests green, full suite/tsgo/biome
+clean, binary and image rebuilt, and the live comparison showing no
+uncorrected rejections, materially fewer parse failures, salvage
+continuation after timeouts, and `circuit open` instead of an endless
+wake loop.
+
+### 19.15 Dependencies and Parallelization
 
 ```text
 P0.1 ──────────────► F3
 P0.2 ──────────────► F2
 P0.3 ──────────────► F2, F3
 F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6 ──► F7 ──► F8
-                                             F9 ────────┘ (independent)
+                                             F9 ────────┤ (independent)
+                                             F10 ───────┘ (turn layer)
 ```
 
 Solo order is P0 → F0 → … → F8; F9 is independent of F8 and was pulled
 forward on demand (it touches only `tunnel.ts`, `run.ts`, and the attack
-image). With two hands: F1 (pure algebra) can run in parallel with F0+F2;
-the F5 residue strip can start any time after F3 is green, on a separate
-branch; F6's UI shell can start once F4's event shapes stabilize. F7
-builds directly on F6's web layer and does not parallelize with it. F8
-follows F7 (its steering path reuses the web console input and the §14.17
-ask channel); its `wall.ts` half is pure algebra and can start any time
-after F3.
+image); F10 is independent of both and touches only the turn layer
+(`agent-runner.ts`, `prompts.ts`, and the failure accounting in
+`engine.ts`). With two hands: F1 (pure algebra) can run in parallel with
+F0+F2; the F5 residue strip can start any time after F3 is green, on a
+separate branch; F6's UI shell can start once F4's event shapes
+stabilize. F7 builds directly on F6's web layer and does not parallelize
+with it. F8 follows F7 (its steering path reuses the web console input
+and the §14.17 ask channel); its `wall.ts` half is pure algebra and can
+start any time after F3. F8 and F10 both touch `engine.ts` but disjoint
+regions (patrol/scheduling vs turn outcome handling) and can proceed in
+either order.
 
 Rough solo total: **4–6 weeks** at the estimates above, dominated by F3
-(F1–F7 and F9 are complete; F8 adds 2–3 days).
+(F1–F7, F9, and F10 are complete; F8 adds 2–3 days).
 
-### 19.15 Risk Register
+### 19.16 Risk Register
 
 | Risk                                    | Early mitigation                                          |
 | --------------------------------------- | --------------------------------------------------------- |
@@ -1969,6 +2139,8 @@ Rough solo total: **4–6 weeks** at the estimates above, dominated by F3
 | Direction records pollute the evidence chain | evidence-neutral kind — never satisfies claims/flag proofs; capped and labeled in projections (§4.3.5, §14.27) |
 | Tunneled (wss) run widens scope to all of loopback | host-granular enforcement documented (§14.28); run inside the dedicated attack container |
 | wsrx child dies mid-run, target silently vanishes | connection-reset observations surface in evidence; original URL stays in scope constraints; child on the run's abort tree (§14.28) |
+| Salvage continuation balloons the session context | `compact()` before every resume prompt; cross-turn restarts stay fresh (§14.32) |
+| Rejection feedback ignored, model resubmits forever | 3-submit cap per turn, then terminate and partial-merge (§14.30) |
 
 ## 20. V2 Candidates
 

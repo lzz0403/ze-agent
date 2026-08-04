@@ -26,6 +26,7 @@ describe("terminal unresolved report (§8/F5)", () => {
 							children: [],
 							refills: 0,
 							respawns: 2,
+							consecutiveFailures: 3,
 							state: "failed",
 							lastTurnAt: 1,
 						},

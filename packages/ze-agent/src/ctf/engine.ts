@@ -27,7 +27,7 @@
  * the user. `revive` is the §5.6 user-revival entry.
  */
 
-import type { AgentRunner, TurnOutcome } from "./agent-runner.ts";
+import type { AgentRunner, TurnOutcome, ValidateSubmission } from "./agent-runner.ts";
 import type { BlackboardStore } from "./blackboard.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { forestDigest, type MainAgent, type PatrolDecision, selectSeeds } from "./main-agent.ts";
@@ -37,7 +37,7 @@ import { childrenDead, ideaDead, killIdea, ownerOfIdea, reviveIdea } from "./tre
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { verifiedRemoteFlag } from "./tree/flag.ts";
 import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
-import { mergeRecords } from "./tree/merge.ts";
+import { mergeRecords, validateRecord } from "./tree/merge.ts";
 import { projectionFor } from "./tree/projection.ts";
 import type { BlackboardRecord, Budgets, Forest, IdeaPayload, SeedProposal, Tree, TreeAgent } from "./tree/types.ts";
 import { DEFAULT_PROJECTION_CAPS } from "./tree/types.ts";
@@ -81,6 +81,7 @@ export interface EngineEvent {
 		| "patrol"
 		| "revive"
 		| "turn"
+		| "rejection"
 		| "refill"
 		| "flag"
 		| "finish"
@@ -198,6 +199,7 @@ export class Engine {
 				children: [],
 				refills: 0,
 				respawns: 0,
+				consecutiveFailures: 0,
 				state: "waiting",
 				lastTurnAt: this.now(),
 			};
@@ -461,6 +463,10 @@ export class Engine {
 				this.emit("wake", `wake skipped: ${agentID} is currently running (§7)`);
 				continue;
 			}
+			if (agent.consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+				this.emit("wake", `wake skipped: ${agentID} circuit open after ${agent.consecutiveFailures} failures`);
+				continue;
+			}
 			this.emit("wake", `waking ${agentID}`);
 			this.schedule(tree.root, agentID, "wake");
 		}
@@ -578,6 +584,11 @@ export class Engine {
 		const agent = tree?.agents[agentID];
 		if (!tree || !agent) return { ok: false, error: `unknown agent "${agentID}"` };
 		if (tree.dead || agent.state === "dead") return { ok: false, error: `${agentID} is dead` };
+		if (agent.consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+			const error = `${agentID} circuit open after ${agent.consecutiveFailures} consecutive failures`;
+			this.emit("wake", `manual wake refused: ${error}`);
+			return { ok: false, error };
+		}
 		if (this.running.has(agentID)) return { ok: false, error: `${agentID} is currently running` };
 		this.schedule(tree.root, agentID, "wake", "Manual wake requested from the web control plane.");
 		this.emit("wake", `manually waking ${agentID}`);
@@ -635,7 +646,37 @@ export class Engine {
 		await this.apply(async () => {
 			await this.updateAgent(turn.tree, turn.agentID, { state: "active", lastTurnAt: this.now() });
 		});
-		const { outcome, respawns } = await this.deps.runner.runAgentTurn(agent, promptText);
+		const validateSubmission: ValidateSubmission = (details) => {
+			const currentTree = this.forest.trees[turn.tree] ?? tree;
+			const normalized = normalizeTurnOutput(details, {
+				tree: currentTree,
+				author: agent.id,
+				lineage: agent.lineage,
+				now: this.now(),
+			});
+			const rejections = normalized.rejected.map((entry) => `${entry.collection}[${entry.index}]: ${entry.reason}`);
+			if (!normalized.ok) rejections.unshift(normalized.reason);
+			const batchFingerprints = new Set<string>();
+			for (const record of normalized.records) {
+				if (record.kind === "exhaustion") continue;
+				const problem = validateRecord(currentTree, record, batchFingerprints);
+				if (problem) {
+					rejections.push(`${record.kind} ${record.id}: ${problem}`);
+					continue;
+				}
+				if (record.kind === "idea") {
+					const fingerprint = String(record.payload.fingerprint ?? "");
+					if (fingerprint) batchFingerprints.add(fingerprint);
+				}
+			}
+			return { rejections };
+		};
+		const { outcome, respawns } = await this.deps.runner.runAgentTurn(
+			agent,
+			promptText,
+			undefined,
+			validateSubmission,
+		);
 		await this.apply(() => this.applyOutcome(turn, agent.id, outcome, respawns));
 	}
 
@@ -682,12 +723,20 @@ export class Engine {
 			// §14.14 final state: the idea stays alive but blocked; the agent is
 			// marked failed and surfaces in the patrol digest (F4). Failure is
 			// not exhaustion (§5.5) — no status flip.
+			const consecutiveFailures = agent.consecutiveFailures + 1;
 			await this.updateAgent(turn.tree, agentID, {
 				state: "failed",
 				respawns: agent.respawns + respawns,
+				consecutiveFailures,
 				lastTurnAt: this.now(),
 			});
+			if (consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+				this.emit("wake", `${agentID} circuit open after ${consecutiveFailures} consecutive failures`);
+			}
 			return;
+		}
+		for (const rejection of outcome.rejections) {
+			this.emit("rejection", `${agentID}: ${rejection}`);
 		}
 
 		const normalized = normalizeTurnOutput(outcome.details, {
@@ -696,17 +745,24 @@ export class Engine {
 			lineage: agent.lineage,
 			now: this.now(),
 		});
-		if (!normalized.ok) {
+		if (!normalized.ok && normalized.records.length === 0) {
+			const consecutiveFailures = agent.consecutiveFailures + 1;
 			await this.updateAgent(turn.tree, agentID, {
 				state: "failed",
 				respawns: agent.respawns + respawns,
+				consecutiveFailures,
 				lastTurnAt: this.now(),
 			});
+			if (consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+				this.emit("wake", `${agentID} circuit open after ${consecutiveFailures} consecutive failures`);
+			}
 			return;
 		}
+		const action = normalized.ok ? normalized.action : "executed";
+		const records = normalized.records;
 
 		let next = tree;
-		if (normalized.action === "exhausted") {
+		if (action === "exhausted") {
 			// §5.1: a valid exhaustion report doubles as a "no new idea" answer —
 			// flip the reporter's idea FIRST (childrenDead is the guard), so the
 			// upward report then merges legally (§5.3). The guard must also see
@@ -717,8 +773,8 @@ export class Engine {
 			// exhaustion record is skipped at merge by the §5.3 upward rule and
 			// the new child is spawned instead.
 			const ownIdea = agent.ideaRecord;
-			const exhaustion = normalized.records.find((record) => record.kind === "exhaustion");
-			const proposesLiveChild = normalized.records.some(
+			const exhaustion = records.find((record) => record.kind === "exhaustion");
+			const proposesLiveChild = records.some(
 				(record) => record.kind === "idea" && record.author === agentID && ideaOf(record)?.status === "alive",
 			);
 			if (!proposesLiveChild && !ideaDead(next, ownIdea) && childrenDead(next, ownIdea) && exhaustion) {
@@ -728,7 +784,7 @@ export class Engine {
 		}
 
 		const before = next;
-		next = mergeRecords(next, normalized.records);
+		next = mergeRecords(next, records);
 
 		// spawn children for accepted new ideas (§14.7 admission control)
 		const spawned: string[] = [];
@@ -751,6 +807,7 @@ export class Engine {
 				children: [],
 				refills: 0,
 				respawns: 0,
+				consecutiveFailures: 0,
 				state: "waiting",
 				lastTurnAt: this.now(),
 			};
@@ -790,13 +847,17 @@ export class Engine {
 					...next.agents[agentID],
 					state: ideaDead(next, agent.ideaRecord) ? "dead" : "waiting",
 					respawns: agent.respawns + respawns,
+					consecutiveFailures: 0,
 					lastTurnAt: this.now(),
 				},
 			},
 		};
 		this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
 		await this.persist(next);
-		this.emit("turn", `${agentID} merged ${normalized.records.length} records (${normalized.action})`);
+		this.emit(
+			"turn",
+			`${agentID} merged ${records.length} records (${normalized.ok ? action : `${action}, valid partial after submit cap`})`,
+		);
 
 		// schedule spawns only now: the child agents must be visible in
 		// this.forest before their turns execute (schedule → pump runs eagerly)

@@ -122,7 +122,8 @@ CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
 | `maxRefillsPerIdea` | 2 | 每个 idea 的 refill 提问上限,到顶强制判死。 |
 | `maxConcurrentAgents` | 3 | 单 run 内并发的 agent 轮次。 |
 | `agentTurnTimeoutSec` | 600 | 单轮超时;超时按执行失败处理。 |
-| `maxAgentRespawns` | 2 | 基础设施失败时的 harness 重开次数。 |
+| `maxAgentRespawns` | 2 | 超时/供应商失败后,在同一会话内续跑的次数。 |
+| `maxConsecutiveAgentFailures` | 3 | 连续失败达到此值后打开唤醒熔断。 |
 | `patrolIntervalSec` | 120 | main agent 巡逻周期。 |
 
 CLI 覆盖:`--budget maxTrees=2 --budget maxTotalNodes=12`(可重复)。
@@ -408,7 +409,11 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 
 **run 闲着没有新记录** —— 停滞的链会被巡逻自动唤醒(最多等一个 `patrolIntervalSec`)。也可以手动唤醒指定 agent:控制台输入 `wake t1/a2`,或用唤醒表单。
 
-**日志里出现 `parse failure` / respawn** —— 某轮没有用 `submit_turn_result` 收尾;引擎会用新 harness 重试(`maxAgentRespawns` 次)。反复失败会把该 idea 标记为**存活但受阻**(digest 高亮)——唤醒它,或带新方向 revive 它的某个祖先。
+**日志里出现 `parse failure` / salvage retry** —— 某轮没有用 `submit_turn_result` 收尾时,引擎会先在同一会话追加一次提醒。超时/供应商错误会先尽力压缩上下文,再在同一 harness 中续跑(`maxAgentRespawns` 次),保留已做工作;只有最终失败后的下一轮才创建新会话。
+
+**wake 返回 `circuit open`** —— 该 agent 的连续失败次数已达到 `maxConsecutiveAgentFailures`(默认 3)。idea 仍是**存活但受阻**,但巡逻不会再推荐或唤醒它。应改种新树或带新方向 revive 死 idea;之后成功一轮会把失败计数清零。
+
+**`submit_turn_result` 返回被拒条目** —— 按 collection/index 的原因修正,并在同一轮重新提交。第三次提交会强制结束,但最后 payload 中合法的条目仍会保留。
 
 **4317 端口被占** —— 另一个 ze-agent 实例占着 web 端口;改 `webPort`。
 
