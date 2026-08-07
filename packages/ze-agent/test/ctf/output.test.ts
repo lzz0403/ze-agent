@@ -89,12 +89,12 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		expect(result.records[0].payload).toMatchObject({ blockedAt: "WAF", missing: "transport evasion" });
 	});
 
-	it("flag action builds the flag record plus the matching remote observation (§6)", () => {
+	it("flag action builds the flag record plus its matching observation (§6)", () => {
 		const result = normalizeTurnOutput(
 			{
 				action: "flag",
-				remoteExploit: {
-					status: "verified",
+				solutionProof: {
+					source: "remote",
 					target: "https://target.htb",
 					command: "curl https://target.htb/admin",
 					candidateFlag: "flag{real}",
@@ -110,7 +110,27 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		expect(observation.payload).toMatchObject({ source: "remote", summary: "server answered flag{real}" });
 		expect(flag.kind).toBe("flag");
 		expect(flag.refs).toEqual([observation.id]);
-		expect(flag.payload).toMatchObject({ status: "verified", candidateFlag: "flag{real}" });
+		expect(flag.payload).toMatchObject({ status: "verified", source: "remote", candidateFlag: "flag{real}" });
+	});
+
+	it("accepts a local solution proof without a target", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "flag",
+				solutionProof: {
+					source: "local",
+					command: "./solve.py output.txt",
+					candidateFlag: "flag{offline-real}",
+					observation: "solver printed flag{offline-real}",
+				},
+			},
+			ctx(),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.records[0].payload).toMatchObject({ source: "local" });
+		expect(result.records[1].payload).toMatchObject({ source: "local", candidateFlag: "flag{offline-real}" });
+		expect(result.records[1].payload).not.toHaveProperty("target");
 	});
 
 	it("isSchemaValid agrees with the TypeBox contract", () => {

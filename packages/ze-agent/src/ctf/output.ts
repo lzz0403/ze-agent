@@ -14,7 +14,7 @@
  *  - "executed":   nothing mandatory (observations/claims may be empty)
  *  - "decomposed": at least one valid idea
  *  - "exhausted":  a valid four-field exhaustion payload (§5.1)
- *  - "flag":       a valid remoteExploit payload (§6)
+ *  - "flag":       a valid solutionProof payload (§6)
  *
  * merge.ts re-validates everything against the tree (lineage, forward-only,
  * dedup) — this module's job is shape, not protocol.
@@ -67,9 +67,9 @@ export const ExhaustionInputSchema = Type.Object({
 	tried: Type.Array(Type.Object({ idea: Type.String(), result: Type.String() })),
 });
 
-export const RemoteExploitInputSchema = Type.Object({
-	status: Type.Union([Type.Literal("verified"), Type.Literal("local-only"), Type.Literal("failed")]),
-	target: Type.String(),
+export const SolutionProofInputSchema = Type.Object({
+	source: Type.Union([Type.Literal("remote"), Type.Literal("local")]),
+	target: Type.Optional(Type.String()),
 	command: Type.String(),
 	candidateFlag: Type.String(),
 	observation: Type.String(),
@@ -81,7 +81,7 @@ export const SubmitTurnResultSchema = Type.Object({
 	claims: Type.Optional(Type.Array(ClaimInputSchema)),
 	ideas: Type.Optional(Type.Array(IdeaInputSchema)),
 	exhaustion: Type.Optional(ExhaustionInputSchema),
-	remoteExploit: Type.Optional(RemoteExploitInputSchema),
+	solutionProof: Type.Optional(SolutionProofInputSchema),
 });
 
 export type TurnAction = Static<typeof TurnActionSchema>;
@@ -92,7 +92,7 @@ export type SubmitTurnResultInput = Static<typeof SubmitTurnResultSchema>;
 // ---------------------------------------------------------------------------
 
 export interface RejectedEntry {
-	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "remoteExploit";
+	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "solutionProof";
 	readonly index: number;
 	readonly reason: string;
 }
@@ -311,39 +311,39 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 		}
 	}
 
-	// -- remoteExploit (§6) ----------------------------------------------------
-	let exploitValid = false;
-	if (input.remoteExploit !== undefined) {
-		const rx = input.remoteExploit as Record<string, unknown>;
+	// -- solutionProof (§6) ----------------------------------------------------
+	let proofValid = false;
+	if (input.solutionProof !== undefined) {
+		const proof = input.solutionProof as Record<string, unknown>;
 		const okShape =
-			typeof input.remoteExploit === "object" &&
-			input.remoteExploit !== null &&
-			["verified", "local-only", "failed"].includes(rx.status as string) &&
-			nonEmpty(rx.target) &&
-			nonEmpty(rx.command) &&
-			nonEmpty(rx.candidateFlag) &&
-			nonEmpty(rx.observation);
+			typeof input.solutionProof === "object" &&
+			input.solutionProof !== null &&
+			(proof.source === "remote" || proof.source === "local") &&
+			(proof.source !== "remote" || nonEmpty(proof.target)) &&
+			nonEmpty(proof.command) &&
+			nonEmpty(proof.candidateFlag) &&
+			nonEmpty(proof.observation);
 		if (!okShape) {
-			rejected.push({ collection: "remoteExploit", index: 0, reason: "remoteExploit missing proof fields (§6)" });
+			rejected.push({ collection: "solutionProof", index: 0, reason: "solutionProof missing proof fields (§6)" });
 		} else {
-			exploitValid = true;
-			// §6: the flag record plus the matching remote observation carrying the
-			// same flag; the flag record references it for verifiedRemoteFlag.
+			proofValid = true;
+			// The flag record references a matching local or remote observation.
 			const observation = makeRecord("observation", {
-				summary: rx.observation,
-				source: "remote",
-				target: rx.target,
+				summary: proof.observation,
+				source: proof.source,
+				...(nonEmpty(proof.target) ? { target: proof.target } : {}),
 			});
 			records.push(observation);
 			records.push(
 				makeRecord(
 					"flag",
 					{
-						status: rx.status,
-						target: rx.target,
-						command: rx.command,
-						candidateFlag: rx.candidateFlag,
-						observation: rx.observation,
+						status: "verified",
+						source: proof.source,
+						...(nonEmpty(proof.target) ? { target: proof.target } : {}),
+						command: proof.command,
+						candidateFlag: proof.candidateFlag,
+						observation: proof.observation,
 					},
 					[observation.id],
 				),
@@ -364,10 +364,10 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 			records,
 		};
 	}
-	if (action === "flag" && !exploitValid) {
+	if (action === "flag" && !proofValid) {
 		return {
 			ok: false,
-			reason: 'action "flag" without a valid remoteExploit payload (§6)',
+			reason: 'action "flag" without a valid solutionProof payload (§6)',
 			rejected,
 			action,
 			records,

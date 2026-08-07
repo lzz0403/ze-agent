@@ -67,7 +67,7 @@ export function createSubmitTurnResultTool(): CtfTool<typeof SubmitTurnResultSch
 		description:
 			"End the turn by submitting its structured result. Call exactly once per turn, after all work is done. " +
 			"action=executed (observations/claims), decomposed (forward-only next-step ideas), " +
-			"exhausted (four-field report), flag (remoteExploit proof).",
+			"exhausted (four-field report), flag (solutionProof with local or remote evidence).",
 		parameters: SubmitTurnResultSchema,
 		execute: async (_toolCallId, params) => ({
 			content: [{ type: "text" as const, text: "turn result recorded" }],
@@ -158,7 +158,7 @@ function ipv4ToInt(ip: string): number | undefined {
 
 /** Compile the confirmed scope into host/CIDR matchers (target included). */
 export function scopeMatchers(scope: ConfirmedScope): ScopeMatcher[] {
-	const entries = [scope.target, ...scope.allowed];
+	const entries = [...(scope.target !== undefined ? [scope.target] : []), ...scope.allowed];
 	const matchers: ScopeMatcher[] = [];
 	for (const raw of entries) {
 		const entry = raw.trim().toLowerCase().replace(/\.$/, "");
@@ -282,13 +282,25 @@ export function extractHosts(command: string): string[] {
 	return [...hosts];
 }
 
+function commandName(command: string): string {
+	return (command.trim().split(/\s+/, 1)[0] ?? "").replace(/^.*\//, "").toLowerCase();
+}
+
 /** Out-of-scope block reason, or undefined when every host is in scope. */
 export function scopeViolation(command: string, scope: ConfirmedScope): string | undefined {
+	if (scope.target === undefined) {
+		if (NETWORK_TOOLS.has(commandName(command)) || extractHosts(command).length > 0) {
+			return "network access denied — this local/offline challenge has no authorized target (§17)";
+		}
+		return undefined;
+	}
 	const matchers = scopeMatchers(scope);
-	if (matchers.length === 0) return undefined;
 	for (const host of extractHosts(command)) {
 		if (!hostAllowed(host, matchers)) {
-			return `out-of-scope host "${host}" — the confirmed scope only covers ${[scope.target, ...scope.allowed].join(", ")} (§17)`;
+			return `out-of-scope host "${host}" — the confirmed scope only covers ${[
+				...(scope.target !== undefined ? [scope.target] : []),
+				...scope.allowed,
+			].join(", ")} (§17)`;
 		}
 	}
 	return undefined;

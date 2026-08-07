@@ -31,6 +31,8 @@ import {
 } from "./fakes.ts";
 
 const SCOPE: ConfirmedScope = {
+	category: "web",
+	description: "Probe the authorized web target",
 	target: "https://target.htb",
 	allowed: ["10.10.10.0/24", "extra.htb"],
 	constraints: [],
@@ -216,6 +218,21 @@ describe("policy hooks (§13.6, §14.4)", () => {
 });
 
 describe("scope parsing", () => {
+	it("denies networking but permits local analysis when no target is authorized", () => {
+		const local: ConfirmedScope = {
+			category: "re",
+			description: "Reverse the local chall binary",
+			allowed: ["example.com"],
+			constraints: [],
+		};
+		expect(scopeViolation("file ./chall", local)).toBeUndefined();
+		expect(scopeViolation("strings ./chall", local)).toBeUndefined();
+		expect(scopeViolation("curl https://example.com", local)).toContain("network access denied");
+		expect(createPolicyHook(local)({ toolName: "bash", input: { command: "nmap 127.0.0.1" } })).toMatchObject({
+			block: true,
+		});
+	});
+
 	it("extracts URL hosts, IPv4 literals, and bare domains for network tools", () => {
 		expect(extractHosts("curl -s https://user:pw@target.htb:8080/x")).toContain("target.htb");
 		expect(extractHosts("nmap -sV 10.0.0.1 10.0.0.2")).toEqual(["10.0.0.1", "10.0.0.2"]);

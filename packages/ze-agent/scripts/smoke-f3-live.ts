@@ -78,7 +78,13 @@ function makeModels(): { models: ReturnType<typeof createModels>; model: Model<"
 async function main(): Promise<void> {
 	const nonce = `f3-smoke-${Math.random().toString(36).slice(2, 10)}`;
 	const worktree = await mkdtemp(join(tmpdir(), "ze-f3-live-"));
-	const scope: ConfirmedScope = { target: "https://example.com", allowed: [], constraints: [] };
+	const scope: ConfirmedScope = {
+		category: "web",
+		description: "Verify the live tree-agent execution path",
+		target: "https://example.com",
+		allowed: [],
+		constraints: [],
+	};
 	const budgets = { ...DEFAULT_BUDGETS, agentTurnTimeoutSec: 180, maxAgentRespawns: 1 };
 
 	const store = await BlackboardStore.createRun(worktree, "run-live-smoke", budgets);

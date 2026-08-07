@@ -361,7 +361,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	// the forest attacks the loopback endpoint, the remote URL stays visible
 	// as a scope constraint, and the tunnel dies with the run's abort tree.
 	let effectiveScope = scope;
-	if (isWebSocketTarget(scope.target)) {
+	if (scope.target !== undefined && isWebSocketTarget(scope.target)) {
 		let tunnel: TunnelHandle;
 		try {
 			tunnel = await startWsrxTunnel(scope.target, { signal: ctl.signal });
@@ -429,7 +429,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		});
 		print(`terminal verdict: ${terminal.verification.verdict}; writeup: ${terminal.writeupPath}`);
 		const finalResult: EngineResult =
-			terminal.verification.verdict === "remote-verified"
+			terminal.verification.verdict !== "unresolved"
 				? result
 				: { trees: result.trees, end: result.end === "flag" ? "finished" : result.end };
 		print(renderResult(finalResult, run.runDir));

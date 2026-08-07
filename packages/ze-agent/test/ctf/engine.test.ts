@@ -23,7 +23,13 @@ import {
 	submit,
 } from "./fakes.ts";
 
-const SCOPE: ConfirmedScope = { target: "https://target.htb", allowed: [], constraints: [] };
+const SCOPE: ConfirmedScope = {
+	category: "web",
+	description: "Probe the login parameter surface",
+	target: "https://target.htb",
+	allowed: [],
+	constraints: [],
+};
 const SEED = { title: "Probe the login parameter surface", prompt: "enumerate the login endpoint" };
 
 let worktree: string;
@@ -273,8 +279,8 @@ describe("flag race (§6, §14.9)", () => {
 				"t1/a0": [
 					submit({
 						action: "flag",
-						remoteExploit: {
-							status: "verified",
+						solutionProof: {
+							source: "remote",
 							target: "https://target.htb",
 							command: "curl https://target.htb/admin",
 							candidateFlag: "flag{real-flag-123}",
@@ -301,8 +307,8 @@ describe("flag race (§6, §14.9)", () => {
 			"t1/a0": [
 				submit({
 					action: "flag",
-					remoteExploit: {
-						status: "verified",
+					solutionProof: {
+						source: "remote",
 						target: "https://target.htb",
 						command: "cat flag.txt",
 						candidateFlag: "flag{test}",

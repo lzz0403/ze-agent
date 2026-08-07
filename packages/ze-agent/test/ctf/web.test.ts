@@ -59,7 +59,13 @@ describe("F6 web control plane", () => {
 		const abort = new AbortController();
 		controlPlane.registerRun({
 			run: fixture.store.run,
-			scope: { target: "ctf.test", allowed: [], constraints: [] },
+			scope: {
+				category: "web",
+				description: "Test the active web controller",
+				target: "ctf.test",
+				allowed: [],
+				constraints: [],
+			},
 			store: fixture.store,
 			engine: {
 				get state() {

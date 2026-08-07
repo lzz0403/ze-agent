@@ -43,6 +43,8 @@ function scriptedIo(answers: string[]): IntakeIo & { output: string } {
 function baseOptions(overrides: Partial<IntakeOptions> = {}): IntakeOptions {
 	return {
 		worktree,
+		category: "web",
+		description: "Test the authorized challenge",
 		skillsDir,
 		includeUserConfig: false,
 		now: () => new Date(2026, 7, 2, 10, 12, 12),
@@ -58,7 +60,13 @@ describe("runIntake state machine (§16/F2)", () => {
 
 		expect(result.outcome).toBe("run");
 		expect(result.run!.runID).toBe("run-20260802-101212-abcd");
-		expect(result.scope).toEqual({ target: "https://target.htb", allowed: [], constraints: [] });
+		expect(result.scope).toEqual({
+			category: "web",
+			description: "Test the authorized challenge",
+			target: "https://target.htb",
+			allowed: [],
+			constraints: [],
+		});
 
 		// exit criterion: confirming a scope creates the zero-tree forest on disk
 		const forestPath = join(worktree, ".ctf", "run-20260802-101212-abcd", "forest.json");
@@ -76,12 +84,24 @@ describe("runIntake state machine (§16/F2)", () => {
 	});
 
 	it("confirm(no) loops back to collect; a re-entered scope runs", async () => {
-		const io = scriptedIo(["", "", "no", "https://other.htb", "extra.htb, 10.10.10.0/24", "no ddos", "yes"]);
+		const io = scriptedIo([
+			"",
+			"",
+			"no",
+			"web",
+			"Re-entered challenge description",
+			"https://other.htb",
+			"extra.htb, 10.10.10.0/24",
+			"no ddos",
+			"yes",
+		]);
 		const result = await runIntake(io, baseOptions({ target: "https://target.htb" }));
 
 		expect(io.output).toContain("back to collect");
 		expect(result.outcome).toBe("run");
 		expect(result.scope).toEqual({
+			category: "web",
+			description: "Re-entered challenge description",
 			target: "https://other.htb",
 			allowed: ["extra.htb", "10.10.10.0/24"],
 			constraints: ["no ddos"],
@@ -105,11 +125,29 @@ describe("runIntake state machine (§16/F2)", () => {
 		expect(result.reason).toContain("target");
 	});
 
-	it("an empty target answer is re-asked until non-empty", async () => {
-		const io = scriptedIo(["", "  ", "https://target.htb", "", "", "yes"]);
+	it("an empty target creates a local/offline challenge", async () => {
+		const io = scriptedIo(["", "", "yes"]);
 		const result = await runIntake(io, baseOptions());
 		expect(result.outcome).toBe("run");
-		expect(result.scope!.target).toBe("https://target.htb");
+		expect(result.scope!.target).toBeUndefined();
+		expect(result.scope!.category).toBe("web");
+		expect(io.output).toContain("network disabled");
+	});
+
+	it("treats a blank CLI description as missing and trims supplied values", async () => {
+		const io = scriptedIo(["Analyze the local binary", "", "", "yes"]);
+		const result = await runIntake(io, baseOptions({ description: "   ", target: "  " }));
+		expect(result.scope).toMatchObject({ description: "Analyze the local binary" });
+		expect(result.scope).not.toHaveProperty("target");
+	});
+
+	it("does not authorize scope-file hosts when the target is empty", async () => {
+		const scopeFile = join(worktree, "local-scope.json");
+		await writeFile(scopeFile, JSON.stringify({ scope: ["example.com"] }), "utf8");
+		const io = scriptedIo(["", "", "yes"]);
+		const result = await runIntake(io, baseOptions({ scopeFile }));
+		expect(result.scope!.allowed).toEqual([]);
+		expect(io.output).toContain("network access remains disabled");
 	});
 
 	it("--scope-file pre-seeds target, scope entries and constraints (no re-ask when given)", async () => {
@@ -129,6 +167,8 @@ describe("runIntake state machine (§16/F2)", () => {
 
 		expect(result.outcome).toBe("run");
 		expect(result.scope).toEqual({
+			category: "web",
+			description: "Test the authorized challenge",
 			target: "https://file.htb",
 			allowed: ["file.htb", "10.0.0.0/8"],
 			constraints: ["no brute force on /login"],

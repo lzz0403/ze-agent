@@ -1,6 +1,6 @@
 /**
  * launch.js — the §13.9 launch wizard. The validated form IS the intake:
- * target/scope/constraints + budget & role-model overrides → POST /api/runs.
+ * category/description/optional target/scope/constraints + overrides → POST /api/runs.
  * Shows the live run-slot usage so the cap is visible before submission.
  */
 
@@ -15,7 +15,18 @@ export async function mount(el) {
 	const problems = h("div", { class: "problems-slot" });
 	const slotsNote = h("div", { class: "slots-note" });
 
-	const target = h("input", { name: "target", required: true, placeholder: "例如 http://localhost:3000 或 challenge 名称", autocomplete: "off" });
+	const category = h(
+		"select",
+		{ name: "category", required: true },
+		...["web", "pwn", "re", "crypto", "misc"].map((value) => h("option", { value }, value)),
+	);
+	const description = h("textarea", {
+		name: "description",
+		required: true,
+		rows: "6",
+		placeholder: "题目描述、附件路径、Flag 格式及已知条件",
+	});
+	const target = h("input", { name: "target", placeholder: "可选，例如 http://localhost:3000 或 tcp://host:port", autocomplete: "off" });
 	const scope = h("input", { name: "scope", placeholder: "api.example.com, static.example.com", autocomplete: "off" });
 	const constraints = h("input", { name: "constraints", placeholder: "仅被动扫描, 禁止暴力破解", autocomplete: "off" });
 
@@ -32,7 +43,9 @@ export async function mount(el) {
 		"form",
 		{ class: "card form" },
 		h("h3", {}, "启动向导"),
-		field("Target（必填）", target, "目标必须是已授权靶标。"),
+		field("方向（必填）", category),
+		field("描述（必填）", description, "Main Agent 将先据此读取文件并执行初步侦查。"),
+		field("Target（可空）", target, "填写时必须是已授权靶标；留空表示本地题目。"),
 		field("Scope（逗号分隔，可空）", scope),
 		field("Constraints（逗号分隔，可空）", constraints),
 		sectionTitle("Budget overrides", h("span", { class: "muted small" }, "留空 = 不覆盖")),
@@ -95,7 +108,8 @@ export async function mount(el) {
 	form.addEventListener("submit", async (event) => {
 		event.preventDefault();
 		const list = (input) => input.value.split(",").map((item) => item.trim()).filter(Boolean);
-		const body = { target: target.value.trim() };
+		const body = { category: category.value, description: description.value.trim() };
+		if (target.value.trim()) body.target = target.value.trim();
 		if (list(scope).length) body.scope = list(scope);
 		if (list(constraints).length) body.constraints = list(constraints);
 		const budgets = {};

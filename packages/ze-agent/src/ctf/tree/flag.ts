@@ -1,11 +1,9 @@
 /**
- * flag.ts — the remote-flag proof standard (§6).
+ * flag.ts — the local/remote flag proof standard (§6).
  *
- * A flag is only accepted as `verifiedRemoteFlag`: a verified remote exploit
- * record, a non-placeholder candidate flag, the remote target, the executed
- * command, and a matching `remote` observation containing the same flag, with
- * top-level and nested flags in agreement. Local placeholder flags stay in
- * local-lab records and never qualify.
+ * A flag is accepted only when its proof source matches the challenge mode,
+ * the candidate is not a placeholder, and its referenced observation carries
+ * the same flag.
  */
 
 import type { BlackboardRecord } from "./types.ts";
@@ -54,17 +52,19 @@ function isNonEmptyString(value: unknown): value is string {
  * (status/target/command/candidateFlag[/observation]); `observation` is the
  * matching observation record carrying the same flag in remote output.
  */
-export function verifiedRemoteFlag(
+export function verifiedFlagProof(
 	payload: Record<string, unknown>,
 	observation: BlackboardRecord | undefined,
+	expectedSource: "local" | "remote",
 ): boolean {
 	if (payload.status !== "verified") return false;
+	if (payload.source !== expectedSource) return false;
 	if (!isNonEmptyString(payload.candidateFlag) || isLocalPlaceholderFlag(payload.candidateFlag)) return false;
-	if (!isNonEmptyString(payload.target)) return false;
+	if (expectedSource === "remote" && !isNonEmptyString(payload.target)) return false;
 	if (!isNonEmptyString(payload.command)) return false;
 	if (!observation || observation.kind !== "observation") return false;
 	const observationPayload = observation.payload as { source?: unknown; summary?: unknown };
-	if (observationPayload.source !== "remote") return false;
+	if (observationPayload.source !== expectedSource) return false;
 	if (!isNonEmptyString(observationPayload.summary) || !observationPayload.summary.includes(payload.candidateFlag)) {
 		return false;
 	}

@@ -15,6 +15,7 @@
  */
 
 import { BlackboardStore, type RunInfo } from "../blackboard.ts";
+import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../challenge.ts";
 import { parseBudgetOverrides, resolveBudgets } from "../config.ts";
 import { type ConfirmedScope, generateRunID } from "../intake.ts";
 import type { Api, Model, Models, Skill } from "../pi.ts";
@@ -34,7 +35,9 @@ import type { WebControlPlane } from "./server.ts";
 // ---------------------------------------------------------------------------
 
 export interface WizardSpec {
-	readonly target: string;
+	readonly category: ChallengeCategory;
+	readonly description: string;
+	readonly target?: string;
 	readonly scope: readonly string[];
 	readonly constraints: readonly string[];
 	readonly budgets: Partial<Budgets>;
@@ -60,15 +63,26 @@ function stringListProblem(key: string, value: unknown): string | undefined {
 export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; problems: string[] } {
 	const problems: string[] = [];
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-		return { problems: ["wizard payload must be an object { target, scope?, constraints?, budgets?, ... }"] };
+		return {
+			problems: ["wizard payload must be an object { category, description, target?, scope?, constraints?, ... }"],
+		};
 	}
 	const doc = raw as Record<string, unknown>;
 
-	let target = "";
-	if (typeof doc.target !== "string" || doc.target.trim() === "") {
-		problems.push(`"target" is required and must be a non-empty string`);
-	} else {
-		target = doc.target.trim();
+	let category: ChallengeCategory = "web";
+	if (typeof doc.category !== "string" || !isChallengeCategory(doc.category.toLowerCase()))
+		problems.push(`"category" is required and must be one of: ${CHALLENGE_CATEGORIES.join(", ")}`);
+	else category = doc.category.toLowerCase() as ChallengeCategory;
+
+	let description = "";
+	if (typeof doc.description !== "string" || doc.description.trim() === "")
+		problems.push(`"description" is required and must be a non-empty string`);
+	else description = doc.description.trim();
+
+	let target: string | undefined;
+	if (doc.target !== undefined) {
+		if (typeof doc.target !== "string") problems.push(`"target" must be a string when provided`);
+		else if (doc.target.trim() !== "") target = doc.target.trim();
 	}
 
 	let scope: string[] = [];
@@ -77,6 +91,7 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		if (problem !== undefined) problems.push(problem);
 		else scope = (doc.scope as string[]).map((entry) => entry.trim());
 	}
+	if (target === undefined && scope.length > 0) problems.push(`"scope" requires a non-empty "target"`);
 	let constraints: string[] = [];
 	if (doc.constraints !== undefined) {
 		const problem = stringListProblem("constraints", doc.constraints);
@@ -112,7 +127,18 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 	}
 
 	if (problems.length > 0) return { problems };
-	return { spec: { target, scope, constraints, budgets, roleModels }, problems: [] };
+	return {
+		spec: {
+			category,
+			description,
+			...(target !== undefined ? { target } : {}),
+			scope,
+			constraints,
+			budgets,
+			roleModels,
+		},
+		problems: [],
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -141,9 +167,19 @@ export interface RunManagerOptions {
 	readonly live?: LiveRoleModels | { readonly models: Models; readonly model: Model<Api> };
 	readonly liveApi?: LiveApiConfig;
 	readonly roleModels?: RoleModelNames;
+	/** Preserve the supervisor's config source and CLI precedence on hot reload. */
+	readonly configPath?: string;
+	readonly cliBudgets?: readonly string[];
 	/** runID clock / suffix (tests). */
 	readonly now?: () => Date;
 	readonly random?: () => string;
+}
+
+interface LaunchConfig {
+	readonly budgets: Budgets;
+	readonly maxConcurrentRuns: number;
+	readonly liveApi: LiveApiConfig;
+	readonly roleModels: RoleModelNames;
 }
 
 export class RunManager implements SupervisorApi {
@@ -163,20 +199,31 @@ export class RunManager implements SupervisorApi {
 	}
 
 	/**
-	 * Re-resolve the settings file (ze-agent.json) into live-API and role-model
-	 * config. Runs on every launch so settings edits are hot (no restart);
-	 * undefined when the file is absent or invalid (boot options then apply).
+	 * Re-resolve the settings file (ze-agent.json) before every launch. The
+	 * original config path and CLI budget flags are retained so hot reload uses
+	 * the same source and precedence as supervisor boot. When the file is absent
+	 * or invalid, the boot-time options remain the fallback.
 	 */
-	private async resolveLiveConfig(): Promise<{ liveApi: LiveApiConfig; roleModels: RoleModelNames } | undefined> {
+	private async resolveLaunchConfig(): Promise<LaunchConfig | undefined> {
+		if (this.options.configPath === undefined && (this.options.cliBudgets?.length ?? 0) === 0) return undefined;
 		try {
-			const resolved = await resolveBudgets({ cwd: this.options.worktree });
+			const resolved = await resolveBudgets({
+				cwd: this.options.worktree,
+				cliBudgets: this.options.cliBudgets,
+				configPath: this.options.configPath,
+			});
+			const hasReloadableBudgets = resolved.file !== undefined || (this.options.cliBudgets?.length ?? 0) > 0;
 			return {
+				budgets: hasReloadableBudgets ? resolved.budgets : this.options.budgets,
+				maxConcurrentRuns: resolved.maxConcurrentRuns ?? this.options.maxConcurrentRuns,
 				liveApi: {
+					...this.options.liveApi,
 					...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
 					...(resolved.token !== undefined ? { token: resolved.token } : {}),
 					...(resolved.credentials !== undefined ? { credentials: resolved.credentials } : {}),
 				},
 				roleModels: {
+					...this.options.roleModels,
 					...(resolved.model !== undefined ? { default: resolved.model } : {}),
 					...(resolved.mainModel !== undefined ? { main: resolved.mainModel } : {}),
 					...(resolved.treeModel !== undefined ? { tree: resolved.treeModel } : {}),
@@ -201,12 +248,13 @@ export class RunManager implements SupervisorApi {
 		const { spec, problems } = validateWizardPayload(payload);
 		if (spec === undefined) return { ok: false, problems };
 
-		// Settings are re-resolved from disk on every launch, so edits made via
-		// PUT /api/settings take effect without a supervisor restart; the
-		// boot-time options are the fallback when the file is absent/invalid.
-		const disk = await this.resolveLiveConfig();
-		const liveApi: LiveApiConfig = disk?.liveApi ?? this.options.liveApi ?? {};
-		const bootModels: RoleModelNames = disk?.roleModels ?? this.options.roleModels ?? {};
+		// Settings are re-resolved from disk on every launch, so resource edits
+		// made via PUT /api/settings affect subsequent runs without a restart.
+		const launchConfig = await this.resolveLaunchConfig();
+		const baseBudgets = launchConfig?.budgets ?? this.options.budgets;
+		const maxConcurrentRuns = launchConfig?.maxConcurrentRuns ?? this.options.maxConcurrentRuns;
+		const liveApi: LiveApiConfig = launchConfig?.liveApi ?? this.options.liveApi ?? {};
+		const bootModels: RoleModelNames = launchConfig?.roleModels ?? this.options.roleModels ?? {};
 
 		// Models: the shared boot registry, or a per-run build when the wizard
 		// overrides a role model (§13.9 shares one registry by default).
@@ -246,19 +294,25 @@ export class RunManager implements SupervisorApi {
 		// await in this method: createRun yields to the event loop, and two
 		// concurrent launch() calls would otherwise both pass the check and
 		// exceed maxConcurrentRuns.
-		if (this.runs.size + this.pendingLaunches >= this.options.maxConcurrentRuns) {
+		if (this.runs.size + this.pendingLaunches >= maxConcurrentRuns) {
 			return {
 				ok: false,
 				problems: [
-					`run cap reached: ${this.runs.size + this.pendingLaunches}/${this.options.maxConcurrentRuns} active runs ` +
+					`run cap reached: ${this.runs.size + this.pendingLaunches}/${maxConcurrentRuns} active runs ` +
 						`(maxConcurrentRuns) — abort a run or raise the cap in settings`,
 				],
 			};
 		}
 		this.pendingLaunches++;
 		try {
-			const budgets: Budgets = { ...this.options.budgets, ...spec.budgets };
-			const scope: ConfirmedScope = { target: spec.target, allowed: spec.scope, constraints: spec.constraints };
+			const budgets: Budgets = { ...baseBudgets, ...spec.budgets };
+			const scope: ConfirmedScope = {
+				category: spec.category,
+				description: spec.description,
+				...(spec.target !== undefined ? { target: spec.target } : {}),
+				allowed: spec.scope,
+				constraints: spec.constraints,
+			};
 			const now = this.options.now ?? (() => new Date());
 			const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
 			const runID = generateRunID(now(), random);

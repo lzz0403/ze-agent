@@ -22,14 +22,23 @@
  */
 
 import { join } from "node:path";
-import { createLoadSkillTool, type RunnerToolContext } from "./agent-runner.ts";
+import {
+	createLoadSkillTool,
+	createPolicyHook,
+	createSaveArtifactTool,
+	type RunnerToolContext,
+} from "./agent-runner.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
+	createBashTool,
+	createEditTool,
 	createJsonlSessionStore,
+	createReadTool,
 	createSessionRepository,
+	createWriteTool,
 	type Model,
 	type Models,
 	NodeExecutionEnv,
@@ -415,6 +424,11 @@ export class MainAgent {
 		// Mixed context types across built-in and engine tools: the harness
 		// binds `toolContext` per turn; the union collapses to any here.
 		const tools: AgentHarnessTool<any, any, any>[] = [
+			createBashTool(),
+			createReadTool(),
+			createWriteTool(),
+			createEditTool(),
+			createSaveArtifactTool(),
 			createSubmitSeedsTool(),
 			createPatrolDecisionTool(),
 			createLoadSkillTool(),
@@ -435,9 +449,20 @@ export class MainAgent {
 					deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
 				),
 				streamOptions,
-				activeToolNames: ["submit_seeds", "patrol_decision", "load_skill"],
+				activeToolNames: [
+					"bash",
+					"read",
+					"write",
+					"edit",
+					"save_artifact",
+					"submit_seeds",
+					"patrol_decision",
+					"load_skill",
+				],
 			}),
 		};
+		const policy = createPolicyHook(deps.scope);
+		handle.harness.on("tool_call", (event) => policy(event));
 		handle.harness.on("tool_result", (event) => {
 			if (event.toolName !== "submit_seeds" && event.toolName !== "patrol_decision") return undefined;
 			handle.captured = { toolName: event.toolName, details: event.details };

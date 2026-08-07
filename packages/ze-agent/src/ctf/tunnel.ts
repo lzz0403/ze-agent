@@ -160,6 +160,8 @@ export async function startWsrxTunnel(remoteUrl: string, options: TunnelOptions 
  */
 export function scopeViaTunnel(scope: ConfirmedScope, tunnel: TunnelHandle): ConfirmedScope {
 	return {
+		category: scope.category,
+		description: scope.description,
 		target: tunnel.localUrl,
 		allowed: scope.allowed,
 		constraints: [

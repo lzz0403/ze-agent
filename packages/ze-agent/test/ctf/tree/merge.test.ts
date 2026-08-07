@@ -218,7 +218,7 @@ describe("mergeRecords — misc", () => {
 		expect(mergeRecords(tree, [forged]).records["t1/r10"]).toBeUndefined();
 		// a forged fingerprint duplicating an existing one is caught either way
 		const forgedDupe = makeIdeaRecord("t1/r11", "t1/a1", ["t1/a0", "t1/a1"], CHILD_TITLE_1, "encoding bypass", {
-			fingerprint: normalizeIdeaKey(CHILD_TITLE_1 + "Execute: " + CHILD_TITLE_1),
+			fingerprint: normalizeIdeaKey(`${CHILD_TITLE_1}Execute: ${CHILD_TITLE_1}`),
 		});
 		expect(validateRecord(tree, forgedDupe)).toMatch(/(does not match normalizeIdeaKey|duplicate idea fingerprint)/);
 	});

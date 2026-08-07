@@ -72,6 +72,8 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		...(live !== undefined ? { live } : {}),
 		liveApi,
 		roleModels,
+		...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
+		...(parsed.budget !== undefined ? { cliBudgets: parsed.budget } : {}),
 	});
 	const controlPlane = await startWebControlPlane({
 		worktree,
@@ -82,7 +84,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		supervisor: manager,
 		settings: createSettingsStore({
 			cwd: worktree,
-			...(parsed.config !== undefined ? { configPath: parsed.config } : {}),
+			...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
 		}),
 		skills: createSkillsApi(),
 	});

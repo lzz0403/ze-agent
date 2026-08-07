@@ -35,6 +35,7 @@ import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
 import { VERSION } from "../config.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
+import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "./challenge.ts";
 import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
@@ -59,8 +60,12 @@ export function printZeBanner(): void {
 
 /** The confirmed attack scope — the allowlist the §13.6 scope hook enforces. */
 export interface ConfirmedScope {
+	/** User-selected challenge direction. */
+	readonly category: ChallengeCategory;
+	/** Required challenge statement and any relevant workspace paths. */
+	readonly description: string;
 	/** Primary authorized target (URL or host). */
-	readonly target: string;
+	readonly target?: string;
 	/** Additional in-scope hosts/domains/CIDRs. */
 	readonly allowed: readonly string[];
 	/** Rules of engagement (free text). */
@@ -77,6 +82,8 @@ export interface IntakeIo {
 export interface IntakeOptions {
 	/** The workspace the run directory is created in (<worktree>/.ctf/<runID>/). */
 	readonly worktree: string;
+	readonly category?: ChallengeCategory;
+	readonly description?: string;
 	readonly target?: string;
 	readonly scopeFile?: string;
 	readonly budgetFlags?: readonly string[];
@@ -103,6 +110,8 @@ export interface IntakeResult {
 }
 
 interface ScopeFile {
+	category?: ChallengeCategory;
+	description?: string;
 	target?: string;
 	scope?: string[];
 	constraints?: string[];
@@ -117,11 +126,25 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 		return { problems: [`${origin}: invalid JSON — ${(error as Error).message}`] };
 	}
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-		return { problems: [`${origin}: top level must be an object { target?, scope?, constraints? }`] };
+		return {
+			problems: [
+				`${origin}: top level must be an object { category?, description?, target?, scope?, constraints? }`,
+			],
+		};
 	}
 	const doc = raw as Record<string, unknown>;
 	const problems: string[] = [];
 	const scope: ScopeFile = {};
+	if (doc.category !== undefined) {
+		if (typeof doc.category !== "string" || !isChallengeCategory(doc.category.toLowerCase()))
+			problems.push(`${origin}: "category" must be one of: ${CHALLENGE_CATEGORIES.join(", ")}`);
+		else scope.category = doc.category.toLowerCase() as ChallengeCategory;
+	}
+	if (doc.description !== undefined) {
+		if (typeof doc.description !== "string" || doc.description.trim() === "")
+			problems.push(`${origin}: "description" must be a non-empty string`);
+		else scope.description = doc.description.trim();
+	}
 	if (doc.target !== undefined) {
 		if (typeof doc.target !== "string" || doc.target.trim() === "")
 			problems.push(`${origin}: "target" must be a non-empty string`);
@@ -177,9 +200,11 @@ function defaultRandom(): string {
 function renderScope(scope: ConfirmedScope, budgets: Budgets): string {
 	const lines = [
 		"",
-		"────────────────── scope ──────────────────",
-		`  target:      ${scope.target}`,
-		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : "(only the target)"}`,
+		"──────────────── challenge ────────────────",
+		`  direction:   ${scope.category}`,
+		`  description: ${scope.description}`,
+		`  target:      ${scope.target ?? "(none — local/offline challenge)"}`,
+		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(network disabled)"}`,
 		`  constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
 		"────────────────── budgets ─────────────────",
 		...Object.entries(budgets).map(([key, value]) => `  ${key.padEnd(22)} ${value}`),
@@ -214,10 +239,26 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 
 	let scope: ConfirmedScope;
 	for (;;) {
-		// target: --target > scope file > ask
-		let target = options.target ?? fileScope.target;
-		while (target === undefined) {
-			const answer = await io.ask("Authorized target (URL or host, 'q' to abort):");
+		let category = options.category ?? fileScope.category;
+		while (category === undefined) {
+			const answer = await io.ask(`Challenge direction (${CHALLENGE_CATEGORIES.join("/")}, 'q' to abort):`);
+			if (isQuit(answer)) return { outcome: "aborted", reason: "aborted by user at direction prompt" };
+			const normalized = answer.trim().toLowerCase();
+			if (isChallengeCategory(normalized)) category = normalized;
+			else io.print(`direction must be one of: ${CHALLENGE_CATEGORIES.join(", ")}`);
+		}
+
+		let description = options.description?.trim() || fileScope.description;
+		while (description === undefined) {
+			const answer = await io.ask("Challenge description ('q' to abort):");
+			if (isQuit(answer)) return { outcome: "aborted", reason: "aborted by user at description prompt" };
+			if (answer.trim() !== "") description = answer.trim();
+		}
+
+		// target: --target > scope file > ask; empty means an offline challenge
+		let target = options.target !== undefined ? options.target.trim() || undefined : fileScope.target;
+		if (target === undefined) {
+			const answer = await io.ask("Authorized target (URL or host, empty for local/offline, 'q' to abort):");
 			if (isQuit(answer)) return { outcome: "aborted", reason: "aborted by user at target prompt" };
 			if (answer.trim() !== "") target = answer.trim();
 		}
@@ -225,10 +266,13 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 		// additional in-scope entries: taken from the scope file when it
 		// provides them (no re-ask); otherwise asked once in chat
 		const fileEntries = fileScope.scope ?? [];
-		let allowed = [...fileEntries];
-		if (fileEntries.length > 0) {
+		let allowed: string[] = [];
+		if (target === undefined && fileEntries.length > 0) {
+			io.print("scope file entries ignored because no target was authorized; network access remains disabled");
+		} else if (fileEntries.length > 0) {
+			allowed = [...fileEntries];
 			io.print(`scope file entries: ${fileEntries.join(", ")}`);
-		} else {
+		} else if (target !== undefined) {
 			const scopeAnswer = await io.ask("Additional in-scope hosts/CIDRs (comma-separated, empty to skip):");
 			if (isQuit(scopeAnswer)) return { outcome: "aborted", reason: "aborted by user at scope prompt" };
 			allowed = splitList(scopeAnswer);
@@ -244,7 +288,13 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 			constraints = splitList(constraintAnswer);
 		}
 
-		scope = { target, allowed, constraints };
+		scope = {
+			category,
+			description,
+			...(target !== undefined ? { target } : {}),
+			allowed,
+			constraints,
+		};
 
 		// ---- confirm -----------------------------------------------------------
 		let resolvedConfig: ResolvedConfig;
@@ -283,7 +333,7 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 		}
 		if (isNo(confirm)) {
 			io.print("back to collect — re-enter the scope.");
-			options = { ...options, target: undefined, scopeFile: undefined };
+			options = { ...options, category: undefined, description: undefined, target: undefined, scopeFile: undefined };
 			fileScope = {};
 			continue;
 		}
@@ -374,6 +424,8 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 	const intakeIo = parsed.webIntake && controlPlane !== undefined ? controlPlane.intake : io;
 	const result = await runIntake(intakeIo, {
 		worktree: process.cwd(),
+		category: parsed.category,
+		description: parsed.description,
 		target: parsed.target,
 		scopeFile: parsed.scopeFile,
 		budgetFlags: parsed.budget,

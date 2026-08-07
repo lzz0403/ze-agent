@@ -16,7 +16,13 @@ import { DEFAULT_BUDGETS, type Forest, type SeedProposal } from "../../src/ctf/t
 import { createScriptedModels, prose, submit } from "./fakes.ts";
 import { makeIdeaRecord, makeTree } from "./tree/helpers.ts";
 
-const SCOPE: ConfirmedScope = { target: "https://target.htb", allowed: [], constraints: [] };
+const SCOPE: ConfirmedScope = {
+	category: "web",
+	description: "Probe the authorized web target",
+	target: "https://target.htb",
+	allowed: [],
+	constraints: [],
+};
 
 function seed(title: string, priority: number, prompt = `probe: ${title}`): SeedProposal {
 	return { title, prompt, rationale: `why ${title}`, expectedObservation: `see ${title}`, priority };
@@ -253,6 +259,12 @@ describe("MainAgent harness (§14.12 mechanics)", () => {
 		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
 		expect(result?.rejected).toHaveLength(1);
 		expect(calls.get("main")).toHaveLength(1);
+		const call = calls.get("main")?.[0];
+		expect(call?.tools?.map((tool) => tool.name)).toEqual(
+			expect.arrayContaining(["bash", "read", "write", "edit", "save_artifact", "load_skill", "submit_seeds"]),
+		);
+		expect(call?.systemPrompt).toContain("perform initial reconnaissance");
+		expect(call?.systemPrompt).toContain("Probe the authorized web target");
 		await mainAgent.shutdown();
 	});
 

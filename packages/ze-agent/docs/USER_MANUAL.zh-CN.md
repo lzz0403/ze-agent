@@ -2,7 +2,7 @@
 
 **澤agent**——专用 CTF agent，基于递归 Tree-GoT 引擎：main agent 播种攻击树，
 树 agent 递归地执行与分解，每棵树的黑板协调证据，死亡自底向上渗透，直到
-某个 flag 通过远程验证，或整片森林耗尽。
+某个 flag 通过与题目模式匹配的本地或远程验证，或整片森林耗尽。
 
 [English User Manual →](./USER_MANUAL.md)
 
@@ -147,21 +147,24 @@ CLI 覆盖:`--budget maxTrees=2 --budget maxTotalNodes=12`(可重复)。
 ### 5.1 Intake 流程
 
 ```bash
-npx tsx src/cli.ts --target http://127.0.0.1:8080      # 源码
-./dist/ze-agent --target http://127.0.0.1:8080         # 二进制
+npx tsx src/cli.ts --category web --description "审计本地靶场" --target http://127.0.0.1:8080
+./dist/ze-agent --category re --description "逆向 ./chall"  # Target 留空
 ```
 
 你依次看到:
 
 1. 澤agent banner(首次启动还会看到 `created default config: …`)。
-2. **collect**——依次询问:授权目标、附加 scope(逗号分隔,可空)、交战约束。任何问题时输 `q` 中止。
+2. **collect**——依次询问:方向(`web/pwn/re/crypto/misc`)、题目描述(必填)、授权目标(可空)、附加 scope 与交战约束。任何问题时输 `q` 中止。
 3. **confirm**——完整 scope 与预算渲染出来,只有明确输 `yes` 才开始;`no`/`edit` 回到收集。
 4. `run created: <worktree>/.ctf/<runID>/`——引擎接管:main agent 播种、树生长、进度行滚动。
 5. **终局**——自动 verify + writeup:`terminal verdict: …; writeup: …/writeup.md`。
 
-### 5.2 不带 `--target` 启动
+### 5.2 无 Target 的本地题
 
-裸 `ze-agent`(或 `ze-agent --web`)同样进入 intake,**直接在对话里问你目标**。其余完全一致。
+Target 留空即可运行 RE、Crypto、Misc 等本地题。Main Agent 会先用
+`bash/read/write/edit/load_skill` 读取附件并侦查，再根据初步分析生成树入口。
+此模式禁用网络命令，flag 需要由本地命令输出证明。裸 `ze-agent`(或
+`ze-agent --web`)会在对话里依次补问缺失字段。
 
 ### 5.3 Scope 文件(`--scope-file`)
 
@@ -169,6 +172,8 @@ npx tsx src/cli.ts --target http://127.0.0.1:8080      # 源码
 
 ```json
 {
+  "category": "web",
+  "description": "审计授权靶场并获取 flag",
   "target": "https://target.htb",
   "scope": ["target.htb", "10.10.10.0/24"],
   "constraints": ["no brute force on /login"]
@@ -243,7 +248,7 @@ ZE_WORKSPACE=/path/to/your-project docker compose up -d
 
 ### 5.7 你会得到什么
 
-- **拿到 flag 且远程验证通过** → 森林停火,verify 复核证明标准,writeup 携带 winning lineage。
+- **拿到 flag 且验证通过** → 有 Target 时要求远程证明,无 Target 时要求本地命令输出;森林停火后 verify 复核,writeup 携带 winning lineage。
 - **森林耗尽** → unresolved 报告:每棵树探索过的链、死亡原因、被阻 agent、被拒/未试的 idea、你的全部复活记录。
 - 一切保留在 `.ctf/<runID>/`(见 [§10](#10-运行产物))。
 
@@ -287,7 +292,7 @@ ze-agent --serve
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
 | **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
-| **启动** | 启动向导:目标(必填)、scope / 约束(逗号分隔)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
+| **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
 | **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、或普通文本(回答待答问题)。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
@@ -398,7 +403,7 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 - **仅限授权目标。** intake 让 scope 显式化并经确认;生成的 idea 不得发明新目标;`tool_call` 策略钩子会拦截目标主机超出已确认 scope(域名/IP/CIDR,允许子域)的 agent 命令。
 - **无沙盒。** ze-agent 以启动用户的权限执行工具。真实靶机请用攻击容器或专用一次性机器。
 - **黑板完整性。** agent 永不读写 `.ctf/` 文件(同一钩子拦截);orchestrator 是唯一写者。
-- **flag 必须远程证明。** 占位/本地 flag 永不作数;终局阶段在报告成功前会复核。
+- **flag 证明必须匹配题目模式。** 有 Target 时必须远程证明;无 Target 时必须有本地命令输出;占位 flag 永不作数。终局阶段会再次复核。
 - **网络暴露。** web 控制面默认绑 `127.0.0.1`;绑定其他地址必须显式 host 旗标 + ≥16 位 bearer token。
 
 ---

@@ -17,10 +17,10 @@ import {
 	Type,
 } from "./pi.ts";
 import { verifySystemPrompt, writeupSystemPrompt } from "./prompts.ts";
-import { verifiedRemoteFlag } from "./tree/flag.ts";
+import { verifiedFlagProof } from "./tree/flag.ts";
 import type { BlackboardRecord, Budgets, Forest, IdeaPayload, Tree } from "./tree/types.ts";
 
-export type TerminalVerdict = "remote-verified" | "local-only" | "unresolved";
+export type TerminalVerdict = "remote-verified" | "local-verified" | "unresolved";
 
 export interface VerificationResult {
 	readonly verdict: TerminalVerdict;
@@ -37,7 +37,7 @@ export interface TerminalResult {
 
 const SubmitVerificationSchema = Type.Object({
 	verdict: Type.Optional(
-		Type.Union([Type.Literal("remote-verified"), Type.Literal("local-only"), Type.Literal("unresolved")]),
+		Type.Union([Type.Literal("remote-verified"), Type.Literal("local-verified"), Type.Literal("unresolved")]),
 	),
 	acceptedFlag: Type.Optional(Type.String()),
 	reason: Type.Optional(Type.String()),
@@ -64,19 +64,26 @@ function createCaptureTool(
 	};
 }
 
-function candidateRecord(forest: Forest): { record: BlackboardRecord; observation: BlackboardRecord } | undefined {
+function candidateRecord(
+	forest: Forest,
+	expectedSource: "local" | "remote",
+): { record: BlackboardRecord; observation: BlackboardRecord } | undefined {
 	for (const tree of Object.values(forest.trees)) {
 		for (const record of Object.values(tree.records)) {
 			if (record.kind !== "flag") continue;
 			const observation = tree.records[record.refs[0] ?? ""];
-			if (observation !== undefined && verifiedRemoteFlag(record.payload, observation))
+			if (observation !== undefined && verifiedFlagProof(record.payload, observation, expectedSource))
 				return { record, observation };
 		}
 	}
 	return undefined;
 }
 
-export function normalizeVerification(raw: unknown, candidate: string | undefined): VerificationResult | undefined {
+export function normalizeVerification(
+	raw: unknown,
+	candidate: string | undefined,
+	expectedVerdict: "local-verified" | "remote-verified",
+): VerificationResult | undefined {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
 	const value = raw as Record<string, unknown>;
 	const verdict = value.verdict;
@@ -84,21 +91,27 @@ export function normalizeVerification(raw: unknown, candidate: string | undefine
 	const evidence = Array.isArray(value.evidence)
 		? value.evidence.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
 		: [];
-	if (verdict !== "remote-verified" && verdict !== "local-only" && verdict !== "unresolved") return undefined;
+	if (verdict !== expectedVerdict && verdict !== "unresolved") return undefined;
 	if (reason === "") return undefined;
-	if (verdict === "remote-verified") {
+	if (verdict === expectedVerdict) {
 		const acceptedFlag = typeof value.acceptedFlag === "string" ? value.acceptedFlag.trim() : "";
 		if (candidate === undefined || acceptedFlag !== candidate) return undefined;
-		return { verdict, acceptedFlag, reason, evidence };
+		return { verdict: expectedVerdict, acceptedFlag, reason, evidence };
 	}
-	return { verdict, reason, evidence };
+	return { verdict: "unresolved", reason, evidence };
 }
 
-export function resolveVerification(raw: unknown | undefined, forest: Forest): VerificationResult {
-	const candidate = candidateRecord(forest);
+export function resolveVerification(
+	raw: unknown | undefined,
+	forest: Forest,
+	scope: ConfirmedScope,
+): VerificationResult {
+	const expectedSource = scope.target === undefined ? "local" : "remote";
+	const expectedVerdict = expectedSource === "local" ? "local-verified" : "remote-verified";
+	const candidate = candidateRecord(forest, expectedSource);
 	const candidateFlag = candidate === undefined ? undefined : String(candidate.record.payload.candidateFlag);
 	if (raw !== undefined) {
-		const normalized = normalizeVerification(raw, candidateFlag);
+		const normalized = normalizeVerification(raw, candidateFlag, expectedVerdict);
 		if (normalized !== undefined) return normalized;
 		return {
 			verdict: "unresolved",
@@ -107,7 +120,7 @@ export function resolveVerification(raw: unknown | undefined, forest: Forest): V
 		};
 	}
 	return {
-		verdict: candidateFlag === undefined ? "unresolved" : "remote-verified",
+		verdict: candidateFlag === undefined ? "unresolved" : expectedVerdict,
 		...(candidateFlag === undefined ? {} : { acceptedFlag: candidateFlag }),
 		reason:
 			candidateFlag === undefined
@@ -130,7 +143,8 @@ function ideaTitle(tree: Tree, ideaID: string): string {
 }
 
 export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, verification: VerificationResult): string {
-	const winning = candidateRecord(forest);
+	const expectedSource = scope.target === undefined ? "local" : "remote";
+	const winning = candidateRecord(forest, expectedSource);
 	const lines = [
 		"# CTF Run Report",
 		"",
@@ -139,9 +153,11 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 		`**${verification.verdict}** — ${verification.reason}`,
 		...(verification.acceptedFlag === undefined ? [] : ["", `Flag: \`${verification.acceptedFlag}\``]),
 		"",
-		"## Scope",
+		"## Challenge",
 		"",
-		`- Target: \`${scope.target}\``,
+		`- Direction: ${scope.category}`,
+		`- Description: ${scope.description}`,
+		`- Target: ${scope.target === undefined ? "none (local/offline)" : `\`${scope.target}\``}`,
 		`- Additional scope: ${scope.allowed.length === 0 ? "none" : scope.allowed.map((entry) => `\`${entry}\``).join(", ")}`,
 		`- Constraints: ${scope.constraints.length === 0 ? "none" : scope.constraints.join("; ")}`,
 	];
@@ -151,7 +167,10 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 			"## Winning Lineage",
 			"",
 			`- Lineage: ${winning.record.lineage.join(" → ")}`,
-			`- Target: \`${String(winning.record.payload.target)}\``,
+			`- Proof source: ${String(winning.record.payload.source)}`,
+			...(winning.record.payload.target === undefined
+				? []
+				: [`- Target: \`${String(winning.record.payload.target)}\``]),
 			`- Command: \`${String(winning.record.payload.command)}\``,
 			`- Observation (${winning.observation.id}): ${String(winning.observation.payload.summary)}`,
 		);
@@ -266,13 +285,14 @@ async function terminalTurn(
 }
 
 export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: Forest }): Promise<TerminalResult> {
-	const candidate = candidateRecord(deps.forest);
+	const expectedSource = deps.scope.target === undefined ? "local" : "remote";
+	const candidate = candidateRecord(deps.forest, expectedSource);
 	const verifyInput =
 		candidate === undefined
-			? "No record passed the deterministic remote-flag gate. Return unresolved with a concrete reason."
+			? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
 			: `Re-check this candidate and its referenced observation:\n${JSON.stringify(candidate, null, 2)}`;
 	const rawVerification = await terminalTurn(deps, "verify", verifySystemPrompt(deps.scope), verifyInput);
-	const verification = resolveVerification(rawVerification, deps.forest);
+	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);
 	const rawWriteup = await terminalTurn(
 		deps,

@@ -16,6 +16,8 @@ import { projectionFor } from "../../src/ctf/tree/projection.ts";
 import { makeExhaustion, makeTree } from "./tree/helpers.ts";
 
 const SCOPE: ConfirmedScope = {
+	category: "web",
+	description: "Inspect the login application for a flag",
 	target: "https://target.htb",
 	allowed: ["10.10.10.0/24"],
 	constraints: ["no brute force on /login"],
@@ -32,6 +34,8 @@ describe("treeAgentSystemPrompt (§13.5 layer 1)", () => {
 		expect(prompt).toContain("You are agent t1/a2");
 		expect(prompt).toContain("t1/a0 -> t1/a2");
 		expect(prompt).toContain("https://target.htb");
+		expect(prompt).toContain("challenge direction: web");
+		expect(prompt).toContain("Inspect the login application for a flag");
 		expect(prompt).toContain("10.10.10.0/24");
 		expect(prompt).toContain("no brute force on /login");
 		expect(prompt).toContain("- web-sqli: SQL injection tradecraft");

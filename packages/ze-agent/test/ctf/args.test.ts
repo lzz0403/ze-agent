@@ -2,6 +2,26 @@ import { describe, expect, it } from "vitest";
 import { parseArgs } from "../../src/cli/args.ts";
 
 describe("web control-plane flags (§13.8: opt-in listener)", () => {
+	it("parses challenge direction, description, and an optional target", () => {
+		const local = parseArgs(["--category", "re", "--description", "Reverse ./chall"]);
+		expect(local).toMatchObject({ category: "re", description: "Reverse ./chall" });
+		expect(local.target).toBeUndefined();
+
+		const remote = parseArgs([
+			"--category",
+			"pwn",
+			"--description",
+			"Exploit the service",
+			"--target",
+			"tcp://target:31337",
+		]);
+		expect(remote).toMatchObject({ category: "pwn", target: "tcp://target:31337" });
+	});
+
+	it("rejects an unknown challenge direction", () => {
+		expect(parseArgs(["--category", "forensics"]).diagnostics[0]?.message).toContain("web, pwn, re, crypto, misc");
+	});
+
 	it("is off by default — no flags, no listener", () => {
 		const args = parseArgs([]);
 		expect(args.web).toBe(false);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isLocalPlaceholderFlag, verifiedRemoteFlag } from "../../../src/ctf/tree/flag.ts";
+import { isLocalPlaceholderFlag, verifiedFlagProof } from "../../../src/ctf/tree/flag.ts";
 import { makeObservation } from "./helpers.ts";
 
 const REAL_FLAG = "flag{a7b3c9d2e1f048aa95c1e77b04d2f981}";
@@ -7,6 +7,7 @@ const REAL_FLAG = "flag{a7b3c9d2e1f048aa95c1e77b04d2f981}";
 function remoteProof(overrides: Record<string, unknown> = {}) {
 	return {
 		status: "verified",
+		source: "remote",
 		target: "http://ctf.lab:8080/login",
 		command: "sqlmap -u 'http://ctf.lab:8080/login?id=1' --dump",
 		candidateFlag: REAL_FLAG,
@@ -14,44 +15,44 @@ function remoteProof(overrides: Record<string, unknown> = {}) {
 	};
 }
 
-describe("verifiedRemoteFlag (§6)", () => {
+describe("verifiedFlagProof (§6)", () => {
 	it("accepts a fully evidenced remote flag", () => {
 		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `dump contains ${REAL_FLAG}`);
-		expect(verifiedRemoteFlag(remoteProof(), observation)).toBe(true);
+		expect(verifiedFlagProof(remoteProof(), observation, "remote")).toBe(true);
 	});
 
 	it("accepts nested evidence when it agrees with the top-level flag", () => {
 		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `output: ${REAL_FLAG}`);
-		expect(verifiedRemoteFlag(remoteProof({ observation: `... ${REAL_FLAG} ...` }), observation)).toBe(true);
+		expect(verifiedFlagProof(remoteProof({ observation: `... ${REAL_FLAG} ...` }), observation, "remote")).toBe(true);
 	});
 
 	it("rejects when the nested evidence disagrees", () => {
 		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `output: ${REAL_FLAG}`);
-		expect(verifiedRemoteFlag(remoteProof({ observation: "flag{different000}" }), observation)).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ observation: "flag{different000}" }), observation, "remote")).toBe(false);
 	});
 
 	it("rejects non-verified status", () => {
 		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], REAL_FLAG);
-		expect(verifiedRemoteFlag(remoteProof({ status: "local-only" }), observation)).toBe(false);
-		expect(verifiedRemoteFlag(remoteProof({ status: "failed" }), observation)).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ status: "local-only" }), observation, "remote")).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ status: "failed" }), observation, "remote")).toBe(false);
 	});
 
 	it("rejects placeholder and empty candidates", () => {
 		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], "flag{test}");
-		expect(verifiedRemoteFlag(remoteProof({ candidateFlag: "flag{test}" }), observation)).toBe(false);
-		expect(verifiedRemoteFlag(remoteProof({ candidateFlag: "" }), observation)).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ candidateFlag: "flag{test}" }), observation, "remote")).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ candidateFlag: "" }), observation, "remote")).toBe(false);
 	});
 
 	it("rejects missing target or command", () => {
 		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], REAL_FLAG);
-		expect(verifiedRemoteFlag(remoteProof({ target: "" }), observation)).toBe(false);
-		expect(verifiedRemoteFlag(remoteProof({ command: "" }), observation)).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ target: "" }), observation, "remote")).toBe(false);
+		expect(verifiedFlagProof(remoteProof({ command: "" }), observation, "remote")).toBe(false);
 	});
 
 	it("rejects missing, non-observation, or non-remote evidence", () => {
-		expect(verifiedRemoteFlag(remoteProof(), undefined)).toBe(false);
+		expect(verifiedFlagProof(remoteProof(), undefined, "remote")).toBe(false);
 		const local = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], REAL_FLAG, { source: "local" });
-		expect(verifiedRemoteFlag(remoteProof(), local)).toBe(false);
+		expect(verifiedFlagProof(remoteProof(), local, "remote")).toBe(false);
 	});
 
 	it("rejects an observation that does not contain the same flag", () => {
@@ -61,7 +62,16 @@ describe("verifiedRemoteFlag (§6)", () => {
 			["t1/a0", "t1/a1"],
 			"dump contains flag{somethingelse999}",
 		);
-		expect(verifiedRemoteFlag(remoteProof(), observation)).toBe(false);
+		expect(verifiedFlagProof(remoteProof(), observation, "remote")).toBe(false);
+	});
+
+	it("accepts local proof only for an offline challenge", () => {
+		const local = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `solver: ${REAL_FLAG}`, {
+			source: "local",
+		});
+		const proof = remoteProof({ source: "local", target: undefined, command: "python solve.py" });
+		expect(verifiedFlagProof(proof, local, "local")).toBe(true);
+		expect(verifiedFlagProof(proof, local, "remote")).toBe(false);
 	});
 });
 

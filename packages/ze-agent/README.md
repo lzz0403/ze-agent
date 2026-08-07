@@ -1,7 +1,8 @@
 # 澤agent
 
-`ze-agent` is a dedicated CTF agent built around a recursive Tree-GoT forest.
-The binary boots directly into authorized-target intake; it does not expose the
+`ze-agent` is a dedicated CTF agent for Web, Pwn, RE, Crypto, and Misc challenges,
+built around a recursive Tree-GoT forest. The binary boots directly into challenge
+intake; it does not expose the
 coding assistant modes, extension manager, package manager, RPC mode, or session
 UI inherited from the original fork.
 
@@ -10,11 +11,12 @@ UI inherited from the original fork.
 ## Run
 
 ```bash
-npx tsx src/cli.ts --target http://127.0.0.1:8080
+npx tsx src/cli.ts --category web --description "Audit the local challenge" --target http://127.0.0.1:8080
 ```
 
-The intake confirms the target, additional scope, constraints, and budgets
-before creating `.ctf/<runID>/`.
+The intake confirms the direction, required description, optional target,
+additional scope, constraints, and budgets before creating `.ctf/<runID>/`.
+Leave Target empty for a local/offline challenge; network access is then denied.
 
 ## Web control plane
 
@@ -22,7 +24,7 @@ The embedded control plane is opt-in (`--web`, or implicitly via
 `--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
 
 ```bash
-npx tsx src/cli.ts --web --target http://127.0.0.1:8080
+npx tsx src/cli.ts --web --category web --description "Audit the local challenge" --target http://127.0.0.1:8080
 ```
 
 Open the printed URL to browse runs, watch the forest event stream, inspect
@@ -33,7 +35,7 @@ Use browser-driven intake when the scope confirmation should happen in the
 web UI (implies `--web`):
 
 ```bash
-npx tsx src/cli.ts --web-intake --target http://127.0.0.1:8080
+npx tsx src/cli.ts --web-intake --category web --description "Audit the local challenge" --target http://127.0.0.1:8080
 ```
 
 Binding outside localhost is intentionally explicit and requires a bearer

@@ -3,7 +3,7 @@
 **澤agent** — a dedicated CTF agent built on a recursive Tree-GoT engine: a main
 agent plants seed attack trees, tree agents execute and decompose recursively,
 per-tree blackboards coordinate evidence, and death percolates bottom-up until
-a flag is remotely verified or the forest is exhausted.
+a flag is verified with evidence matching the challenge mode or the forest is exhausted.
 
 [中文版用户手册 →](./USER_MANUAL.zh-CN.md)
 
@@ -169,16 +169,16 @@ never pre-written content.
 ### 5.1 The intake walkthrough
 
 ```bash
-npx tsx src/cli.ts --target http://127.0.0.1:8080      # from source
-./dist/ze-agent --target http://127.0.0.1:8080         # compiled binary
+npx tsx src/cli.ts --category web --description "Audit the local lab" --target http://127.0.0.1:8080
+./dist/ze-agent --category re --description "Reverse ./chall"  # no Target
 ```
 
 You will see, in order:
 
 1. The 澤agent banner (and `created default config: …` on first boot).
-2. **Collect** — questions for: authorized target, additional in-scope
-   hosts/CIDRs (comma-separated, empty skips), rules-of-engagement
-   constraints. `q` at any question aborts.
+2. **Collect** — questions for: direction (`web/pwn/re/crypto/misc`), required
+   challenge description, optional authorized target, additional scope, and
+   rules-of-engagement constraints. `q` at any question aborts.
 3. **Confirm** — the full scope and budgets rendered; only an explicit `yes`
    starts the run. `no`/`edit` loops back to collect.
 4. `run created: <worktree>/.ctf/<runID>/` — the engine takes over: main
@@ -186,10 +186,13 @@ You will see, in order:
 5. **Terminal phase** — automatic verify + writeup:
    `terminal verdict: …; writeup: …/writeup.md`.
 
-### 5.2 Starting without `--target`
+### 5.2 Local challenges without a Target
 
-Bare `ze-agent` (or `ze-agent --web`) boots the same intake and simply **asks**
-for the target interactively. Nothing else changes.
+Leave Target empty for local RE, Crypto, Misc, and similar challenges. The Main
+Agent first uses `bash/read/write/edit/load_skill` to inspect the attachments,
+then creates tree entry points from that reconnaissance. Network commands are
+denied in this mode, and a flag requires local command-output evidence. Bare
+`ze-agent` (or `ze-agent --web`) asks for every missing field interactively.
 
 ### 5.3 Scope file (`--scope-file`)
 
@@ -197,6 +200,8 @@ Pre-seed the intake from JSON (anything missing is still asked):
 
 ```json
 {
+  "category": "web",
+  "description": "Audit the authorized lab and recover the flag",
   "target": "https://target.htb",
   "scope": ["target.htb", "10.10.10.0/24"],
   "constraints": ["no brute force on /login"]
@@ -275,8 +280,9 @@ lists runs per worktree, so runs from different project folders stay separate.
 
 ### 5.7 What you get
 
-- **Flag found & remotely verified** → the forest halts, verify re-checks the
-  proof standard, the writeup carries the winning lineage.
+- **Flag found & verified** → targeted challenges require remote proof;
+  targetless challenges require local command output. Verify re-checks the
+  proof and the writeup carries the winning lineage.
 - **Forest exhausted** → the unresolved report: per-tree chains, death
   reasons, blocked agents, refused/untried ideas, your revivals.
 - Everything is preserved under `.ctf/<runID>/` ([§10](#10-run-artifacts)).
@@ -327,7 +333,7 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags. Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
 | **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. The user skill library is listed on the side. |
-| **Launch** | The wizard: target (required), scope / constraints (comma-separated), budget overrides, role-model overrides. Refusals (cap, missing model) come back with the full reason list. |
+| **Launch** | The wizard: required direction and description, optional Target, scope / constraints, budget overrides, and role-model overrides. Refusals (cap, missing model) include the full reason list. |
 | **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, or plain text (answers an open question). Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
@@ -459,8 +465,9 @@ sandbox); change `webPort` when running several instances on one host.
   disposable machine.
 - **Blackboard integrity.** Agents never read or write `.ctf/` files (blocked
   by the same hook); the orchestrator is the only writer.
-- **Flags are proven remotely.** Placeholder/local flags never qualify; the
-  terminal phase re-verifies before reporting success.
+- **Flag proof matches the challenge mode.** A Target requires remote proof;
+  no Target requires local command output. Placeholder flags never qualify,
+  and the terminal phase re-verifies before reporting success.
 - **Network exposure.** The web plane binds `127.0.0.1` by default; anything
   beyond requires an explicit host flag plus a ≥16-char bearer token.
 

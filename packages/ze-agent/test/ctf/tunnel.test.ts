@@ -70,13 +70,15 @@ describe("isWebSocketTarget", () => {
 
 describe("scopeViaTunnel", () => {
 	const scope: ConfirmedScope = {
+		category: "web",
+		description: "Reach the reflected web service",
 		target: "wss://ctf.example.cn/api/traffic/tok?port=80",
 		allowed: ["10.10.10.0/24"],
 		constraints: ["no brute force"],
 	};
 	const tunnel = {
 		localUrl: "http://127.0.0.1:4321",
-		remoteUrl: scope.target,
+		remoteUrl: scope.target!,
 		port: 4321,
 		close: () => {},
 	};
@@ -91,7 +93,7 @@ describe("scopeViaTunnel", () => {
 		const rewritten = scopeViaTunnel(scope, tunnel);
 		expect(rewritten.constraints).toHaveLength(2);
 		expect(rewritten.constraints[1]).toContain("wsrx");
-		expect(rewritten.constraints[1]).toContain(scope.target);
+		expect(rewritten.constraints[1]).toContain(scope.target!);
 		expect(rewritten.constraints[1]).toContain("never kill");
 		expect(rewritten.allowed).not.toContain("ctf.example.cn");
 	});

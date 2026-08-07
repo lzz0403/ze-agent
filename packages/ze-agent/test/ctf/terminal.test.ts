@@ -7,6 +7,21 @@ import {
 } from "../../src/ctf/terminal.ts";
 import { DEFAULT_BUDGETS, type Forest } from "../../src/ctf/tree/types.ts";
 
+const REMOTE_SCOPE = {
+	category: "web" as const,
+	description: "Probe the remote lab",
+	target: "lab.local",
+	allowed: [],
+	constraints: ["no brute force"],
+};
+
+const LOCAL_SCOPE = {
+	category: "re" as const,
+	description: "Reverse the local chall binary",
+	allowed: [],
+	constraints: [],
+};
+
 describe("terminal unresolved report (§8/F5)", () => {
 	it("lists blocked agents, refused ideas, dead reasons, and revivals", () => {
 		const forest: Forest = {
@@ -91,11 +106,7 @@ describe("terminal unresolved report (§8/F5)", () => {
 			reason: "no verified flag",
 			evidence: [],
 		};
-		const report = deterministicWriteup(
-			forest,
-			{ target: "lab.local", allowed: [], constraints: ["no brute force"] },
-			verification,
-		);
+		const report = deterministicWriteup(forest, REMOTE_SCOPE, verification);
 		expect(report).toContain("budget-refused");
 		expect(report).toContain("dead-end: blocked");
 		expect(report).toContain("t1/a0: seed");
@@ -145,6 +156,7 @@ function verifiedForest(): Forest {
 						refs: ["t1/r2"],
 						payload: {
 							status: "verified",
+							source: "remote",
 							target: "http://lab.local/flag",
 							command: "curl http://lab.local/flag",
 							candidateFlag: "CTF{remote-proof}",
@@ -159,7 +171,7 @@ function verifiedForest(): Forest {
 
 describe("terminal safety fallbacks", () => {
 	it("falls back to the deterministic gate when the verify session fails", () => {
-		expect(resolveVerification(undefined, verifiedForest())).toMatchObject({
+		expect(resolveVerification(undefined, verifiedForest(), REMOTE_SCOPE)).toMatchObject({
 			verdict: "remote-verified",
 			acceptedFlag: "CTF{remote-proof}",
 		});
@@ -169,9 +181,44 @@ describe("terminal safety fallbacks", () => {
 		const result = resolveVerification(
 			{ verdict: "remote-verified", acceptedFlag: "CTF{wrong}", reason: "looks good", evidence: [] },
 			verifiedForest(),
+			REMOTE_SCOPE,
 		);
 		expect(result.verdict).toBe("unresolved");
 		expect(result).not.toHaveProperty("acceptedFlag");
+	});
+
+	it("accepts a local proof for a targetless challenge", () => {
+		const forest = verifiedForest();
+		const tree = forest.trees["t1/a0"];
+		const localForest: Forest = {
+			...forest,
+			trees: {
+				"t1/a0": {
+					...tree,
+					records: {
+						...tree.records,
+						"t1/r2": {
+							...tree.records["t1/r2"],
+							payload: { source: "local", summary: "solver printed CTF{remote-proof}" },
+						},
+						"t1/r3": {
+							...tree.records["t1/r3"],
+							payload: {
+								status: "verified",
+								source: "local",
+								command: "python solve.py",
+								candidateFlag: "CTF{remote-proof}",
+								observation: "solver printed CTF{remote-proof}",
+							},
+						},
+					},
+				},
+			},
+		};
+		expect(resolveVerification(undefined, localForest, LOCAL_SCOPE)).toMatchObject({
+			verdict: "local-verified",
+			acceptedFlag: "CTF{remote-proof}",
+		});
 	});
 
 	it("uses the deterministic report when the writeup session returns garbage", () => {

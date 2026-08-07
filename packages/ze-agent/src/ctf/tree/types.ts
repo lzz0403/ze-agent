@@ -84,10 +84,11 @@ export interface ObservationPayload {
 	readonly target?: string;
 }
 
-/** payload of a "flag" record — the remote-proof shape (§6). */
+/** payload of a "flag" record — local or remote proof (§6). */
 export interface FlagPayload {
-	readonly status: string; // "verified" required by verifiedRemoteFlag
-	readonly target: string; // the remote target the command ran against
+	readonly status: string;
+	readonly source: "local" | "remote";
+	readonly target?: string;
 	readonly command: string; // the executed command
 	readonly candidateFlag: string;
 	readonly observation?: string; // nested flag evidence; must agree with candidateFlag

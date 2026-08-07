@@ -1,6 +1,9 @@
 import { APP_NAME } from "../config.ts";
+import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../ctf/challenge.ts";
 
 export interface Args {
+	readonly category?: ChallengeCategory;
+	readonly description?: string;
 	readonly target?: string;
 	readonly scopeFile?: string;
 	readonly budget?: readonly string[];
@@ -17,6 +20,8 @@ export interface Args {
 }
 
 export function parseArgs(argv: readonly string[]): Args {
+	let category: ChallengeCategory | undefined;
+	let description: string | undefined;
 	let target: string | undefined;
 	let scopeFile: string | undefined;
 	let config: string | undefined;
@@ -54,6 +59,8 @@ export function parseArgs(argv: readonly string[]): Args {
 			continue;
 		}
 		if (
+			arg === "--category" ||
+			arg === "--description" ||
 			arg === "--target" ||
 			arg === "--scope-file" ||
 			arg === "--budget" ||
@@ -68,7 +75,16 @@ export function parseArgs(argv: readonly string[]): Args {
 				index--;
 				continue;
 			}
-			if (arg === "--target") target = value;
+			if (arg === "--category") {
+				const normalized = value.toLowerCase();
+				if (isChallengeCategory(normalized)) category = normalized;
+				else
+					diagnostics.push({
+						type: "error",
+						message: `--category must be one of: ${CHALLENGE_CATEGORIES.join(", ")}`,
+					});
+			} else if (arg === "--description") description = value;
+			else if (arg === "--target") target = value;
 			else if (arg === "--scope-file") scopeFile = value;
 			else if (arg === "--budget") budget.push(value);
 			else if (arg === "--config") config = value;
@@ -90,6 +106,8 @@ export function parseArgs(argv: readonly string[]): Args {
 		web: web || webIntake || webHost !== undefined || serve,
 		webIntake,
 		diagnostics,
+		...(category !== undefined ? { category } : {}),
+		...(description !== undefined ? { description } : {}),
 		...(target !== undefined ? { target } : {}),
 		...(scopeFile !== undefined ? { scopeFile } : {}),
 		...(budget.length > 0 ? { budget } : {}),
@@ -104,11 +122,13 @@ export function printHelp(): void {
 	console.log(`${APP_NAME} — CTF recursive Tree-GoT agent
 
 Usage:
-  ${APP_NAME} [--target <url|host>] [options]
+  ${APP_NAME} [--category <direction>] [--description <text>] [--target <url|host>] [options]
   ${APP_NAME} --serve [--web-host <host>] [--web-token <token>]
 
 Options:
-  --target <url|host>       Authorized CTF target
+  --category <direction>    Challenge direction: web, pwn, re, crypto, misc
+  --description <text>      Required challenge description
+  --target <url|host>       Optional authorized remote target
   --scope-file <path>       JSON scope and constraints file
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json

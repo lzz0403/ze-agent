@@ -35,7 +35,7 @@ import { normalizeTurnOutput } from "./output.ts";
 import { renderRefillTurn, renderRevivalResumeTurn, renderTaskTurn, renderWakeTurn } from "./prompts.ts";
 import { childrenDead, ideaDead, killIdea, ownerOfIdea, reviveIdea } from "./tree/death.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
-import { verifiedRemoteFlag } from "./tree/flag.ts";
+import { verifiedFlagProof } from "./tree/flag.ts";
 import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
 import { mergeRecords, validateRecord } from "./tree/merge.ts";
 import { projectionFor } from "./tree/projection.ts";
@@ -648,6 +648,7 @@ export class Engine {
 		});
 		const validateSubmission: ValidateSubmission = (details) => {
 			const currentTree = this.forest.trees[turn.tree] ?? tree;
+			const expectedProofSource = this.deps.scope.target === undefined ? "local" : "remote";
 			const normalized = normalizeTurnOutput(details, {
 				tree: currentTree,
 				author: agent.id,
@@ -659,6 +660,10 @@ export class Engine {
 			const batchFingerprints = new Set<string>();
 			for (const record of normalized.records) {
 				if (record.kind === "exhaustion") continue;
+				if (record.kind === "flag" && record.payload.source !== expectedProofSource) {
+					rejections.push(`flag ${record.id}: proof source must be "${expectedProofSource}" for this challenge`);
+					continue;
+				}
 				const problem = validateRecord(currentTree, record, batchFingerprints);
 				if (problem) {
 					rejections.push(`${record.kind} ${record.id}: ${problem}`);
@@ -822,15 +827,16 @@ export class Engine {
 			spawned.push(childID);
 		}
 
-		// §6: first verified flag wins; the forest halts (§14.9).
+		// §6: first verified flag matching the challenge mode wins.
 		if (!this.forest.flag) {
+			const expectedSource = this.deps.scope.target === undefined ? "local" : "remote";
 			for (const record of Object.values(next.records)) {
 				if (record.kind !== "flag" || before.records[record.id] !== undefined) continue;
 				const observation = next.records[record.refs[0] ?? ""];
-				if (verifiedRemoteFlag(record.payload, observation)) {
+				if (verifiedFlagProof(record.payload, observation, expectedSource)) {
 					const flag = String((record.payload as { candidateFlag?: unknown }).candidateFlag);
 					this.forest = { ...this.forest, flag };
-					this.emit("flag", `${record.id} passed the deterministic remote flag gate`);
+					this.emit("flag", `${record.id} passed the deterministic ${expectedSource} flag gate`);
 					this.halted = true;
 					this.queue.length = 0;
 					void this.deps.runner.shutdownAll();

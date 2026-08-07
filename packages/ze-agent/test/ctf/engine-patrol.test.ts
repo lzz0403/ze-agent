@@ -19,7 +19,13 @@ import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import { createScriptedModels, lastPromptText, providerError, type ScriptStep, submit } from "./fakes.ts";
 
-const SCOPE: ConfirmedScope = { target: "https://target.htb", allowed: [], constraints: [] };
+const SCOPE: ConfirmedScope = {
+	category: "web",
+	description: "Probe the authorized web target",
+	target: "https://target.htb",
+	allowed: [],
+	constraints: [],
+};
 
 let worktree: string;
 
@@ -434,8 +440,8 @@ describe("flag end (§6, §14.9)", () => {
 			"t1/a0": [
 				submit({
 					action: "flag",
-					remoteExploit: {
-						status: "verified",
+					solutionProof: {
+						source: "remote",
 						target: "https://target.htb",
 						command: "curl https://target.htb/admin",
 						candidateFlag: "flag{real-flag-123}",
