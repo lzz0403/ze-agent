@@ -584,8 +584,10 @@ describe("skills API (§13.9, §13.7)", () => {
 		const api = createSkillsApi(skillsDir);
 
 		const list = (await api.list()) as { skills: { name: string; description: string }[] };
-		expect(list.skills).toHaveLength(1);
-		expect(list.skills[0]).toMatchObject({ name: "web-sqli", description: "SQL injection tradecraft" });
+		// the user entry plus the bundled base library (§13.7)
+		const userSkill = list.skills.find((s) => s.name === "web-sqli");
+		expect(userSkill).toMatchObject({ name: "web-sqli", description: "SQL injection tradecraft" });
+		expect(list.skills.some((s) => s.name === "ctf-web")).toBe(true);
 
 		const body = (await api.body("web-sqli")) as { content: string };
 		expect(body.content).toContain("error-based probes");

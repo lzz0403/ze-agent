@@ -235,7 +235,10 @@ describe("runIntake state machine (§16/F2)", () => {
 		const io = scriptedIo(["", "", "yes"]);
 		const result = await runIntake(io, baseOptions({ target: "https://target.htb" }));
 		expect(result.outcome).toBe("run");
-		expect(result.skills!.map((s) => s.name)).toEqual(["web-sqli"]);
+		const names = result.skills!.map((s) => s.name);
+		expect(names).toContain("web-sqli");
+		// the bundled base library is always present (§13.7)
+		expect(names).toContain("ctf-web");
 		expect(io.output).toContain("skill warning");
 		expect(io.output).toContain("description is required");
 	});

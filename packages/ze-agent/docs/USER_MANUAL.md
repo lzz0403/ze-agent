@@ -147,12 +147,18 @@ Runtime override (active run): the web **Budgets** form or
 
 ## 4. Skills — Your Tradecraft Library
 
-Skills are **user-authored** playbooks; ze-agent ships only the loader and the
-format guide (`packages/ze-agent/skills/README.md` + `skills/template/SKILL.md`),
-never pre-written content.
+Skills are playbooks the agent routes on. ze-agent ships a **bundled base
+library** (`ctf-web`, `re-unicorn-emulation`) embedded into every build —
+zero setup, works out of the box, and the `bun compile` binary / Docker
+image are self-contained (no skill volume mounts). Your own skills layer
+on top, and a same-named user skill **overrides** the bundled one. The
+format guide lives at `packages/ze-agent/skills/README.md` +
+`skills/template/SKILL.md`.
 
 - **Location:** `~/.ze-agent/skills/<skill-name>/SKILL.md` (one directory per
-  skill; attachments live beside `SKILL.md`).
+  skill; attachments live beside `SKILL.md`). The bundled base is
+  materialized to the `~/.ze-agent/skills-bundled/` cache on every
+  discovery — never edit that directory, it is fully overwritten.
 - **Format:** YAML frontmatter — `name` (must equal the directory name,
   lowercase-hyphen), `description` (the routing line agents see), optional
   `disable-model-invocation`. The body follows the template: Checklist →

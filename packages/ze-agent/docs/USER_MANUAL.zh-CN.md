@@ -137,9 +137,9 @@ CLI 覆盖:`--budget maxTrees=2 --budget maxTotalNodes=12`(可重复)。
 
 ## 4. 技能库——你的套路知识层
 
-技能是**用户自编**的打法手册;ze-agent 只提供加载机制和格式指南(`packages/ze-agent/skills/README.md` + `skills/template/SKILL.md`),不预写任何内容。
+技能是 agent 用来路由的打法手册。ze-agent 自带**内嵌底座技能库**(`ctf-web`、`re-unicorn-emulation`),随构建产物嵌入——零安装开箱即用,`bun compile` 二进制和 Docker 镜像完全自包含(无需挂载技能目录)。你的自编技能叠加其上,同名用户技能**覆盖**底座。格式指南见 `packages/ze-agent/skills/README.md` + `skills/template/SKILL.md`。
 
-- **位置**:`~/.ze-agent/skills/<技能名>/SKILL.md`(一技能一目录;附件放在 `SKILL.md` 旁边)。
+- **位置**:`~/.ze-agent/skills/<技能名>/SKILL.md`(一技能一目录;附件放在 `SKILL.md` 旁边)。底座技能在每次发现时物化到 `~/.ze-agent/skills-bundled/` 缓存目录——不要手改,每次全量覆写。
 - **格式**:YAML frontmatter——`name`(必须等于目录名,小写连字符)、`description`(agent 用来路由判断的一行)、可选 `disable-model-invocation`。正文按模板五段:Checklist → 工具命令速查 → Payload 样例 → 判据(什么算有戏)→ 已知死路。
 - **agent 怎么用**:系统提示词只列 `name` + `description`(渐进披露);agent 按需用 `load_skill(name)` 工具拉取正文——不加载不占上下文。启动 run 时会发现技能库并打印清单。
 - **三层分工**:提示词是行为规则,黑板是本案事实,技能是可复用套路。本案死路进黑板(死 idea 记录);全局死路进技能。

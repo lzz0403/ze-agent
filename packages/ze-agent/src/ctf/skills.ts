@@ -1,11 +1,16 @@
 /**
- * skills.ts — discovery of the user's tradecraft library (§13.7).
+ * skills.ts — discovery of the two-layer tradecraft library (§13.7).
  *
- * Skills are the user's own tradecraft: ze-agent ships only the loading
- * mechanism and the format guide (packages/ze-agent/skills/README.md), never
- * pre-written content. The primary library lives at `~/.ze-agent/skills/` —
- * one directory per skill containing a `SKILL.md` (frontmatter `name` must
- * match the directory, `description` required).
+ * The library has two tiers: a bundled base embedded into the build artifacts
+ * (packages/ze-agent/skills-bundled/, compiled into skills-embedded.ts by
+ * scripts/build-skills.mjs so `bun compile` binaries stay self-contained) and
+ * the user's own increment at `~/.ze-agent/skills/` — one directory per skill
+ * containing a `SKILL.md` (frontmatter `name` must match the directory,
+ * `description` required). A same-named user skill overrides the bundled one.
+ *
+ * The bundled tier is materialized to a cache directory (~/.ze-agent/
+ * skills-bundled/, full overwrite on every discovery) because `load_skill`
+ * and relative skill attachments need real on-disk paths.
  *
  * Discovery uses pi's `loadSourcedSkills` (via pi.ts, P0.3) so upstream
  * format drift surfaces in one place. Only `name` + `description` ever enter
@@ -13,10 +18,12 @@
  * `load_skill` tool (F3, §13.6).
  */
 
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { loadSourcedSkills, NodeExecutionEnv, type Skill, type SkillDiagnostic } from "./pi.ts";
+import { EMBEDDED_SKILLS } from "./skills-embedded.ts";
 
 /**
  * Windows workaround, applied OUTSIDE packages/agent (§13.1 rule 1): pi's
@@ -62,7 +69,30 @@ export function getUserSkillsDir(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "skills");
 }
 
-export type SkillSource = "user";
+/**
+ * Cache the bundled base skills are materialized to: ~/.ze-agent/
+ * skills-bundled/. A cache, not user data — fully overwritten on every
+ * discovery, never edited by hand.
+ */
+export function getBundledSkillsDir(): string {
+	return join(dirname(getUserSkillsDir()), "skills-bundled");
+}
+
+/**
+ * Materialize the embedded base skills onto disk so `load_skill` and
+ * relative skill attachments can read real paths. Full overwrite: stale
+ * files from older versions cannot linger.
+ */
+export async function syncBundledSkills(targetDir: string = getBundledSkillsDir()): Promise<void> {
+	await rm(targetDir, { recursive: true, force: true });
+	for (const [key, content] of Object.entries(EMBEDDED_SKILLS)) {
+		const path = join(targetDir, key);
+		await mkdir(dirname(path), { recursive: true });
+		await writeFile(path, content, "utf8");
+	}
+}
+
+export type SkillSource = "user" | "bundled";
 
 export interface DiscoveredSkills {
 	readonly skills: readonly Skill[];
@@ -70,14 +100,26 @@ export interface DiscoveredSkills {
 }
 
 /**
- * Discover every skill under `skillsDir` (default: ~/.ze-agent/skills/).
- * A missing directory is not an error — the library is optional.
+ * Discover the merged library: the bundled base (materialized to
+ * `bundledDir` first) plus every user skill under `skillsDir` (default:
+ * ~/.ze-agent/skills/). Missing directories are not errors. pi's
+ * loadSourcedSkills does not dedupe across sources, so the same-named skill
+ * is resolved here: bundled loads first, user second — the user wins.
  */
-export async function discoverUserSkills(skillsDir: string = getUserSkillsDir()): Promise<DiscoveredSkills> {
+export async function discoverSkills(
+	skillsDir: string = getUserSkillsDir(),
+	bundledDir: string = getBundledSkillsDir(),
+): Promise<DiscoveredSkills> {
+	await syncBundledSkills(bundledDir);
 	const env = new SlashNormalizingEnv({ cwd: process.cwd() });
-	const result = await loadSourcedSkills(env, [{ path: skillsDir, source: "user" as const }]);
+	const result = await loadSourcedSkills(env, [
+		{ path: bundledDir, source: "bundled" as const },
+		{ path: skillsDir, source: "user" as const },
+	]);
+	const byName = new Map<string, Skill>();
+	for (const { skill } of result.skills) byName.set(skill.name, skill);
 	return {
-		skills: result.skills.map(({ skill }) => skill),
+		skills: [...byName.values()],
 		diagnostics: result.diagnostics,
 	};
 }

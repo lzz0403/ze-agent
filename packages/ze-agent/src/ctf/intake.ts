@@ -40,7 +40,7 @@ import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } fro
 import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
-import { discoverUserSkills } from "./skills.ts";
+import { discoverSkills } from "./skills.ts";
 import type { Budgets } from "./tree/types.ts";
 import { startWebControlPlane, type WebControlPlane } from "./web/server.ts";
 
@@ -340,7 +340,7 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 		const confirm = await io.ask("Confirm this scope and start the run? [yes/no/edit, empty aborts]");
 		if (isYes(confirm)) {
 			// ---- run ---------------------------------------------------------------
-			const skills = await discoverUserSkills(options.skillsDir);
+			const skills = await discoverSkills(options.skillsDir);
 			for (const diagnostic of skills.diagnostics) {
 				io.print(chalk.yellow(`skill warning (${diagnostic.path}): ${diagnostic.message}`));
 			}

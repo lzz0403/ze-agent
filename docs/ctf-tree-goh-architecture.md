@@ -876,15 +876,34 @@ attack image.
 
 ### 13.7 Skill System
 
-**Principle: skills are the user's own tradecraft library.** `ze-agent`
-ships the loading mechanism and format documentation — **never
-pre-written skill content**. All skill knowledge is user-authored.
+**Principle: a two-layer tradecraft library.** `ze-agent` ships a bundled
+base of skills embedded into its build artifacts, and the user layers
+their own tradecraft on top at `~/.ze-agent/skills/`. A same-named user
+skill overrides the bundled one.
 
 - **Separation of layers**: prompts = behavior rules; the blackboard =
   case facts; skills = reusable tradecraft.
-- **Locations**: `~/.ze-agent/skills/` is the primary, user-authored
-  library. The package ships only `skills/README.md` — the format guide
-  plus one commented template `SKILL.md` — and no generated playbooks.
+- **Locations**: `~/.ze-agent/skills/` is the user-authored increment.
+  `packages/ze-agent/skills-bundled/` is the bundled base (currently
+  `ctf-web` + `re-unicorn-emulation`). The package also ships
+  `skills/README.md` — the format guide plus one commented template
+  `SKILL.md` — for writing your own.
+- **Embedding**: `bun compile` binaries cannot read loose files
+  (`import.meta.url` points into the binary's virtual filesystem), so
+  `scripts/build-skills.mjs` compiles every file under `skills-bundled/`
+  into the generated, committed `src/ctf/skills-embedded.ts`
+  (`EMBEDDED_SKILLS: Record<relativePath, content>`) on every
+  `npm run build`. The compiled binary and the Docker image are therefore
+  self-contained — no skill volume mounts needed.
+- **Runtime materialization**: `load_skill` and relative skill attachments
+  need real on-disk paths, so `discoverSkills` first materializes the
+  embedded base to the cache directory `~/.ze-agent/skills-bundled/`
+  (`syncBundledSkills`, a full overwrite — a cache, not user data; stale
+  files from older versions cannot linger).
+- **Merge**: pi's `loadSourcedSkills` does not dedupe across sources, so
+  `discoverSkills` loads bundled first and user second and resolves
+  same-named skills by name — the user wins. Diagnostics from both tiers
+  are passed through with their source tag.
 - **Format** (pi-native): one directory per skill containing `SKILL.md`;
   frontmatter `name` (must match the directory), `description`, optional
   `disable-model-invocation`; the body carries the checklist, tool-command
@@ -2288,9 +2307,9 @@ skill dropped into `~/.ze-agent/skills/` is discovered and listed.
 4. Tests: store round-trip, confinement (`../..` escapes rejected), queue
    serialization under concurrent mutations, intake transitions.
 5. Skills scaffold (§13.7): `skills/README.md` format guide plus one
-   commented template `SKILL.md` (no pre-written content — skills are
-   user-authored), and `~/.ze-agent/skills/` discovery via
-   `loadSourcedSkills`.
+   commented template `SKILL.md`, the bundled base in `skills-bundled/`
+   embedded by `scripts/build-skills.mjs`, and two-layer discovery
+   (bundled + `~/.ze-agent/skills/`, user wins) via `loadSourcedSkills`.
 
 Exit: F2 tests green; confirming a scope in the CLI creates
 `<worktree>/.ctf/<runID>/forest.json` on disk; a skill dropped into

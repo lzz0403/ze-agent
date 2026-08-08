@@ -13,7 +13,7 @@ import type { Args } from "../cli/args.ts";
 import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import { printZeBanner } from "./intake.ts";
 import { createLiveModelsFromEnv, type LiveApiConfig, type RoleModelNames } from "./run.ts";
-import { discoverUserSkills } from "./skills.ts";
+import { discoverSkills } from "./skills.ts";
 import { startWebControlPlane } from "./web/server.ts";
 import { createSettingsStore, createSkillsApi } from "./web/settings.ts";
 import { RunManager } from "./web/supervisor.ts";
@@ -58,7 +58,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		);
 	}
 
-	const skills = await discoverUserSkills();
+	const skills = await discoverSkills();
 	for (const diagnostic of skills.diagnostics) {
 		console.error(chalk.yellow(`skill warning (${diagnostic.path}): ${diagnostic.message}`));
 	}

@@ -16,7 +16,7 @@
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ConfigError, getUserConfigPath, parseZeAgentConfig, type ZeAgentConfig } from "../config.ts";
-import { discoverUserSkills } from "../skills.ts";
+import { discoverSkills } from "../skills.ts";
 import type { SettingsApi, SkillsApi } from "./api.ts";
 
 export interface SettingsStoreOptions {
@@ -93,7 +93,7 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsApi 
 export function createSkillsApi(skillsDir?: string): SkillsApi {
 	return {
 		async list() {
-			const result = await discoverUserSkills(skillsDir);
+			const result = await discoverSkills(skillsDir);
 			return {
 				skills: result.skills.map((skill) => ({
 					name: skill.name,
@@ -104,7 +104,7 @@ export function createSkillsApi(skillsDir?: string): SkillsApi {
 			};
 		},
 		async body(name: string) {
-			const result = await discoverUserSkills(skillsDir);
+			const result = await discoverSkills(skillsDir);
 			const skill = result.skills.find((entry) => entry.name === name);
 			if (skill === undefined) return undefined;
 			return { name: skill.name, description: skill.description, content: skill.content };
