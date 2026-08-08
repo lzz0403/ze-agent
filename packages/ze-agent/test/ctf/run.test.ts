@@ -9,9 +9,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	createLiveModelsFromEnv,
 	InteractiveConsole,
+	parseFlagCommand,
 	parseReviveCommand,
 	type ReviveTarget,
 } from "../../src/ctf/run.ts";
+import type { PendingFlag, RejectedFlag } from "../../src/ctf/tree/types.ts";
 
 describe("parseReviveCommand (§14.19)", () => {
 	it("parses `revive <recordID> <reason>` with a multi-word reason", () => {
@@ -35,27 +37,45 @@ describe("parseReviveCommand (§14.19)", () => {
 	});
 });
 
-describe("InteractiveConsole (§14.19 input layer)", () => {
-	function makeConsole(lines: string[], reviveResult: { ok: boolean; error?: string } = { ok: true }) {
-		const queue = [...lines];
-		const prints: string[] = [];
-		const reviveCalls: [string, string][] = [];
-		const engine: ReviveTarget = {
-			revive: async (recordID, reason) => {
-				reviveCalls.push([recordID, reason]);
-				return reviveResult;
-			},
-		};
-		const ctl = new AbortController();
-		const console_ = new InteractiveConsole(
-			async () => queue.shift(),
-			engine,
-			ctl,
-			(text) => prints.push(text),
-		);
-		return { console_, prints, reviveCalls, ctl };
-	}
+function makeConsole(lines: string[], reviveResult: { ok: boolean; error?: string } = { ok: true }) {
+	const queue = [...lines];
+	const prints: string[] = [];
+	const reviveCalls: [string, string][] = [];
+	const flagCalls: [string, string, string?][] = [];
+	let pending: PendingFlag[] = [];
+	const rejected: RejectedFlag[] = [];
+	const engine: ReviveTarget = {
+		revive: async (recordID, reason) => {
+			reviveCalls.push([recordID, reason]);
+			return reviveResult;
+		},
+		confirmFlag: async (recordId) => {
+			flagCalls.push(["accept", recordId]);
+			const found = pending.some((entry) => entry.recordId === recordId);
+			if (found) pending = pending.filter((entry) => entry.recordId !== recordId);
+			return found ? { ok: true } : { ok: false, error: `no pending flag candidate for record "${recordId}"` };
+		},
+		rejectFlag: async (recordId, reason) => {
+			flagCalls.push(["reject", recordId, reason]);
+			const entry = pending.find((candidate) => candidate.recordId === recordId);
+			if (entry === undefined) return { ok: false, error: `no pending flag candidate for record "${recordId}"` };
+			pending = pending.filter((candidate) => candidate.recordId !== recordId);
+			rejected.push({ recordId, candidateFlag: entry.candidateFlag, reason, at: 1 });
+			return { ok: true };
+		},
+		flagQueue: () => ({ pending, rejected }),
+	};
+	const ctl = new AbortController();
+	const console_ = new InteractiveConsole(
+		async () => queue.shift(),
+		engine,
+		ctl,
+		(text) => prints.push(text),
+	);
+	return { console_, prints, reviveCalls, flagCalls, ctl, seedPending: (entry: PendingFlag) => pending.push(entry) };
+}
 
+describe("InteractiveConsole (§14.19 input layer)", () => {
 	it("intercepts revive before prompt dispatch and applies it through the engine", async () => {
 		const { console_, prints, reviveCalls } = makeConsole(["revive t2/r7 WAF bypass exists"]);
 		await console_.run();
@@ -104,13 +124,86 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 		const ctl = new AbortController();
 		const hanging = new InteractiveConsole(
 			() => new Promise<string | undefined>(() => undefined), // never resolves
-			{ revive: async () => ({ ok: true }) },
+			{
+				revive: async () => ({ ok: true }),
+				confirmFlag: async () => ({ ok: true }),
+				rejectFlag: async () => ({ ok: true }),
+				flagQueue: () => ({ pending: [], rejected: [] }),
+			},
 			ctl,
 			() => undefined,
 		);
 		const runDone = hanging.run();
 		ctl.abort();
 		await runDone; // must resolve despite the never-resolving nextLine
+	});
+});
+
+describe("parseFlagCommand (§14.9/F12)", () => {
+	it("parses the list, accept, and reject forms", () => {
+		expect(parseFlagCommand("flag")).toEqual({ action: "list" });
+		expect(parseFlagCommand("  FLAG   ")).toEqual({ action: "list" });
+		expect(parseFlagCommand("flag accept t1/r5")).toEqual({ action: "accept", recordId: "t1/r5" });
+		expect(parseFlagCommand("flag reject t1/r5")).toEqual({
+			action: "reject",
+			recordId: "t1/r5",
+			reason: "no reason given",
+		});
+		expect(parseFlagCommand("flag reject t1/r5 looks fabricated")).toEqual({
+			action: "reject",
+			recordId: "t1/r5",
+			reason: "looks fabricated",
+		});
+	});
+
+	it("rejects malformed flag lines and ignores non-flag lines", () => {
+		expect(parseFlagCommand("flag accept")).toBe("invalid");
+		expect(parseFlagCommand("flag blah t1/r5")).toBe("invalid");
+		expect(parseFlagCommand("flagger accept t1/r5")).toBeUndefined();
+		expect(parseFlagCommand("hello")).toBeUndefined();
+	});
+});
+
+describe("InteractiveConsole flag commands (§14.9/F12)", () => {
+	it("`flag` lists the operator queue", async () => {
+		const { console_, prints, seedPending } = makeConsole(["flag"]);
+		seedPending({ recordId: "t1/r5", tree: "t1/a0", candidateFlag: "flag{abc}", command: "cat /flag", at: 1 });
+		await console_.run();
+		const output = prints.join("\n");
+		expect(output).toContain("t1/r5");
+		expect(output).toContain("flag{abc}");
+		expect(output).toContain("cat /flag");
+	});
+
+	it("`flag accept` confirms through the engine; unknown records explain themselves", async () => {
+		const { console_, prints, flagCalls, seedPending } = makeConsole(["flag accept t1/r5", "flag accept t1/r9"]);
+		seedPending({ recordId: "t1/r5", tree: "t1/a0", candidateFlag: "flag{abc}", command: "cat /flag", at: 1 });
+		await console_.run();
+		expect(flagCalls).toEqual([
+			["accept", "t1/r5"],
+			["accept", "t1/r9"],
+		]);
+		expect(prints.some((p) => p.includes("flag confirmed"))).toBe(true);
+		expect(prints.some((p) => p.includes("flag accept rejected") && p.includes("t1/r9"))).toBe(true);
+	});
+
+	it("`flag reject` forwards the default and the explicit reason", async () => {
+		const { console_, prints, flagCalls, seedPending } = makeConsole(["flag reject t1/r5", "flag reject t1/r6 made up"]);
+		seedPending({ recordId: "t1/r5", tree: "t1/a0", candidateFlag: "flag{abc}", command: "cat /flag", at: 1 });
+		seedPending({ recordId: "t1/r6", tree: "t1/a0", candidateFlag: "flag{def}", command: "./solve", at: 2 });
+		await console_.run();
+		expect(flagCalls).toEqual([
+			["reject", "t1/r5", "no reason given"],
+			["reject", "t1/r6", "made up"],
+		]);
+		expect(prints.filter((p) => p.includes("candidate rejected"))).toHaveLength(2);
+	});
+
+	it("a malformed flag line prints usage and never reaches the engine", async () => {
+		const { console_, prints, flagCalls } = makeConsole(["flag accept"]);
+		await console_.run();
+		expect(flagCalls).toHaveLength(0);
+		expect(prints.some((p) => p.includes("usage: flag"))).toBe(true);
 	});
 });
 

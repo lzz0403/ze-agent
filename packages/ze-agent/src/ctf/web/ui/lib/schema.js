@@ -15,6 +15,10 @@ export const BUDGET_KEYS = [
 	["maxAgentRespawns", "代理重生上限"],
 	["maxConsecutiveAgentFailures", "连续失败熔断阈值"],
 	["patrolIntervalSec", "巡逻间隔 (s)"],
+	["mainReconTimeoutSec", "Main 侦察总时长 (s)"],
+	["mainReconMaxToolCalls", "Main 侦察工具上限"],
+	["mainReconCommandTimeoutSec", "Main 侦察单命令超时 (s)"],
+	["mainRouteTimeoutSec", "Main 路由阶段超时 (s)"],
 ];
 
 export const MODEL_FIELDS = [

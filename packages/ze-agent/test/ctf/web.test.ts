@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
 import type { Budgets, Forest } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
+import { parseRunIDTimestamp } from "../../src/ctf/web/api.ts";
 import { startWebControlPlane, type WebControlPlane } from "../../src/ctf/web/server.ts";
 import { makeTree } from "./tree/helpers.ts";
 
@@ -29,6 +30,37 @@ async function fixtureRun(): Promise<{ runID: string; forest: Forest; store: Bla
 }
 
 describe("F6 web control plane", () => {
+	it("parses the runID timestamp fallback (F12 run timing)", () => {
+		expect(parseRunIDTimestamp("run-20260802-101212-abcd")).toBe(new Date(2026, 7, 2, 10, 12, 12).getTime());
+		expect(parseRunIDTimestamp("20260802-120000-fixture")).toBeUndefined(); // no run- prefix
+		expect(parseRunIDTimestamp("run-not-a-date")).toBeUndefined();
+		expect(parseRunIDTimestamp("")).toBeUndefined();
+	});
+
+	it("projects startedAt/finishedAt in the runs list, falling back to the runID timestamp", async () => {
+		// a current run: createRun stamped startedAt; finish it via saveForest
+		const fixture = await fixtureRun();
+		const forest = await fixture.store.loadForest();
+		expect(typeof forest.startedAt).toBe("number");
+		await fixture.store.saveForest({ ...forest, finishedAt: (forest.startedAt ?? 0) + 61_000 });
+
+		// a pre-F12 run: no startedAt on disk — the runID timestamp is the fallback
+		const legacyID = "run-20260802-101212-abcd";
+		const legacy = await BlackboardStore.createRun(worktree, legacyID, DEFAULT_BUDGETS);
+		await legacy.saveForest({ runID: legacyID, trees: {}, budgets: DEFAULT_BUDGETS }); // strip startedAt
+
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		const { runs } = (await fetch(`${controlPlane.url}/api/runs`).then((response) => response.json())) as {
+			runs: { id: string; startedAt: number; finishedAt?: number }[];
+		};
+		const current = runs.find((run) => run.id === fixture.runID);
+		expect(current?.startedAt).toBe(forest.startedAt);
+		expect(current?.finishedAt).toBe((forest.startedAt ?? 0) + 61_000);
+		const legacyRun = runs.find((run) => run.id === legacyID);
+		expect(legacyRun?.startedAt).toBe(new Date(2026, 7, 2, 10, 12, 12).getTime());
+		expect(legacyRun?.finishedAt).toBeUndefined();
+	});
+
 	it("serves the SPA and projects fixture runs", async () => {
 		await fixtureRun();
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
@@ -56,6 +88,9 @@ describe("F6 web control plane", () => {
 			fixture.forest = { ...fixture.forest, budgets: { ...fixture.forest.budgets, ...budgets } };
 			return { ok: true };
 		});
+		const confirmFlag = vi.fn(async () => ({ ok: true }));
+		const rejectFlag = vi.fn(async () => ({ ok: true }));
+		const flagQueue = () => ({ pending: [], rejected: [] });
 		const abort = new AbortController();
 		controlPlane.registerRun({
 			run: fixture.store.run,
@@ -74,6 +109,9 @@ describe("F6 web control plane", () => {
 				revive,
 				wake,
 				updateBudgets,
+				confirmFlag,
+				rejectFlag,
+				flagQueue,
 			},
 			abort,
 		});
@@ -98,6 +136,88 @@ describe("F6 web control plane", () => {
 		const intakeAnswer = controlPlane.intake.ask("Confirm this scope?");
 		expect((await post("/api/intake/confirm", { answer: "yes" })).status).toBe(200);
 		await expect(intakeAnswer).resolves.toBe("yes");
+	});
+
+	it("serves the §14.9/F12 operator flag queue endpoints", async () => {
+		const fixture = await fixtureRun();
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		const pendingEntry = {
+			recordId: "t1/r5",
+			tree: "t1/a0",
+			candidateFlag: "flag{abc}",
+			command: "cat /flag",
+			at: 1,
+		};
+		const confirmFlag = vi.fn(async (recordId: string) =>
+			recordId === "t1/r5" ? { ok: true } : { ok: false, error: `no pending flag candidate for record "${recordId}"` },
+		);
+		const rejectFlag = vi.fn(async () => ({ ok: true }));
+		controlPlane.registerRun({
+			run: fixture.store.run,
+			scope: { category: "web", description: "flag queue", target: "ctf.test", allowed: [], constraints: [] },
+			store: fixture.store,
+			engine: {
+				get state() {
+					return fixture.forest;
+				},
+				revive: async () => ({ ok: true }),
+				wake: async () => ({ ok: true }),
+				updateBudgets: async () => ({ ok: true }),
+				confirmFlag,
+				rejectFlag,
+				flagQueue: () => ({ pending: [pendingEntry], rejected: [] }),
+			},
+			abort: new AbortController(),
+		});
+		const post = (path: string, body: Record<string, unknown> = {}) =>
+			fetch(`${controlPlane!.url}${path}`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+
+		// the GET projects the queue off the engine state
+		fixture.forest = { ...fixture.forest, pendingFlags: [pendingEntry] };
+		const flags = (await fetch(`${controlPlane.url}/api/runs/${fixture.runID}/flags`).then((response) =>
+			response.json(),
+		)) as { pending: { recordId: string }[]; rejected: unknown[] };
+		expect(flags.pending.map((entry) => entry.recordId)).toEqual(["t1/r5"]);
+		expect(flags.rejected).toEqual([]);
+
+		// accept/reject dispatch to the engine and publish an SSE event
+		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5" })).status).toBe(200);
+		expect(confirmFlag).toHaveBeenCalledWith("t1/r5");
+		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r9" })).status).toBe(409);
+		expect((await post(`/api/runs/${fixture.runID}/flags/reject`, { recordId: "t1/r5" })).status).toBe(200);
+		expect(rejectFlag).toHaveBeenCalledWith("t1/r5", "no reason given");
+		expect((await post(`/api/runs/${fixture.runID}/flags/reject`, { recordId: "t1/r5", reason: "fabricated" })).status).toBe(
+			200,
+		);
+		expect(rejectFlag).toHaveBeenCalledWith("t1/r5", "fabricated");
+		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, {})).status).toBe(400);
+	});
+
+	it("reads the flag queue of an ended run from forest.json", async () => {
+		const fixture = await fixtureRun();
+		await fixture.store.saveForest({
+			...fixture.forest,
+			pendingFlags: [{ recordId: "t1/r7", tree: "t1/a0", candidateFlag: "flag{disk}", command: "./solve", at: 2 }],
+			rejectedFlags: [{ recordId: "t1/r6", candidateFlag: "flag{nope}", reason: "fabricated", at: 1 }],
+		});
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		// no registerRun: the run is not active — the queue comes off disk
+		const flags = (await fetch(`${controlPlane.url}/api/runs/${fixture.runID}/flags`).then((response) =>
+			response.json(),
+		)) as { pending: { candidateFlag: string }[]; rejected: { reason: string }[] };
+		expect(flags.pending.map((entry) => entry.candidateFlag)).toEqual(["flag{disk}"]);
+		expect(flags.rejected.map((entry) => entry.reason)).toEqual(["fabricated"]);
+		// mutating an inactive run is refused
+		const response = await fetch(`${controlPlane.url}/api/runs/${fixture.runID}/flags/accept`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ recordId: "t1/r7" }),
+		});
+		expect(response.status).toBe(409);
 	});
 
 	it("serves transcripts, artifacts, and SSE merge events", async () => {

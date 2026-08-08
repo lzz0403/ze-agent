@@ -123,17 +123,21 @@ Default credential file: `~/.kimi-code/credentials/kimi-code.json`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `maxTrees` | 4 | Live seed trees (a dead tree frees its slot). |
+| `maxTrees` | 6 | Live seed trees (a dead tree frees its slot). |
 | `maxDepth` | 5 | Max lineage length in a tree. |
 | `maxNodesPerTree` | 16 | Agents per tree. |
 | `maxTotalNodes` | 48 | Agents across the forest. |
 | `maxIdeasPerTurn` | 3 | Decomposition fan-out per agent turn. |
 | `maxRefillsPerIdea` | 2 | Refill questions per idea before forced death. |
-| `maxConcurrentAgents` | 3 | Agent turns running at once per run. |
+| `maxConcurrentAgents` | 6 | Agent turns running at once per run. |
 | `agentTurnTimeoutSec` | 600 | Per-turn timeout; a timeout is an execution failure. |
 | `maxAgentRespawns` | 2 | Same-session salvage continuations after timeout/provider failures. |
 | `maxConsecutiveAgentFailures` | 3 | Failed turns before the agent's wake circuit opens. |
 | `patrolIntervalSec` | 120 | Main-agent patrol cadence. |
+| `mainReconTimeoutSec` | 180 | Total wall time for one main-agent Scout (bounded recon) pass. |
+| `mainReconMaxToolCalls` | 12 | Maximum Scout tool executions before the Router phase. |
+| `mainReconCommandTimeoutSec` | 90 | Maximum single Scout Bash execution. |
+| `mainRouteTimeoutSec` | 60 | Router (submit-only seed turn) prompt/retry timeout. |
 
 CLI override: `--budget maxTrees=2 --budget maxTotalNodes=12` (repeatable).
 Runtime override (active run): the web **Budgets** form or
@@ -204,9 +208,15 @@ Pre-seed the intake from JSON (anything missing is still asked):
   "description": "Audit the authorized lab and recover the flag",
   "target": "https://target.htb",
   "scope": ["target.htb", "10.10.10.0/24"],
-  "constraints": ["no brute force on /login"]
+  "constraints": ["no brute force on /login"],
+  "flagTemplate": "flag\\{[0-9a-f]{32}\\}"
 }
 ```
+
+`flagTemplate` (also CLI `--flag-template <regex>` and the launch wizard
+field) is an optional flag format: a candidate must full-match it
+(`^(?:template)$`, anchored) or the deterministic gate auto-rejects it. A
+regex that does not compile is reported at intake and counts as a mismatch.
 
 ### 5.4 WebSocket targets (`ws://` / `wss://`) — the wsrx tunnel
 
@@ -246,8 +256,19 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 | Input | Effect |
 | --- | --- |
 | `revive <recordID> <reason>` | The only revival channel: flips a dead idea record back to `alive` (never cascades) and wakes its owner. Example: `revive t2/r7 a WAF bypass exists via encoding`. |
+| `flag` | Lists the operator flag queue: accepted flag, pending candidates (record ID, candidate, proof command), rejected strings. |
+| `flag accept <recordID>` | Confirms a pending candidate: the flag is set, the forest halts, and the run enters the terminal phase. |
+| `flag reject <recordID> [reason]` | Voids the candidate (the same string never pends again) and wakes its author with your reason so the chain keeps working. |
 | `quit` / `q` / `exit` / `abort` | Aborts the run; every session and blackboard stays on disk. |
 | `Ctrl+C` | Same as `quit` (root `AbortController`). |
+
+**Flags wait for you.** A candidate that passes the deterministic gate no
+longer ends the run by itself: it joins the pending queue (also shown in the
+web console) and the forest keeps working — other agents may submit further
+candidates, and a rejected candidate's string stays banned. While any
+candidate is pending the run refuses to finish, so an unanswered queue is
+never stranded. The same accept/reject entries exist in the web console
+(panel buttons and the input line).
 
 ### 5.6 The worktree — running inside a project folder
 
@@ -280,9 +301,11 @@ lists runs per worktree, so runs from different project folders stay separate.
 
 ### 5.7 What you get
 
-- **Flag found & verified** → targeted challenges require remote proof;
-  targetless challenges require local command output. Verify re-checks the
-  proof and the writeup carries the winning lineage.
+- **Flag found & confirmed** → a gate-passed candidate waits for your
+  `flag accept` (CLI or web console) before it counts; targeted challenges
+  require remote proof, targetless challenges require local command output.
+  Verify then independently re-runs the proof command and the writeup carries
+  the winning lineage.
 - **Forest exhausted** → the unresolved report: per-tree chains, death
   reasons, blocked agents, refused/untried ideas, your revivals.
 - Everything is preserved under `.ctf/<runID>/` ([§10](#10-run-artifacts)).
@@ -301,8 +324,8 @@ ze-agent --web-host 0.0.0.0 --web-token <≥16 chars> --target <url>  # remote a
 ```
 
 The plane serves runs, forest, trees, transcripts, artifacts and the live SSE
-feed, plus revive / wake / budgets / abort controls — the same entries as the
-CLI. Only one run is attached; history stays browsable.
+feed, plus revive / wake / budgets / abort / flag-confirmation controls — the
+same entries as the CLI. Only one run is attached; history stays browsable.
 
 ---
 
@@ -331,10 +354,10 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 
 | Page | What it does |
 | --- | --- |
-| **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags. Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
+| **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
 | **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. The user skill library is listed on the side. |
-| **Launch** | The wizard: required direction and description, optional Target, scope / constraints, budget overrides, and role-model overrides. Refusals (cap, missing model) include the full reason list. |
-| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, or plain text (answers an open question). Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
+| **Launch** | The wizard: required direction and description, optional Target, scope / constraints, an optional flag template (regex), budget overrides, and role-model overrides. Refusals (cap, missing model) include the full reason list. |
+| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, `flag accept/reject <recordID>`, or plain text (answers an open question). The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
 | **Intake** | Answers intake questions in the browser (single-run `--web-intake` posture). |
@@ -364,6 +387,9 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, or an answer). |
 | `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea` (unknown/alive → `409`). |
 | `POST /api/runs/:id/wake` | `{ agentID }` → the §7 wake path (running/dead → `409`). |
+| `GET /api/runs/:id/flags` | The operator flag queue: `{ flag?, pending, rejected }` (reads work for ended runs too). |
+| `POST /api/runs/:id/flags/accept` | `{ recordId }` → confirm a pending candidate: sets the flag and halts the run (`409` when unknown). |
+| `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → void the candidate (default reason `no reason given`) and wake its author. |
 | `POST /api/runs/:id/budgets` | Budget overrides → re-resolved, effective next admission. |
 | `POST /api/runs/:id/abort` | Root `AbortController` — the run ends aborted. |
 | `GET /api/settings` | Effective `ze-agent.json` (+ path, problems). |
@@ -378,7 +404,7 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 Every run lives in `<worktree>/.ctf/<runID>/`:
 
 ```
-forest.json                          # run manifest (budgets, tree list, flag)
+forest.json                          # run manifest (budgets, tree list, flag, operator flag queue)
 trees/<root>/blackboard.json         # the tree's full record set (evidence, dead ideas + reasons, revivals)
 trees/<root>/agents/<agentID>.json   # per-agent state
 trees/<root>/sessions/*.jsonl        # each agent's persistent harness session (replay/forensics)

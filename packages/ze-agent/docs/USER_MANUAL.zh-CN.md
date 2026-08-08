@@ -114,17 +114,21 @@ CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
-| `maxTrees` | 4 | 同时存活的种子树(死树让位)。 |
+| `maxTrees` | 6 | 同时存活的种子树(死树让位)。 |
 | `maxDepth` | 5 | 树内 lineage 最大长度。 |
 | `maxNodesPerTree` | 16 | 每棵树的 agent 数。 |
 | `maxTotalNodes` | 48 | 全森林 agent 数。 |
 | `maxIdeasPerTurn` | 3 | 每个 agent 轮次的分解扇出。 |
 | `maxRefillsPerIdea` | 2 | 每个 idea 的 refill 提问上限,到顶强制判死。 |
-| `maxConcurrentAgents` | 3 | 单 run 内并发的 agent 轮次。 |
+| `maxConcurrentAgents` | 6 | 单 run 内并发的 agent 轮次。 |
 | `agentTurnTimeoutSec` | 600 | 单轮超时;超时按执行失败处理。 |
 | `maxAgentRespawns` | 2 | 超时/供应商失败后,在同一会话内续跑的次数。 |
 | `maxConsecutiveAgentFailures` | 3 | 连续失败达到此值后打开唤醒熔断。 |
 | `patrolIntervalSec` | 120 | main agent 巡逻周期。 |
+| `mainReconTimeoutSec` | 180 | main agent 一轮 Scout(有界侦察)的总墙钟时间。 |
+| `mainReconMaxToolCalls` | 12 | Scout 工具执行次数上限,到顶进入 Router 阶段。 |
+| `mainReconCommandTimeoutSec` | 90 | Scout 单条 Bash 命令上限。 |
+| `mainRouteTimeoutSec` | 60 | Router(仅提交种子)提示/重试超时。 |
 
 CLI 覆盖:`--budget maxTrees=2 --budget maxTotalNodes=12`(可重复)。
 运行中覆盖(活跃 run):web 的 **Budgets** 表单或 `POST /api/runs/:id/budgets`。
@@ -176,9 +180,14 @@ Target 留空即可运行 RE、Crypto、Misc 等本地题。Main Agent 会先用
   "description": "审计授权靶场并获取 flag",
   "target": "https://target.htb",
   "scope": ["target.htb", "10.10.10.0/24"],
-  "constraints": ["no brute force on /login"]
+  "constraints": ["no brute force on /login"],
+  "flagTemplate": "flag\\{[0-9a-f]{32}\\}"
 }
 ```
+
+`flagTemplate`(也可用 CLI `--flag-template <regex>` 或启动向导的输入框)
+是可选的 flag 格式:候选必须**全串匹配**该正则(自动加 `^(?:…)$` 锚定),
+否则确定性闸门直接拒绝。编译不通过的正则会在 intake 报错,并按不匹配处理。
 
 ### 5.4 WebSocket 目标(`ws://` / `wss://`)——wsrx 隧道
 
@@ -216,8 +225,16 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 | 输入 | 效果 |
 | --- | --- |
 | `revive <recordID> <理由>` | 唯一复活通道:把死 idea 记录翻回 `alive`(绝不级联),并唤醒其属主。例:`revive t2/r7 编码绕过应该可行`。 |
+| `flag` | 列出 flag 确认队列:已确认的 flag、待确认候选(记录 ID、候选串、证明命令)、已拒绝的串。 |
+| `flag accept <recordID>` | 确认一个待确认候选:置位 flag、森林停摆、run 进入终局阶段。 |
+| `flag reject <recordID> [理由]` | 作废该候选(同一字符串不再进入队列),并带你的理由唤醒提交者继续干活。 |
 | `quit` / `q` / `exit` / `abort` | 中止 run;所有会话和黑板保留在盘上。 |
 | `Ctrl+C` | 等同 `quit`(根 `AbortController`)。 |
+
+**flag 由你拍板。** 通过确定性闸门的候选不再自动结束 run:它进入待确认
+队列(web 控制台同步显示),森林继续工作——其他 agent 还能提交别的候选,
+被拒绝的候选串永久封禁。只要有候选待确认,run 就拒绝 finish,欠着你一个
+决定就不会自己结束。web 控制台有同样的确认/拒绝入口(面板按钮或输入行)。
 
 ### 5.6 Worktree——在项目文件夹里运行
 
@@ -248,7 +265,7 @@ ZE_WORKSPACE=/path/to/your-project docker compose up -d
 
 ### 5.7 你会得到什么
 
-- **拿到 flag 且验证通过** → 有 Target 时要求远程证明,无 Target 时要求本地命令输出;森林停火后 verify 复核,writeup 携带 winning lineage。
+- **拿到 flag 且经你确认** → 过闸候选要等你的 `flag accept`(CLI 或 web 控制台)才算数;有 Target 时要求远程证明,无 Target 时要求本地命令输出。之后 verify 会实际重跑证明命令复核,writeup 携带 winning lineage。
 - **森林耗尽** → unresolved 报告:每棵树探索过的链、死亡原因、被阻 agent、被拒/未试的 idea、你的全部复活记录。
 - 一切保留在 `.ctf/<runID>/`(见 [§10](#10-运行产物))。
 
@@ -264,7 +281,7 @@ ze-agent --web-intake --target <url>  # intake 也在浏览器里答
 ze-agent --web-host 0.0.0.0 --web-token <≥16位> --target <url>  # 远程访问
 ```
 
-控制面提供:run 列表、森林、树、transcript、产物、SSE 实时流,以及 revive / wake / 预算 / abort 控制——与 CLI 完全同入口。单 run 附着;历史 run 可浏览。
+控制面提供:run 列表、森林、树、transcript、产物、SSE 实时流,以及 revive / wake / 预算 / abort / flag 确认控制——与 CLI 完全同入口。单 run 附着;历史 run 可浏览。
 
 ---
 
@@ -290,10 +307,10 @@ ze-agent --serve
 
 | 页面 | 功能 |
 | --- | --- |
-| **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
+| **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
 | **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
-| **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
-| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、或普通文本(回答待答问题)。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
+| **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、Flag 模板(regex,可选)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
+| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、`flag accept/reject <recordID>`、或普通文本(回答待答问题)。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
 | **接入确认** | 单 run 的 `--web-intake` 姿势下,在浏览器里回答 intake 问题。 |
@@ -320,6 +337,9 @@ ze-agent --serve
 | `POST /api/runs/:id/console/input` | 一行控制台输入(`revive…`、`wake <agent>`、或问题答案)。 |
 | `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea`(未知/存活 → `409`)。 |
 | `POST /api/runs/:id/wake` | `{ agentID }` → §7 唤醒路径(运行中/已死 → `409`)。 |
+| `GET /api/runs/:id/flags` | flag 确认队列:`{ flag?, pending, rejected }`(已结束的 run 也可读)。 |
+| `POST /api/runs/:id/flags/accept` | `{ recordId }` → 确认待确认候选:置位 flag 并停摆(未知记录 → `409`)。 |
+| `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → 作废候选(默认理由 `no reason given`)并唤醒提交者。 |
 | `POST /api/runs/:id/budgets` | 预算覆盖 → 重新解析,下一次准入生效。 |
 | `POST /api/runs/:id/abort` | 根 `AbortController`,run 以 aborted 结束。 |
 | `GET /api/settings` | 当前生效的 `ze-agent.json`(含路径、问题)。 |
@@ -334,7 +354,7 @@ ze-agent --serve
 每个 run 落在 `<worktree>/.ctf/<runID>/`:
 
 ```
-forest.json                          # run 清单(预算、树列表、flag)
+forest.json                          # run 清单(预算、树列表、flag、flag 确认队列)
 trees/<root>/blackboard.json         # 该树全部记录(证据、死 idea + 死因、复活史)
 trees/<root>/agents/<agentID>.json   # 每个 agent 的状态
 trees/<root>/sessions/*.jsonl        # 每个 agent 的持久会话(复盘/取证)

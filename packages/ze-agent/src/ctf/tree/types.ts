@@ -144,13 +144,41 @@ export interface SeedProposal {
 	readonly priority: number;
 }
 
+/**
+ * §14.9/F12: a flag candidate that passed the deterministic gate and now
+ * waits on the operator. Nothing halts until `confirmFlag` lands.
+ */
+export interface PendingFlag {
+	readonly recordId: string; // the blackboard flag record carrying the candidate
+	readonly tree: string; // root agent ID of the tree carrying the record
+	readonly candidateFlag: string;
+	readonly command: string; // the claimed proof command, for the operator's re-check
+	readonly at: number;
+}
+
+/** §14.9/F12: an operator-rejected candidate; the same string never pends again. */
+export interface RejectedFlag {
+	readonly recordId: string;
+	readonly candidateFlag: string;
+	readonly reason: string;
+	readonly at: number;
+}
+
 export interface Forest {
 	readonly runID: string;
 	readonly trees: Record<string, Tree>;
 	readonly budgets: Budgets;
 	readonly flag?: string;
+	/** Epoch ms when the run was created (F12 run timing; absent on older runs). */
+	readonly startedAt?: number;
+	/** Epoch ms when runForest ended (flag/finished/aborted); written once, never overwritten. */
+	readonly finishedAt?: number;
 	/** Seeds that lost the §3.1 priority truncation, kept for later planting. */
 	readonly leftoverSeeds?: readonly SeedProposal[];
+	/** §14.9/F12: gate-passed candidates awaiting operator confirmation. */
+	readonly pendingFlags?: readonly PendingFlag[];
+	/** §14.9/F12: operator-rejected candidates (rejection sticks to the string). */
+	readonly rejectedFlags?: readonly RejectedFlag[];
 }
 
 // ---------------------------------------------------------------------------
@@ -169,20 +197,28 @@ export interface Budgets {
 	readonly maxAgentRespawns: number; // harness respawns for infrastructure failures
 	readonly maxConsecutiveAgentFailures: number; // failed turns before the wake circuit opens
 	readonly patrolIntervalSec: number; // main agent patrol cadence
+	readonly mainReconTimeoutSec: number; // F11 total wall time for one main-agent Scout pass
+	readonly mainReconMaxToolCalls: number; // F11 maximum Scout tool executions
+	readonly mainReconCommandTimeoutSec: number; // F11 maximum one Scout bash execution
+	readonly mainRouteTimeoutSec: number; // F11 submit-only Router prompt timeout
 }
 
 export const DEFAULT_BUDGETS: Budgets = {
-	maxTrees: 4,
+	maxTrees: 6,
 	maxDepth: 5,
 	maxNodesPerTree: 16,
 	maxTotalNodes: 48,
 	maxIdeasPerTurn: 3,
 	maxRefillsPerIdea: 2,
-	maxConcurrentAgents: 3,
+	maxConcurrentAgents: 6,
 	agentTurnTimeoutSec: 600,
 	maxAgentRespawns: 2,
 	maxConsecutiveAgentFailures: 3,
 	patrolIntervalSec: 120,
+	mainReconTimeoutSec: 180,
+	mainReconMaxToolCalls: 12,
+	mainReconCommandTimeoutSec: 90,
+	mainRouteTimeoutSec: 60,
 };
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,8 @@ import {
 	renderProjection,
 	renderRefillTurn,
 	renderRevivalResumeTurn,
+	renderSeedRouteTurn,
+	renderSeedScoutTurn,
 	renderTaskTurn,
 	renderWakeTurn,
 	treeAgentSystemPrompt,
@@ -153,5 +155,61 @@ describe("renderProjection", () => {
 		const text = renderProjection(projection as never);
 		expect(text).toContain("DEAD — all children exhausted");
 		expect(text).toContain("### Dead ideas (do NOT re-tread)");
+	});
+});
+
+describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
+	const SCOUT_BUDGETS = {
+		maxTrees: 6,
+		mainReconTimeoutSec: 180,
+		mainReconMaxToolCalls: 12,
+		mainReconCommandTimeoutSec: 90,
+	};
+
+	it("renderSeedScoutTurn carries the challenge context, the recon philosophy and the hard bounds", () => {
+		const text = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS);
+		expect(text).toContain("Scout the challenge");
+		expect(text).toContain("https://target.htb"); // scope block
+		expect(text).toContain("Inspect the login application for a flag");
+		expect(text).toContain("10.10.10.0/24");
+		expect(text).toContain("no brute force on /login");
+		expect(text).toContain("bounded reconnaissance pass, not a solve");
+		expect(text).toContain("180 seconds"); // wall clock
+		expect(text).toContain("12 tool executions"); // tool-call cap
+		expect(text).toContain("90 seconds"); // per-command cap
+		expect(text).toContain("payload wording are one seed"); // diversity contract
+		expect(text).toContain("top 6 unique seeds"); // truncation contract
+		expect(text).toContain("leftovers");
+		expect(text).toContain("exactly one submit_seeds call");
+	});
+
+	it("renderSeedScoutTurn interpolates the user direction and never carries the strict preamble", () => {
+		const text = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS, { direction: "look at the JWT cookie" });
+		expect(text).toContain("User direction");
+		expect(text).toContain("look at the JWT cookie");
+		expect(text).not.toContain("previous answer produced no valid seeds");
+	});
+
+	it("renderSeedRouteTurn forbids probing and keeps the diversity/truncation contract", () => {
+		const text = renderSeedRouteTurn(SCOPE, { maxTrees: 6, mainRouteTimeoutSec: 60 });
+		expect(text).toContain("Reconnaissance is over");
+		expect(text).toContain("only tool now is submit_seeds");
+		expect(text).toContain("60 seconds");
+		expect(text).toContain("no further probing is possible");
+		expect(text).toContain("payload wording are one seed");
+		expect(text).toContain("top 6 unique seeds");
+		expect(text).toContain("leftovers");
+		expect(text).toContain("exactly one submit_seeds call");
+	});
+
+	it("renderSeedRouteTurn strict variant re-asks without restoring tools; direction is carried", () => {
+		const text = renderSeedRouteTurn(
+			SCOPE,
+			{ maxTrees: 6, mainRouteTimeoutSec: 60 },
+			{ strict: true, direction: "d" },
+		);
+		expect(text).toContain("previous answer produced no valid seeds");
+		expect(text).toContain("exactly one submit_seeds call and nothing else");
+		expect(text).toContain("User direction");
 	});
 });

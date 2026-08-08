@@ -30,7 +30,7 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		const forest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
 		expect(forest.runID).toBe("run-1");
 		expect(forest.trees).toEqual([]);
-		expect(forest.budgets.maxTrees).toBe(4);
+		expect(forest.budgets.maxTrees).toBe(6);
 		expect(forest.budgets.patrolIntervalSec).toBe(120);
 
 		const loaded = await store.loadForest();
@@ -41,6 +41,22 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 	it("refuses to clobber an existing run directory", async () => {
 		await BlackboardStore.createRun(worktree, "run-1");
 		await expect(BlackboardStore.createRun(worktree, "run-1")).rejects.toThrow("already exists");
+	});
+
+	it("persists run timing: startedAt at creation, finishedAt through saveForest (F12)", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1", undefined, 1_700_000_000_000);
+		let forest = await store.loadForest();
+		expect(forest.startedAt).toBe(1_700_000_000_000);
+		expect(forest.finishedAt).toBeUndefined();
+
+		await store.saveForest({ ...forest, finishedAt: 1_700_000_600_000 });
+		forest = await store.loadForest();
+		expect(forest.startedAt).toBe(1_700_000_000_000);
+		expect(forest.finishedAt).toBe(1_700_000_600_000);
+
+		// the injected timestamp is optional — the default is the wall clock
+		const store2 = await BlackboardStore.createRun(worktree, "run-2");
+		expect(typeof (await store2.loadForest()).startedAt).toBe("number");
 	});
 
 	it("rejects runIDs that would escape or nest (§17)", async () => {

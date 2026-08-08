@@ -127,6 +127,20 @@ describe("wizard payload validation (§13.9)", () => {
 		expect(spec?.roleModels.main).toBe("kimi/k3");
 	});
 
+	it("accepts a compiling flagTemplate and rejects a broken one (§6.1)", () => {
+		const ok = validateWizardPayload({
+			category: "web",
+			description: "Probe the authorized lab",
+			flagTemplate: "flag\\{[0-9a-f]{32}\\}",
+		});
+		expect(ok.problems).toEqual([]);
+		expect(ok.spec?.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+
+		const bad = validateWizardPayload({ category: "web", description: "x", flagTemplate: "(" });
+		expect(bad.spec).toBeUndefined();
+		expect(bad.problems.join("\n")).toMatch(/"flagTemplate" does not compile as a regex/);
+	});
+
 	it("rejects malformed fields with every problem listed", () => {
 		const { spec, problems } = validateWizardPayload({
 			scope: [""],

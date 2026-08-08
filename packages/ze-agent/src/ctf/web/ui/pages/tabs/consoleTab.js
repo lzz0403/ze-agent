@@ -1,16 +1,18 @@
 /**
  * consoleTab.js — the run console: result banner, pending-question card,
- * persistent input line (never re-rendered — fixes the input-wipe bug),
- * and a compact live event feed.
+ * the §14.9/F12 operator flag-confirmation panel (5s poll + "flag" SSE
+ * refresh), persistent input line (never re-rendered — fixes the input-wipe
+ * bug), and a compact live event feed.
  */
 
 import { h, patch } from "../../lib/dom.js";
-import { post } from "../../lib/api.js";
+import { api, post } from "../../lib/api.js";
 import { createEventFeed } from "../../components/eventfeed.js";
 import { sectionTitle } from "../../components/kit.js";
 import { toast } from "../../components/toast.js";
 
-const INPUT_HINT = 'revive <recordID> <原因> · wake <agentID> · quit —— 与 CLI 行语义一致；若有挂起问题，该行将作为回答。';
+const INPUT_HINT =
+	'revive <recordID> <原因> · wake <agentID> · flag accept/reject <recordID> · quit —— 与 CLI 行语义一致；若有挂起问题，该行将作为回答。';
 
 export async function mount(el, ctx) {
 	const { runID, stream } = ctx;
@@ -18,11 +20,12 @@ export async function mount(el, ctx) {
 	// --- data regions (safe to patch) -------------------------------------
 	const bannerSlot = h("div", { class: "banner-slot" });
 	const askSlot = h("div", { class: "ask-slot" });
+	const flagSlot = h("div", { class: "flag-slot" });
 
 	// --- persistent form regions (never re-created after mount) ------------
 	const input = h("input", {
 		name: "line",
-		placeholder: "revive <recordID> <原因> · wake <agentID> · quit",
+		placeholder: "revive <recordID> <原因> · wake <agentID> · flag accept/reject <recordID> · quit",
 		autocomplete: "off",
 		required: true,
 	});
@@ -61,6 +64,7 @@ export async function mount(el, ctx) {
 			{ class: "console-tab" },
 			bannerSlot,
 			askSlot,
+			flagSlot,
 			h(
 				"div",
 				{ class: "split" },
@@ -74,6 +78,93 @@ export async function mount(el, ctx) {
 			),
 		),
 	);
+
+	// --- §14.9/F12 operator flag queue -------------------------------------
+	const flagsUrl = `/api/runs/${encodeURIComponent(runID)}/flags`;
+
+	async function decideFlag(entry, action) {
+		try {
+			if (action === "accept") {
+				await post(`${flagsUrl}/accept`, { recordId: entry.recordId });
+				toast(`已确认 flag：${entry.candidateFlag}`);
+			} else {
+				const reason = prompt(`拒绝候选 ${entry.recordId} 的理由（留空 = 无理由；取消 = 不操作）:`, "");
+				if (reason === null) return;
+				await post(`${flagsUrl}/reject`, { recordId: entry.recordId, reason });
+				toast(`已拒绝候选：${entry.candidateFlag}`);
+			}
+			refreshFlags();
+		} catch (error) {
+			toast(error.message, { error: true });
+		}
+	}
+
+	function renderFlags(data) {
+		const pending = data?.pending ?? [];
+		const rejected = data?.rejected ?? [];
+		if (!data?.flag && pending.length === 0 && rejected.length === 0) {
+			patch(flagSlot);
+			return;
+		}
+		patch(
+			flagSlot,
+			h(
+				"div",
+				{ class: "card flag-queue" },
+				h("h3", {}, "Flag 确认队列"),
+				data?.flag
+					? h("div", { class: "flag-line mono" }, h("span", { class: "flag-glyph" }, "⚑"), data.flag)
+					: null,
+				pending.map((entry) =>
+					h(
+						"div",
+						{ class: "flag-candidate", key: entry.recordId },
+						h(
+							"div",
+							{ class: "row" },
+							h("span", { class: "mono small muted" }, entry.recordId),
+							h("span", { class: "flag-line mono" }, entry.candidateFlag),
+						),
+						h("div", { class: "muted small mono" }, `证明命令: ${entry.command}`),
+						h(
+							"div",
+							{ class: "row" },
+							h(
+								"button",
+								{ class: "btn primary small", type: "button", onclick: () => decideFlag(entry, "accept") },
+								"确认",
+							),
+							h(
+								"button",
+								{ class: "btn danger small", type: "button", onclick: () => decideFlag(entry, "reject") },
+								"拒绝",
+							),
+						),
+					),
+				),
+				rejected.length > 0
+					? h(
+							"div",
+							{ class: "muted small" },
+							`已拒绝 ${rejected.length} 个候选（同一字符串不会再次进入队列）：`,
+							h(
+								"ul",
+								{ class: "muted small" },
+								rejected.map((entry) => h("li", {}, h("span", { class: "mono" }, entry.candidateFlag), ` — ${entry.reason}`)),
+							),
+						)
+					: null,
+			),
+		);
+	}
+
+	async function refreshFlags() {
+		try {
+			renderFlags(await api(flagsUrl));
+		} catch {
+			// the run may be gone mid-teardown — keep the last rendered panel
+		}
+	}
 
 	function renderData() {
 		const view = ctx.consoleView;
@@ -133,14 +224,25 @@ export async function mount(el, ctx) {
 		const closed = !!result;
 		input.disabled = closed;
 		sendBtn.disabled = closed;
-		input.placeholder = closed ? "运行已结束，控制台输入已关闭" : "revive <recordID> <原因> · wake <agentID> · quit";
+		input.placeholder = closed
+			? "运行已结束，控制台输入已关闭"
+			: "revive <recordID> <原因> · wake <agentID> · flag accept/reject <recordID> · quit";
 	}
 
 	const offFeed = stream.on("*", (event) => feed.add(event));
+	// the panel mirrors the queue: poll on a 5s cadence, refresh immediately on
+	// every engine/web "flag" event (pending add, operator accept/reject).
+	const offFlag = stream.on("flag", () => refreshFlags());
+	const flagTimer = setInterval(refreshFlags, 5000);
 	renderData();
+	refreshFlags();
 
 	return {
 		onData: renderData,
-		unmount: () => offFeed(),
+		unmount: () => {
+			offFeed();
+			offFlag();
+			clearInterval(flagTimer);
+		},
 	};
 }

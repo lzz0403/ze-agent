@@ -29,7 +29,7 @@
 import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { safeArtifactPath } from "./tree/paths.ts";
-import { type Budgets, DEFAULT_BUDGETS, type Forest, type SeedProposal, type Tree } from "./tree/types.ts";
+import { type Budgets, DEFAULT_BUDGETS, type Forest, type PendingFlag, type RejectedFlag, type SeedProposal, type Tree } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
 // On-disk shapes
@@ -42,8 +42,14 @@ export interface ForestManifest {
 	readonly flag?: string;
 	/** roots of all trees in the run (each has trees/<root>/blackboard.json) */
 	readonly trees: readonly string[];
+	/** F12 run timing (epoch ms); absent on runs created before F12. */
+	readonly startedAt?: number;
+	readonly finishedAt?: number;
 	/** §3.1: seeds that lost the priority truncation, kept for later planting. */
 	readonly leftoverSeeds?: readonly SeedProposal[];
+	/** §14.9/F12: the operator flag queue survives restarts with the manifest. */
+	readonly pendingFlags?: readonly PendingFlag[];
+	readonly rejectedFlags?: readonly RejectedFlag[];
 }
 
 /** A handle on `<worktree>/.ctf/<runID>/`. */
@@ -171,6 +177,7 @@ export class BlackboardStore {
 		worktree: string,
 		runID: string,
 		budgets: Budgets = DEFAULT_BUDGETS,
+		startedAt: number = Date.now(),
 	): Promise<BlackboardStore> {
 		assertValidRunID(runID);
 		const ctfRoot = resolve(worktree, RUN_DIR_NAME);
@@ -182,7 +189,7 @@ export class BlackboardStore {
 		}
 		const store = new BlackboardStore({ worktree: resolve(worktree), runID, runDir });
 		await mkdir(join(runDir, "trees"), { recursive: true });
-		const forest: Forest = { runID, trees: {}, budgets };
+		const forest: Forest = { runID, trees: {}, budgets, startedAt };
 		await store.saveForest(forest);
 		return store;
 	}
@@ -267,7 +274,11 @@ export class BlackboardStore {
 				runID: manifest.runID,
 				trees,
 				budgets: { ...DEFAULT_BUDGETS, ...manifest.budgets },
+				...(manifest.startedAt !== undefined ? { startedAt: manifest.startedAt } : {}),
+				...(manifest.finishedAt !== undefined ? { finishedAt: manifest.finishedAt } : {}),
 				...(manifest.leftoverSeeds !== undefined ? { leftoverSeeds: manifest.leftoverSeeds } : {}),
+				...(manifest.pendingFlags !== undefined ? { pendingFlags: manifest.pendingFlags } : {}),
+				...(manifest.rejectedFlags !== undefined ? { rejectedFlags: manifest.rejectedFlags } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
 			return forest;
@@ -277,7 +288,11 @@ export class BlackboardStore {
 				runID: forest.runID,
 				budgets: forest.budgets,
 				...(forest.flag !== undefined ? { flag: forest.flag } : {}),
+				...(forest.startedAt !== undefined ? { startedAt: forest.startedAt } : {}),
+				...(forest.finishedAt !== undefined ? { finishedAt: forest.finishedAt } : {}),
 				...(forest.leftoverSeeds !== undefined ? { leftoverSeeds: forest.leftoverSeeds } : {}),
+				...(forest.pendingFlags !== undefined ? { pendingFlags: forest.pendingFlags } : {}),
+				...(forest.rejectedFlags !== undefined ? { rejectedFlags: forest.rejectedFlags } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};
 			await writeJsonAtomic(this.forestPath, manifest);

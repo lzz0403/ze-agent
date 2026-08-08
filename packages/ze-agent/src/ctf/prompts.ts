@@ -31,6 +31,11 @@ function renderScopeBlock(scope: ConfirmedScope): string {
 		`target: ${scope.target ?? "(none — local/offline challenge)"}`,
 		`in-scope: ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(network disabled)"}`,
 		`constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
+		// §6.1: one line in every prompt that carries the scope block (tree
+		// agent, Scout/Router, verify) — non-matching candidates die at the gate.
+		...(scope.flagTemplate !== undefined
+			? [`flag format (anchored regex): ${scope.flagTemplate} — candidates not matching are auto-rejected.`]
+			: []),
 	].join("\n");
 }
 
@@ -79,7 +84,10 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
+- An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
 - Never claim success without matching evidence: remote for a targeted challenge, local command output for an offline challenge. Placeholder flags do not count.
+- Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
+- A submitted flag passes a deterministic gate and then waits for OPERATOR confirmation — the run keeps going; a rejected candidate bounces back to you with the operator's reason.
 - A tool or network failure is not a failure of the idea — say which.
 - Every claim carries evidence references.
 
@@ -104,8 +112,9 @@ ${ANTI_PATTERNS}`;
 export function mainAgentSystemPrompt(scope: ConfirmedScope, skills: readonly SkillIndexEntry[] = []): string {
 	return `You are the main agent of a CTF recursive Tree-GoT engine. You perform initial reconnaissance, then supervise a forest of attack trees. You never inject ideas into an existing tree.
 
-## Seed generation
-- Before proposing seeds, use your bash/read/write/edit tools and load_skill to perform concrete initial reconnaissance. Inspect relevant workspace files and, when a target is present, probe only its confirmed scope.
+## Seed generation (bounded Scout, then Router)
+- Seed generation runs in two engine-enforced phases: a bounded Scout pass with the reconnaissance tools (bash/read/write/edit/save_artifact/load_skill), then a Router pass where only submit_seeds remains. The Scout pass is hard-capped in wall time, tool executions, and per-command time — probe decisively and submit early.
+- Use the Scout pass to perform initial reconnaissance before proposing seeds. Inspect relevant workspace files and, when a target is present, probe only its confirmed scope.
 - Choose tools appropriate to the challenge direction. Base seed proposals on actual command output and file contents, not a generic category checklist.
 - Keep reconnaissance bounded: once you can identify genuinely different investigation entries, delegate them instead of serially solving every branch yourself.
 - Carry relevant commands, paths, observed output, and hypotheses into each seed prompt. Root agents cannot see your hidden reasoning or tool transcript.
@@ -134,14 +143,17 @@ ${renderSkillIndex(skills)}`;
 export function verifySystemPrompt(scope: ConfirmedScope): string {
 	const source = scope.target === undefined ? "local" : "remote";
 	const verdict = source === "remote" ? "remote-verified" : "local-verified";
-	return `You are the verify agent in the terminal phase of a CTF run. Re-check the candidate flag record against the ${source}-proof standard:
-- status "verified", source "${source}", a non-placeholder candidate flag, the executed command, and a matching ${source} observation containing the same flag.
-- A remote proof additionally requires the authorized target. Reject a mismatched source or placeholder result with a concrete reason.
+	return `You are the verify agent in the terminal phase of a CTF run. You INDEPENDENTLY REPRODUCE the candidate flag's proof before accepting anything:
+- Re-run the flag record's proof command yourself (bash) and confirm your own fresh output contains the exact candidate flag verbatim. When the record cites artifacts (proof script, captured output), check they exist (read) and re-execute the script rather than trusting the capture.
+- verdict "${verdict}" ONLY when your own re-run reproduced output containing the candidate flag.
+- verdict "unresolved" in every other case — the proof artifacts are missing, the command cannot be run, or your re-run's output does not contain the candidate flag. Name exactly what is missing or what your re-run produced in reason.
+- A record that is merely self-consistent (status "verified", well-formed fields, quoted evidence) is NOT proof: never accept on record shape alone. No reproduction, no acceptance.
+- The ${source}-proof standard also requires: source "${source}"${source === "remote" ? ", the authorized target," : ""} a non-placeholder candidate, and the executed command. A mismatched source or a placeholder is "unresolved" with a concrete reason.
 End the turn with exactly one submit_verification call:
-- verdict: exactly "${verdict}" when accepted, otherwise "unresolved".
+- verdict: exactly "${verdict}" when your reproduction succeeded, otherwise "unresolved".
 - acceptedFlag: when verified, the candidate flag repeated verbatim.
 - reason: always required; name the evidence record IDs you relied on in evidence.
-Your tools are read-only. Scope for any re-check you may run:
+Your tools are read and bash; every network command must stay inside the confirmed scope:
 ${renderScopeBlock(scope)}`;
 }
 
@@ -301,13 +313,48 @@ ${renderBudgets(ctx)}`;
 // ---------------------------------------------------------------------------
 
 /**
- * The §3.1 seed-generation turn (§14.17: `strict` is the re-ask after an
- * empty first answer; `direction` is the user's steering text when the main
- * agent came up empty twice).
+ * The §13.10.5 Scout turn: a bounded reconnaissance pass that ends in seed
+ * proposals (§3.1.1). The hard bounds (wall time, tool-call count,
+ * per-command time) are enforced by the controller — the prompt states them
+ * so the model can budget itself. `direction` carries the user's steering
+ * text when a re-seed was steered mid-run (§14.17).
  */
-export function renderSeedGenerationTurn(
+export function renderSeedScoutTurn(
 	scope: ConfirmedScope,
-	budgets: { maxTrees: number },
+	budgets: {
+		maxTrees: number;
+		mainReconTimeoutSec: number;
+		mainReconMaxToolCalls: number;
+		mainReconCommandTimeoutSec: number;
+	},
+	options: { direction?: string } = {},
+): string {
+	const sections: string[] = [];
+	if (options.direction !== undefined) {
+		sections.push(`## User direction (steer your proposals by it)`, options.direction, "");
+	}
+	sections.push(
+		"## Scout the challenge, then propose seed starting points",
+		`Challenge context:
+${renderScopeBlock(scope)}`,
+		"This is a bounded reconnaissance pass, not a solve. Establish the challenge shape — what kind of target it is, which files or services matter, which attack surfaces look promising — and collect only enough evidence to choose genuinely different starting points; then submit. You are not tasked with completing an exploit: the tree agents take over from your seeds.",
+		`Hard bounds, enforced by the engine rather than by your judgment: the Scout pass ends ${budgets.mainReconTimeoutSec} seconds after it started or after ${budgets.mainReconMaxToolCalls} tool executions, whichever comes first, and every bash command is capped at ${budgets.mainReconCommandTimeoutSec} seconds. Prefer a few decisive probes over a serial checklist; submit as early as your evidence allows.`,
+		`Propose up to ${budgets.maxTrees * 2} genuinely different starting points ("what do we investigate first, and how"). Include relevant reconnaissance evidence in each seed prompt. Divergence lives at the starting points: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
+		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
+	);
+	return sections.join("\n");
+}
+
+/**
+ * The §13.10.5 Router turn: the Scout pass is over and only `submit_seeds`
+ * remains. Router turns the observations already in this session into
+ * independent, priority-ordered entrances — no further probing. `strict` is
+ * the §14.17 re-ask after an empty answer; it never restores the
+ * reconnaissance tools.
+ */
+export function renderSeedRouteTurn(
+	scope: ConfirmedScope,
+	budgets: { maxTrees: number; mainRouteTimeoutSec: number },
 	options: { strict?: boolean; direction?: string } = {},
 ): string {
 	const sections: string[] = [];
@@ -322,10 +369,11 @@ export function renderSeedGenerationTurn(
 		sections.push(`## User direction (steer your proposals by it)`, options.direction, "");
 	}
 	sections.push(
-		"## Analyze the challenge and generate seed starting points",
+		"## Reconnaissance is over — route the observed facts into seeds",
 		`Challenge context:
 ${renderScopeBlock(scope)}`,
-		`Use your tools for concrete initial reconnaissance before submitting. Then propose up to ${budgets.maxTrees * 2} genuinely different starting points ("what do we investigate first, and how"). Include relevant reconnaissance evidence in each seed prompt. Divergence lives at the starting points: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
+		`Your only tool now is submit_seeds (this routing step ends ${budgets.mainRouteTimeoutSec} seconds after it started). Work from the observations already gathered in this session; no further probing is possible.`,
+		`Turn those facts into up to ${budgets.maxTrees * 2} independent, priority-ordered starting points. Genuinely different entrances only: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
 		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
 	);
 	return sections.join("\n");

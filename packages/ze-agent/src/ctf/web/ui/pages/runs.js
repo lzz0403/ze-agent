@@ -7,7 +7,7 @@
 import { h, patch, truncate } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { getState, subscribe } from "../lib/store.js";
-import { timeAgo } from "../lib/fmt.js";
+import { fmtDuration, formatClock, timeAgo } from "../lib/fmt.js";
 import { emptyState, statusPill } from "../components/kit.js";
 
 const END_LABELS = { flag: "已夺旗", finished: "已完成", aborted: "已中止", "no-seeds": "无种子", error: "出错" };
@@ -28,7 +28,18 @@ function runCard(run) {
 		"a",
 		{ class: "card run-card", href: `#/runs/${encodeURIComponent(run.id)}${run.active ? "/console" : "/forest"}` },
 		h("div", { class: "row" }, h("strong", { class: "mono run-id" }, run.id), pillNode),
-		h("div", { class: "muted small" }, `更新于 ${timeAgo(run.updatedAt)}`),
+		h(
+			"div",
+			{ class: "muted small" },
+			`更新于 ${timeAgo(run.updatedAt)}`,
+			run.startedAt
+				? ` · 开始 ${formatClock(run.startedAt)} · ${
+						run.finishedAt
+							? `总耗时 ${fmtDuration(run.finishedAt - run.startedAt)}`
+							: `已运行 ${fmtDuration(Date.now() - run.startedAt)}`
+					}`
+				: null,
+		),
 		h(
 			"div",
 			{ class: "run-stats small" },

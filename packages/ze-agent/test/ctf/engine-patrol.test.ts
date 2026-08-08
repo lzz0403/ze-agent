@@ -430,29 +430,60 @@ describe("cancel during patrol (§7, §14.16 — no leaks)", () => {
 
 // ---------------------------------------------------------------------------
 
-describe("flag end (§6, §14.9)", () => {
-	it("a verified flag ends runForest with end 'flag'", async () => {
+describe("flag end (§6, §14.9/F12)", () => {
+	const realProof = {
+		source: "remote",
+		target: "https://target.htb",
+		command: "curl https://target.htb/admin",
+		candidateFlag: "flag{real-flag-123}",
+		observation: "server answered flag{real-flag-123}",
+	};
+
+	it("a gate-passed flag pends; runForest ends with end 'flag' only after the operator confirms", async () => {
 		const rig = await makeRig({
 			main: [
 				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
 				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
 			],
-			"t1/a0": [
-				submit({
-					action: "flag",
-					solutionProof: {
-						source: "remote",
-						target: "https://target.htb",
-						command: "curl https://target.htb/admin",
-						candidateFlag: "flag{real-flag-123}",
-						observation: "server answered flag{real-flag-123}",
-					},
-				}),
-			],
+			"t1/a0": [submit({ action: "flag", solutionProof: realProof })],
 		});
-		const result = await rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+
+		// the deterministic gate alone never ends the run anymore
+		await waitFor(() => (rig.engine.state.pendingFlags ?? []).length === 1);
+		expect(rig.engine.state.flag).toBeUndefined();
+
+		const recordId = rig.engine.state.pendingFlags![0].recordId;
+		expect((await rig.engine.confirmFlag(recordId)).ok).toBe(true);
+		const result = await run;
 		expect(result.end).toBe("flag");
 		expect(result.flag).toBe("flag{real-flag-123}");
+	});
+
+	it("finish is refused while a candidate awaits the operator", async () => {
+		const finishWhenPending: ScriptStep = (ctx) => {
+			const prompt = lastPromptText(ctx);
+			if (prompt.includes("PENDING")) return submit({ finish: true }, "patrol_decision")(ctx);
+			return submit({}, "patrol_decision")(ctx);
+		};
+		const rig = await makeRig({
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => finishWhenPending),
+			],
+			"t1/a0": [submit({ action: "flag", solutionProof: realProof })],
+		});
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+
+		// the main agent sees the queue in the digest and tries to finish — refused
+		await waitFor(() => (rig.engine.state.pendingFlags ?? []).length === 1);
+		await waitFor(() => rig.events.some((e) => e.type === "finish" && e.message.includes("awaits operator confirmation")));
+		expect(rig.engine.state.flag).toBeUndefined();
+
+		// only the operator's decision releases the run
+		expect((await rig.engine.confirmFlag(rig.engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+		const result = await run;
+		expect(result.end).toBe("flag");
 	});
 });
 
@@ -513,5 +544,22 @@ describe("blocked agents (§14.14)", () => {
 		expect(result.error).toContain("circuit open");
 		rig.ctl.abort();
 		expect((await run).end).toBe("aborted");
+	});
+});
+
+// ---------------------------------------------------------------------------
+
+describe("run timing (F12)", () => {
+	it("runForest stamps finishedAt once on the end path and persists it", async () => {
+		const rig = await makeRig({
+			main: [submit({ seeds: [] }, "submit_seeds"), submit({ seeds: [] }, "submit_seeds")],
+		});
+		const result = await rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		expect(result.end).toBe("no-seeds");
+		// the rig's fake clock starts at 5000 — the stamp comes from this.now()
+		expect(rig.engine.state.finishedAt).toBe(5000);
+		expect((await rig.store.loadForest()).finishedAt).toBe(5000);
+		// createRun stamped startedAt (real wall clock — not the fake engine clock)
+		expect(typeof rig.engine.state.startedAt).toBe("number");
 	});
 });

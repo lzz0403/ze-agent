@@ -1,12 +1,13 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { RunnerToolContext } from "./agent-runner.ts";
+import { createPolicyHook, type RunnerToolContext } from "./agent-runner.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
 	type Api,
+	createBashTool,
 	createJsonlSessionStore,
 	createReadTool,
 	createSessionRepository,
@@ -67,16 +68,24 @@ function createCaptureTool(
 function candidateRecord(
 	forest: Forest,
 	expectedSource: "local" | "remote",
+	flagTemplate?: string,
 ): { record: BlackboardRecord; observation: BlackboardRecord } | undefined {
+	// F12: several gate-passing candidates may coexist now (the forest no
+	// longer halts on the first). The operator-CONFIRMED flag (forest.flag)
+	// is the record to verify; without it, fall back to the first gate-passer.
+	let firstGatePassing: { record: BlackboardRecord; observation: BlackboardRecord } | undefined;
 	for (const tree of Object.values(forest.trees)) {
 		for (const record of Object.values(tree.records)) {
 			if (record.kind !== "flag") continue;
 			const observation = tree.records[record.refs[0] ?? ""];
-			if (observation !== undefined && verifiedFlagProof(record.payload, observation, expectedSource))
-				return { record, observation };
+			if (observation === undefined || !verifiedFlagProof(record.payload, observation, expectedSource, flagTemplate))
+				continue;
+			const candidate = { record, observation };
+			if (forest.flag !== undefined && String(record.payload.candidateFlag) === forest.flag) return candidate;
+			firstGatePassing ??= candidate;
 		}
 	}
-	return undefined;
+	return firstGatePassing;
 }
 
 export function normalizeVerification(
@@ -108,7 +117,7 @@ export function resolveVerification(
 ): VerificationResult {
 	const expectedSource = scope.target === undefined ? "local" : "remote";
 	const expectedVerdict = expectedSource === "local" ? "local-verified" : "remote-verified";
-	const candidate = candidateRecord(forest, expectedSource);
+	const candidate = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const candidateFlag = candidate === undefined ? undefined : String(candidate.record.payload.candidateFlag);
 	if (raw !== undefined) {
 		const normalized = normalizeVerification(raw, candidateFlag, expectedVerdict);
@@ -144,7 +153,7 @@ function ideaTitle(tree: Tree, ideaID: string): string {
 
 export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, verification: VerificationResult): string {
 	const expectedSource = scope.target === undefined ? "local" : "remote";
-	const winning = candidateRecord(forest, expectedSource);
+	const winning = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const lines = [
 		"# CTF Run Report",
 		"",
@@ -245,7 +254,9 @@ async function terminalTurn(
 	});
 	const toolName = role === "verify" ? "submit_verification" : "submit_writeup";
 	const tools: AgentHarnessTool<RunnerToolContext>[] = [createCaptureTool(toolName)];
-	if (role === "verify") tools.unshift(createReadTool());
+	// F12: verify re-RUNS the proof command — bash joins read, gated by the
+	// same §13.6 scope policy hook every tree agent's bash passes through.
+	if (role === "verify") tools.unshift(createBashTool(), createReadTool());
 	const toolContext: RunnerToolContext = {
 		env,
 		agentID: role,
@@ -267,8 +278,10 @@ async function terminalTurn(
 		toolContext,
 		systemPrompt,
 		streamOptions,
-		activeToolNames: role === "verify" ? ["read", toolName] : [toolName],
+		activeToolNames: role === "verify" ? ["read", "bash", toolName] : [toolName],
 	});
+	// verify's bash passes the identical scope gate as every tree agent (§13.6)
+	if (role === "verify") harness.on("tool_call", createPolicyHook(deps.scope));
 	harness.on("tool_result", (event) => {
 		if (event.toolName !== toolName) return undefined;
 		captured = event.details;
@@ -286,11 +299,11 @@ async function terminalTurn(
 
 export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: Forest }): Promise<TerminalResult> {
 	const expectedSource = deps.scope.target === undefined ? "local" : "remote";
-	const candidate = candidateRecord(deps.forest, expectedSource);
+	const candidate = candidateRecord(deps.forest, expectedSource, deps.scope.flagTemplate);
 	const verifyInput =
 		candidate === undefined
 			? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
-			: `Re-check this candidate and its referenced observation:\n${JSON.stringify(candidate, null, 2)}`;
+			: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
 	const rawVerification = await terminalTurn(deps, "verify", verifySystemPrompt(deps.scope), verifyInput);
 	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);

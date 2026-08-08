@@ -6,7 +6,7 @@ import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
 import { progressSnapshot } from "../progress.ts";
-import type { Budgets, Forest, Tree } from "../tree/types.ts";
+import type { Budgets, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
 import type { WebEventBus } from "./events.ts";
 
 export interface IntakeView {
@@ -26,6 +26,10 @@ export interface EngineControls {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 	wake(agentID: string): Promise<{ ok: boolean; error?: string }>;
 	updateBudgets(budgets: Partial<Budgets>): Promise<{ ok: boolean; error?: string }>;
+	/** §14.9/F12 operator flag queue. */
+	confirmFlag(recordId: string): Promise<{ ok: boolean; error?: string }>;
+	rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+	flagQueue(): { flag?: string; pending: readonly PendingFlag[]; rejected: readonly RejectedFlag[] };
 }
 
 export interface ActiveRun {
@@ -52,6 +56,8 @@ export interface RunConsoleResult {
 export interface RunConsoleView {
 	readonly active: boolean;
 	readonly pendingQuestion?: string;
+	/** F12 run timing: run start (epoch ms), available while the run is active. */
+	readonly startedAt?: number;
 	readonly result?: RunConsoleResult;
 }
 
@@ -87,6 +93,9 @@ export interface ApiContext {
 interface RunSummary {
 	readonly id: string;
 	readonly updatedAt: number;
+	/** F12 run timing: forest.startedAt, falling back to the runID timestamp, then mtime. */
+	readonly startedAt: number;
+	readonly finishedAt?: number;
 	readonly trees: number;
 	readonly liveTrees: number;
 	readonly deadTrees: number;
@@ -94,6 +103,25 @@ interface RunSummary {
 	readonly records: number;
 	readonly flag?: string;
 	readonly active: boolean;
+}
+
+/**
+ * The start time encoded in a `run-<yyyymmdd>-<hhmmss>-<suffix>` id (local
+ * time, the generateRunID format) — the fallback for runs whose forest.json
+ * predates the F12 `startedAt` field. Undefined when the id does not parse.
+ */
+export function parseRunIDTimestamp(runID: string): number | undefined {
+	const match = /^run-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/.exec(runID);
+	if (match === null) return undefined;
+	const parsed = new Date(
+		Number(match[1]),
+		Number(match[2]) - 1,
+		Number(match[3]),
+		Number(match[4]),
+		Number(match[5]),
+		Number(match[6]),
+	);
+	return Number.isNaN(parsed.getTime()) ? undefined : parsed.getTime();
 }
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -162,6 +190,8 @@ async function listRuns(context: ApiContext): Promise<readonly RunSummary[]> {
 				return {
 					id: entry.name,
 					updatedAt: info.mtimeMs,
+					startedAt: forest.startedAt ?? parseRunIDTimestamp(entry.name) ?? info.mtimeMs,
+					...(forest.finishedAt !== undefined ? { finishedAt: forest.finishedAt } : {}),
 					trees: Object.keys(forest.trees).length,
 					liveTrees: snapshot.liveTrees,
 					deadTrees: snapshot.deadTrees,
@@ -182,6 +212,8 @@ function forestView(forest: Forest): Record<string, unknown> {
 		runID: forest.runID,
 		budgets: forest.budgets,
 		flag: forest.flag,
+		startedAt: forest.startedAt,
+		finishedAt: forest.finishedAt,
 		leftoverSeeds: forest.leftoverSeeds ?? [],
 		snapshot: progressSnapshot(forest),
 		trees: Object.values(forest.trees).map((tree) => ({
@@ -372,6 +404,14 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const controls = context.getRun(runID);
 
 	if (request.method === "GET" && rest.length === 1 && rest[0] === "forest") return json(forestView(forest));
+	// §14.9/F12: the operator flag queue — readable for active and ended runs.
+	if (request.method === "GET" && rest.length === 1 && rest[0] === "flags") {
+		return json({
+			...(forest.flag !== undefined ? { flag: forest.flag } : {}),
+			pending: forest.pendingFlags ?? [],
+			rejected: forest.rejectedFlags ?? [],
+		});
+	}
 	if (request.method === "GET" && rest.length === 2 && rest[0] === "trees") {
 		const tree = forest.trees[rest[1]];
 		if (tree === undefined) return error(`tree not found: ${rest[1]}`, 404);
@@ -443,6 +483,25 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		if (typeof body.agentID !== "string") return error("agentID is required");
 		const result = await controls.engine.wake(body.agentID);
 		return result.ok ? json(result) : error(result.error ?? "wake rejected", 409);
+	}
+	// §14.9/F12: the operator's accept/reject land on the live engine only.
+	if (rest.length === 2 && rest[0] === "flags" && rest[1] === "accept") {
+		const body = await readBody(request);
+		if (typeof body.recordId !== "string" || body.recordId.trim() === "") return error("recordId is required");
+		const recordId = body.recordId.trim();
+		const result = await controls.engine.confirmFlag(recordId);
+		if (result.ok) context.events.publish({ type: "flag", message: `operator confirmed flag candidate ${recordId}`, runID });
+		return result.ok ? json(result) : error(result.error ?? "flag accept rejected", 409);
+	}
+	if (rest.length === 2 && rest[0] === "flags" && rest[1] === "reject") {
+		const body = await readBody(request);
+		if (typeof body.recordId !== "string" || body.recordId.trim() === "") return error("recordId is required");
+		const recordId = body.recordId.trim();
+		const reason = typeof body.reason === "string" && body.reason.trim() !== "" ? body.reason.trim() : "no reason given";
+		const result = await controls.engine.rejectFlag(recordId, reason);
+		if (result.ok)
+			context.events.publish({ type: "flag", message: `operator rejected flag candidate ${recordId}: ${reason}`, runID });
+		return result.ok ? json(result) : error(result.error ?? "flag reject rejected", 409);
 	}
 	if (rest.length === 1 && rest[0] === "budgets") {
 		const body = await readBody(request);

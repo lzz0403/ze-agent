@@ -29,6 +29,7 @@ export async function mount(el) {
 	const target = h("input", { name: "target", placeholder: "可选，例如 http://localhost:3000 或 tcp://host:port", autocomplete: "off" });
 	const scope = h("input", { name: "scope", placeholder: "api.example.com, static.example.com", autocomplete: "off" });
 	const constraints = h("input", { name: "constraints", placeholder: "仅被动扫描, 禁止暴力破解", autocomplete: "off" });
+	const flagTemplate = h("input", { name: "flagTemplate", placeholder: "例如 flag\\{[0-9a-f]{32}\\}", autocomplete: "off" });
 
 	const budgetInputs = BUDGET_KEYS.map(([key, label]) =>
 		field(`${label}`, h("input", { name: `budget:${key}`, type: "number", min: "1", placeholder: "不覆盖" }), key),
@@ -48,6 +49,7 @@ export async function mount(el) {
 		field("Target（可空）", target, "填写时必须是已授权靶标；留空表示本地题目。"),
 		field("Scope（逗号分隔，可空）", scope),
 		field("Constraints（逗号分隔，可空）", constraints),
+		field("Flag 模板 (regex，可选)", flagTemplate, "候选 flag 必须全串匹配该正则，否则确定性闸门自动拒绝。"),
 		sectionTitle("Budget overrides", h("span", { class: "muted small" }, "留空 = 不覆盖")),
 		h("div", { class: "budget-grid" }, budgetInputs),
 		sectionTitle("Role model overrides", h("span", { class: "muted small" }, "留空 = 沿用配置")),
@@ -112,6 +114,7 @@ export async function mount(el) {
 		if (target.value.trim()) body.target = target.value.trim();
 		if (list(scope).length) body.scope = list(scope);
 		if (list(constraints).length) body.constraints = list(constraints);
+		if (flagTemplate.value.trim()) body.flagTemplate = flagTemplate.value.trim();
 		const budgets = {};
 		for (const [key] of BUDGET_KEYS) {
 			const input = form.querySelector(`[name="budget:${key}"]`);

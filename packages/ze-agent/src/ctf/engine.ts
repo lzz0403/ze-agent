@@ -35,11 +35,21 @@ import { normalizeTurnOutput } from "./output.ts";
 import { renderRefillTurn, renderRevivalResumeTurn, renderTaskTurn, renderWakeTurn } from "./prompts.ts";
 import { childrenDead, ideaDead, killIdea, ownerOfIdea, reviveIdea } from "./tree/death.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
-import { verifiedFlagProof } from "./tree/flag.ts";
+import { flagProofProblem } from "./tree/flag.ts";
 import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
 import { mergeRecords, validateRecord } from "./tree/merge.ts";
 import { projectionFor } from "./tree/projection.ts";
-import type { BlackboardRecord, Budgets, Forest, IdeaPayload, SeedProposal, Tree, TreeAgent } from "./tree/types.ts";
+import type {
+	BlackboardRecord,
+	Budgets,
+	Forest,
+	IdeaPayload,
+	PendingFlag,
+	RejectedFlag,
+	SeedProposal,
+	Tree,
+	TreeAgent,
+} from "./tree/types.ts";
 import { DEFAULT_PROJECTION_CAPS } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -115,6 +125,7 @@ export class Engine {
 	private applyChain: Promise<unknown> = Promise.resolve();
 	private quiescenceWaiters: (() => void)[] = [];
 	private pokeWaiter: (() => void) | undefined;
+	private flagTemplateWarned = false;
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
 	private budgets: Budgets;
@@ -292,6 +303,16 @@ export class Engine {
 		this.checkQuiescence();
 	}
 
+	/** F12 run timing: stamp the run's end once — an existing value is kept. */
+	private async markFinished(): Promise<void> {
+		if (this.forest.finishedAt !== undefined) return;
+		await this.apply(async () => {
+			if (this.forest.finishedAt !== undefined) return;
+			this.forest = { ...this.forest, finishedAt: this.now() };
+			await this.deps.store.saveForest(this.forest);
+		});
+	}
+
 	// -- the main-agent loop (§3.1, §7) ------------------------------------------
 
 	/** Wake the patrol sleeper early (revival, shutdown, external events). */
@@ -348,6 +369,7 @@ export class Engine {
 			end = this.forest.flag !== undefined ? "flag" : signal?.aborted ? "aborted" : "finished";
 			return { ...this.result(), end };
 		} finally {
+			await this.markFinished(); // every end — flag, finished, aborted, no-seeds
 			await this.shutdown();
 			await mainAgent.shutdown();
 		}
@@ -498,14 +520,19 @@ export class Engine {
 			}
 		}
 
+		// §14.9/F12: an unanswered operator queue blocks every finish path —
+		// the run owes the operator a decision and must not end.
+		const operatorPending = (this.forest.pendingFlags ?? []).length > 0;
 		if (decision.finish) {
-			if (this.allTreesDeadAndQuiet()) {
+			if (operatorPending) {
+				this.emit("finish", "finish refused: a flag candidate awaits operator confirmation (§14.9/F12)");
+			} else if (this.allTreesDeadAndQuiet()) {
 				this.finished = true;
 				this.emit("finish", "main agent declines to plant more — the forest is exhausted (§14.11)");
 			} else {
 				this.emit("finish", "finish ignored: trees are still alive (§14.11)");
 			}
-		} else if (planted === 0 && this.allTreesDeadAndQuiet()) {
+		} else if (!operatorPending && planted === 0 && this.allTreesDeadAndQuiet()) {
 			this.finished = true;
 			this.emit("finish", "all trees dead and nothing planted — the forest is exhausted (§14.11)");
 		}
@@ -592,6 +619,118 @@ export class Engine {
 		if (this.running.has(agentID)) return { ok: false, error: `${agentID} is currently running` };
 		this.schedule(tree.root, agentID, "wake", "Manual wake requested from the web control plane.");
 		this.emit("wake", `manually waking ${agentID}`);
+		this.poke();
+		return { ok: true };
+	}
+
+	// -- the operator flag queue (§14.9/F12) --------------------------------------
+
+	/**
+	 * The scope flag template, checked once: a template that does not compile
+	 * warns ONCE (not per record) and then fails every candidate at the gate.
+	 */
+	private flagTemplate(): string | undefined {
+		const template = this.deps.scope.flagTemplate;
+		if (template === undefined) return undefined;
+		if (!this.flagTemplateWarned) {
+			try {
+				new RegExp(`^(?:${template})$`);
+			} catch {
+				this.flagTemplateWarned = true;
+				this.emit(
+					"flag",
+					`warning: the scope flag template /${template}/ does not compile — every candidate fails the gate`,
+				);
+			}
+		}
+		return template;
+	}
+
+	/** Read-only view of the §14.9/F12 operator queue for the input layer/API. */
+	flagQueue(): { flag?: string; pending: readonly PendingFlag[]; rejected: readonly RejectedFlag[] } {
+		return {
+			...(this.forest.flag !== undefined ? { flag: this.forest.flag } : {}),
+			pending: this.forest.pendingFlags ?? [],
+			rejected: this.forest.rejectedFlags ?? [],
+		};
+	}
+
+	/**
+	 * §14.9/F12 stage two — the operator confirms a pending candidate: the
+	 * flag is set, the queue drains, scheduling halts, and the run proceeds
+	 * to the terminal phase. Unknown records and an ended run are refused.
+	 */
+	async confirmFlag(recordId: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — confirmation is no longer possible" };
+		const pending = (this.forest.pendingFlags ?? []).find((entry) => entry.recordId === recordId);
+		if (pending === undefined) {
+			return { ok: false, error: `no pending flag candidate for record "${recordId}"` };
+		}
+		await this.apply(async () => {
+			this.forest = {
+				...this.forest,
+				flag: pending.candidateFlag,
+				pendingFlags: (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId),
+			};
+			await this.deps.store.saveForest(this.forest);
+		});
+		this.emit("flag", `operator confirmed ${recordId} — flag: ${pending.candidateFlag}`);
+		this.halted = true;
+		this.queue.length = 0;
+		void this.deps.runner.shutdownAll();
+		this.poke(); // the patrol sleeper must not doze past the operator's decision
+		return { ok: true };
+	}
+
+	/**
+	 * §14.9/F12 stage two — the operator rejects a pending candidate: it moves
+	 * to rejectedFlags (the same string never pends again) and the author is
+	 * bounced back to work with the reason (the patrol wake validation rules:
+	 * live tree, non-dead agent, never a running agent, circuit check, §7).
+	 */
+	async rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — rejection is no longer possible" };
+		const pending = (this.forest.pendingFlags ?? []).find((entry) => entry.recordId === recordId);
+		if (pending === undefined) {
+			return { ok: false, error: `no pending flag candidate for record "${recordId}"` };
+		}
+		const text = reason.trim() === "" ? "no reason given" : reason.trim();
+		await this.apply(async () => {
+			this.forest = {
+				...this.forest,
+				pendingFlags: (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId),
+				rejectedFlags: [
+					...(this.forest.rejectedFlags ?? []),
+					{ recordId, candidateFlag: pending.candidateFlag, reason: text, at: this.now() },
+				],
+			};
+			await this.deps.store.saveForest(this.forest);
+		});
+		this.emit("flag", `operator rejected ${recordId} ("${pending.candidateFlag}"): ${text}`);
+		const tree = this.forest.trees[pending.tree];
+		const author = tree?.records[pending.recordId]?.author;
+		const agent = author !== undefined ? tree?.agents[author] : undefined;
+		if (tree === undefined || author === undefined || agent === undefined) {
+			this.emit("flag", `${recordId} rejection recorded; the author is gone — nothing to wake`);
+		} else if (tree.dead || agent.state === "dead") {
+			this.emit("flag", `${recordId} rejection recorded; author ${author} is dead — nothing to wake`);
+		} else if (this.running.has(author)) {
+			this.emit("flag", `${recordId} rejection recorded; author ${author} is currently running (§7) — wake skipped`);
+		} else if (agent.consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+			this.emit(
+				"flag",
+				`${recordId} rejection recorded; author ${author} circuit open after ${agent.consecutiveFailures} failures — nothing to wake`,
+			);
+		} else {
+			this.schedule(
+				tree.root,
+				author,
+				"wake",
+				`The operator REJECTED your flag candidate "${pending.candidateFlag}" — reason: ${text}. ` +
+					"It does not count as verified. Keep working: re-examine your evidence or try a different approach.",
+			);
+			this.emit("flag", `${author} woken to keep working after the rejection`);
+		}
 		this.poke();
 		return { ok: true };
 	}
@@ -827,21 +966,40 @@ export class Engine {
 			spawned.push(childID);
 		}
 
-		// §6: first verified flag matching the challenge mode wins.
+		// §14.9/F12 two-stage flag gate, stage one: a candidate that passes the
+		// deterministic gate joins the operator queue (pendingFlags) and the
+		// forest KEEPS RUNNING — other agents may submit further candidates.
+		// Only the operator's confirmFlag sets the flag and halts the run.
 		if (!this.forest.flag) {
 			const expectedSource = this.deps.scope.target === undefined ? "local" : "remote";
+			const flagTemplate = this.flagTemplate();
 			for (const record of Object.values(next.records)) {
 				if (record.kind !== "flag" || before.records[record.id] !== undefined) continue;
 				const observation = next.records[record.refs[0] ?? ""];
-				if (verifiedFlagProof(record.payload, observation, expectedSource)) {
-					const flag = String((record.payload as { candidateFlag?: unknown }).candidateFlag);
-					this.forest = { ...this.forest, flag };
-					this.emit("flag", `${record.id} passed the deterministic ${expectedSource} flag gate`);
-					this.halted = true;
-					this.queue.length = 0;
-					void this.deps.runner.shutdownAll();
-					break;
+				const problem = flagProofProblem(record.payload, observation, expectedSource, flagTemplate);
+				if (problem !== undefined) {
+					// previously silent: a gate failure is operator-visible now (F12)
+					this.emit("flag", `${record.id} failed the deterministic ${expectedSource} flag gate: ${problem}`);
+					continue;
 				}
+				const candidateFlag = String(record.payload.candidateFlag);
+				if ((this.forest.pendingFlags ?? []).some((entry) => entry.recordId === record.id)) continue;
+				if ((this.forest.rejectedFlags ?? []).some((entry) => entry.candidateFlag === candidateFlag)) {
+					this.emit("flag", `${record.id} skipped: "${candidateFlag}" was already rejected by the operator`);
+					continue;
+				}
+				const pending: PendingFlag = {
+					recordId: record.id,
+					tree: next.root,
+					candidateFlag,
+					command: String(record.payload.command ?? ""),
+					at: this.now(),
+				};
+				this.forest = { ...this.forest, pendingFlags: [...(this.forest.pendingFlags ?? []), pending] };
+				this.emit(
+					"flag",
+					`${record.id} passed the deterministic ${expectedSource} flag gate — candidate "${candidateFlag}" pending operator confirmation`,
+				);
 			}
 		}
 

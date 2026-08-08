@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentRunner } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
-import { Engine } from "../../src/ctf/engine.ts";
+import { Engine, type EngineEvent } from "../../src/ctf/engine.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
@@ -17,6 +17,7 @@ import {
 	createScriptedModels,
 	fauxAssistantMessage,
 	fauxToolCall,
+	lastPromptText,
 	prose,
 	providerError,
 	type ScriptStep,
@@ -56,8 +57,9 @@ async function makeEngine(scripts: Record<string, ScriptStep[]>, budgetOverrides
 		budgets,
 		systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
 	});
-	const engine = await Engine.open({ store, runner, budgets, scope: SCOPE, now: () => 5000 });
-	return { engine, store, runner, calls };
+	const events: EngineEvent[] = [];
+	const engine = await Engine.open({ store, runner, budgets, scope: SCOPE, now: () => 5000, onEvent: (e) => events.push(e) });
+	return { engine, store, runner, calls, events };
 }
 
 const decompose = (...titles: string[]): ScriptStep =>
@@ -272,38 +274,104 @@ describe("infrastructure failure (§5.5, §14.14)", () => {
 	});
 });
 
-describe("flag race (§6, §14.9)", () => {
-	it("the first verified flag ends the forest for every tree", async () => {
-		const { engine } = await makeEngine(
+describe("flag race (§6, §14.9/F12)", () => {
+	const realProof = {
+		source: "remote",
+		target: "https://target.htb",
+		command: "curl https://target.htb/admin",
+		candidateFlag: "flag{real-flag-123}",
+		observation: "server answered flag{real-flag-123}",
+	};
+
+	it("a gate-passed flag pends; the run continues until the operator confirms", async () => {
+		const { engine, events } = await makeEngine(
 			{
-				"t1/a0": [
-					submit({
-						action: "flag",
-						solutionProof: {
-							source: "remote",
-							target: "https://target.htb",
-							command: "curl https://target.htb/admin",
-							candidateFlag: "flag{real-flag-123}",
-							observation: "server answered flag{real-flag-123}",
-						},
-					}),
-				],
+				"t1/a0": [submit({ action: "flag", solutionProof: realProof })],
 				"t2/a0": [submit({ action: "executed" })],
 			},
-			{ maxConcurrentAgents: 1 }, // deterministic: t1 runs, flags, halts before t2
+			{ maxConcurrentAgents: 1 }, // deterministic: t1 runs and pends its flag before t2
 		);
 		await engine.plantSeed(SEED);
 		await engine.plantSeed({ title: "second starting point", prompt: "elsewhere" });
 		const result = await engine.runUntilQuiescent();
 
-		expect(result.flag).toBe("flag{real-flag-123}");
-		expect(engine.state.flag).toBe("flag{real-flag-123}");
-		// t2 never got to run — halted before its first turn
+		// no halt, no flag: the candidate waits on the operator and the forest kept running
+		expect(result.flag).toBeUndefined();
+		expect(engine.state.flag).toBeUndefined();
+		expect(engine.state.pendingFlags).toHaveLength(1);
+		expect(engine.state.pendingFlags?.[0]).toMatchObject({
+			candidateFlag: "flag{real-flag-123}",
+			tree: "t1/a0",
+			command: "curl https://target.htb/admin",
+		});
+		expect(events.some((e) => e.type === "flag" && e.message.includes("pending operator confirmation"))).toBe(true);
+		// t2 ran to completion — the pending candidate never halted the forest
 		expect(engine.state.trees["t2/a0"].agents["t2/a0"].state).toBe("waiting");
+
+		// an unknown record refuses; confirming the pending one sets flag + halts
+		expect((await engine.confirmFlag("t1/r99")).ok).toBe(false);
+		const recordId = engine.state.pendingFlags![0].recordId;
+		expect((await engine.confirmFlag(recordId)).ok).toBe(true);
+		expect(engine.state.flag).toBe("flag{real-flag-123}");
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		// halting is sticky — the queue is closed
+		expect((await engine.confirmFlag(recordId)).ok).toBe(false);
 	});
 
-	it("a placeholder flag does not end the forest (§17)", async () => {
-		const { engine } = await makeEngine({
+	it("rejecting a candidate bounces the author back to work with the reason", async () => {
+		const { engine, calls, store } = await makeEngine({
+			"t1/a0": [
+				submit({ action: "flag", solutionProof: realProof }),
+				submit({ action: "executed" }), // the rejection wake turn
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		const recordId = engine.state.pendingFlags![0].recordId;
+
+		const rejected = await engine.rejectFlag(recordId, "looks fabricated");
+		expect(rejected.ok).toBe(true);
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		expect(engine.state.rejectedFlags).toHaveLength(1);
+		expect(engine.state.rejectedFlags![0]).toMatchObject({
+			recordId,
+			candidateFlag: "flag{real-flag-123}",
+			reason: "looks fabricated",
+		});
+		expect(engine.state.flag).toBeUndefined();
+
+		// the author was woken with the operator's reason spelled out
+		await engine.runUntilQuiescent();
+		const wakePrompt = lastPromptText(calls.get("t1/a0")![1]);
+		expect(wakePrompt).toContain("REJECTED");
+		expect(wakePrompt).toContain("looks fabricated");
+		// the rejection persists to forest.json
+		expect((await store.loadForest()).rejectedFlags).toHaveLength(1);
+	});
+
+	it("a once-rejected candidate string never pends again", async () => {
+		const { engine, events } = await makeEngine({
+			"t1/a0": [
+				submit({ action: "flag", solutionProof: realProof }),
+				submit({ action: "executed" }), // the rejection wake turn
+				submit({ action: "flag", solutionProof: realProof }), // same string re-submitted
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		await engine.rejectFlag(engine.state.pendingFlags![0].recordId, "fabricated");
+		await engine.runUntilQuiescent(); // the wake turn drains
+
+		expect((await engine.wake("t1/a0")).ok).toBe(true);
+		await engine.runUntilQuiescent(); // the re-submission turn drains
+
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		expect(engine.state.rejectedFlags).toHaveLength(1);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("already rejected by the operator"))).toBe(true);
+	});
+
+	it("a placeholder flag fails the gate with a visible event and never pends (§17)", async () => {
+		const { engine, events } = await makeEngine({
 			"t1/a0": [
 				submit({
 					action: "flag",
@@ -320,6 +388,10 @@ describe("flag race (§6, §14.9)", () => {
 		await engine.plantSeed(SEED);
 		const result = await engine.runUntilQuiescent();
 		expect(result.flag).toBeUndefined();
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("failed the deterministic remote flag gate"))).toBe(
+			true,
+		);
 	});
 });
 

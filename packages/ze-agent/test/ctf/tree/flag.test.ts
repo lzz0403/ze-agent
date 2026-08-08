@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isLocalPlaceholderFlag, verifiedFlagProof } from "../../../src/ctf/tree/flag.ts";
+import { flagProofProblem, isLocalPlaceholderFlag, verifiedFlagProof } from "../../../src/ctf/tree/flag.ts";
 import { makeObservation } from "./helpers.ts";
 
 const REAL_FLAG = "flag{a7b3c9d2e1f048aa95c1e77b04d2f981}";
@@ -72,6 +72,39 @@ describe("verifiedFlagProof (§6)", () => {
 		const proof = remoteProof({ source: "local", target: undefined, command: "python solve.py" });
 		expect(verifiedFlagProof(proof, local, "local")).toBe(true);
 		expect(verifiedFlagProof(proof, local, "remote")).toBe(false);
+	});
+});
+
+describe("verifiedFlagProof flag template (§6.1)", () => {
+	const TEMPLATE = "flag\\{[0-9a-f]{32}\\}";
+
+	it("accepts a candidate matching the template", () => {
+		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `dump contains ${REAL_FLAG}`);
+		expect(verifiedFlagProof(remoteProof(), observation, "remote", TEMPLATE)).toBe(true);
+	});
+
+	it("anchors the match: extra characters around the flag are rejected", () => {
+		const padded = `xx${REAL_FLAG}yy`;
+		// without a template the padded candidate passes the gate…
+		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `dump contains ${padded}`);
+		expect(verifiedFlagProof(remoteProof({ candidateFlag: padded }), observation, "remote")).toBe(true);
+		// …but with the template the anchored full match rejects it
+		expect(verifiedFlagProof(remoteProof({ candidateFlag: padded }), observation, "remote", TEMPLATE)).toBe(false);
+		expect(flagProofProblem(remoteProof({ candidateFlag: padded }), observation, "remote", TEMPLATE)).toContain(
+			"does not match the flag template",
+		);
+	});
+
+	it("rejects a well-formed flag of the wrong shape", () => {
+		const candidate = "HTB{4l1cn3_1n_w0nd3rl4nd}";
+		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `dump contains ${candidate}`);
+		expect(verifiedFlagProof(remoteProof({ candidateFlag: candidate }), observation, "remote", TEMPLATE)).toBe(false);
+	});
+
+	it("treats a non-compiling template as a mismatch", () => {
+		const observation = makeObservation("t1/r30", "t1/a1", ["t1/a0", "t1/a1"], `dump contains ${REAL_FLAG}`);
+		expect(verifiedFlagProof(remoteProof(), observation, "remote", "(")).toBe(false);
+		expect(flagProofProblem(remoteProof(), observation, "remote", "(")).toContain("does not compile");
 	});
 });
 

@@ -8,9 +8,11 @@
  *   the whole run. It intercepts `revive <recordID> <reason>` BEFORE any
  *   prompt dispatch (§14.19): the line is validated and applied through
  *   `Engine.revive` → `reviveIdea` → the owner is woken (§5.6); unknown or
- *   alive records are rejected with an explanation. `quit` aborts via the
- *   root AbortController (§7). Anything else gets a usage hint — tree
- *   agents never take direct user prompts.
+ *   alive records are rejected with an explanation. The §14.9/F12 operator
+ *   commands (`flag`, `flag accept <recordID>`, `flag reject <recordID>
+ *   [reason]`) drive the flag confirmation queue through `Engine.confirmFlag`/
+ *   `rejectFlag`. `quit` aborts via the root AbortController (§7). Anything
+ *   else gets a usage hint — tree agents never take direct user prompts.
  * - the §14.17 empty-seed path asks the user THROUGH the same console, so a
  *   pending question always wins the next line over command dispatch.
  * - a ws(s):// primary target is fronted by a wsrx tunnel before the stack
@@ -40,7 +42,7 @@ import {
 } from "./pi.ts";
 import { renderProgress } from "./progress.ts";
 import { runTerminalPhase } from "./terminal.ts";
-import type { Budgets } from "./tree/types.ts";
+import type { Budgets, PendingFlag, RejectedFlag } from "./tree/types.ts";
 import { isWebSocketTarget, scopeViaTunnel, startWsrxTunnel, type TunnelHandle } from "./tunnel.ts";
 import type { WebControlPlane } from "./web/server.ts";
 
@@ -65,6 +67,61 @@ export function parseReviveCommand(line: string): ReviveCommand | "invalid" | un
 /** The revival entry the input layer dispatches to (satisfied by Engine). */
 export interface ReviveTarget {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+	/** §14.9/F12 operator queue entries (same implementations as the web API). */
+	confirmFlag(recordId: string): Promise<{ ok: boolean; error?: string }>;
+	rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+	flagQueue(): { flag?: string; pending: readonly PendingFlag[]; rejected: readonly RejectedFlag[] };
+}
+
+// ---------------------------------------------------------------------------
+// The §14.9/F12 operator flag commands
+// ---------------------------------------------------------------------------
+
+export type FlagCommand =
+	| { readonly action: "list" }
+	| { readonly action: "accept"; readonly recordId: string }
+	| { readonly action: "reject"; readonly recordId: string; readonly reason: string };
+
+/**
+ * Parse one input line: `flag` lists the operator queue, `flag accept
+ * <recordID>` confirms a pending candidate, `flag reject <recordID> [reason]`
+ * bounces it back to the author. Returns "invalid" for a malformed flag line,
+ * undefined when the line is not a flag command.
+ */
+export function parseFlagCommand(line: string): FlagCommand | "invalid" | undefined {
+	const trimmed = line.trim();
+	if (!/^flag(?:\s|$)/i.test(trimmed)) return undefined;
+	const rest = trimmed.replace(/^flag/i, "").trim();
+	if (rest === "") return { action: "list" };
+	const accept = /^accept\s+(\S+)\s*$/i.exec(rest);
+	if (accept !== null) return { action: "accept", recordId: accept[1] };
+	const reject = /^reject\s+(\S+)(?:\s+(\S.*))?$/i.exec(rest);
+	if (reject !== null) {
+		return { action: "reject", recordId: reject[1], reason: reject[2]?.trim() || "no reason given" };
+	}
+	return "invalid";
+}
+
+/** The `flag` list view: accepted flag, pending candidates, sticky rejections. */
+export function renderFlagQueue(queue: {
+	flag?: string;
+	pending: readonly PendingFlag[];
+	rejected: readonly RejectedFlag[];
+}): string {
+	const lines = [`accepted flag: ${queue.flag ?? "(none yet — candidates wait for your confirmation)"}`];
+	if (queue.pending.length === 0) {
+		lines.push("pending candidates: (none)");
+	} else {
+		lines.push('pending candidates — decide with "flag accept <recordID>" / "flag reject <recordID> [reason]":');
+		for (const entry of queue.pending) {
+			lines.push(`  ${entry.recordId} [${entry.tree}] "${entry.candidateFlag}" — proof command: ${entry.command}`);
+		}
+	}
+	if (queue.rejected.length > 0) {
+		lines.push("rejected candidates (the same string never pends again):");
+		for (const entry of queue.rejected) lines.push(`  ${entry.recordId} "${entry.candidateFlag}" — ${entry.reason}`);
+	}
+	return lines.join("\n");
 }
 
 /**
@@ -153,6 +210,29 @@ export class InteractiveConsole {
 					);
 					continue;
 				}
+				const flagCommand = parseFlagCommand(line);
+				if (flagCommand === "invalid") {
+					this.print("usage: flag · flag accept <recordID> · flag reject <recordID> [reason]");
+					continue;
+				}
+				if (flagCommand !== undefined) {
+					if (flagCommand.action === "list") {
+						this.print(renderFlagQueue(this.engine.flagQueue()));
+						continue;
+					}
+					const result =
+						flagCommand.action === "accept"
+							? await this.engine.confirmFlag(flagCommand.recordId)
+							: await this.engine.rejectFlag(flagCommand.recordId, flagCommand.reason);
+					this.print(
+						result.ok
+							? flagCommand.action === "accept"
+								? `flag confirmed — the run halts and enters the terminal phase.`
+								: `candidate rejected — the author resumes with your reason.`
+							: `flag ${flagCommand.action} rejected: ${result.error ?? "unknown error"}`,
+					);
+					continue;
+				}
 				const command = line.trim().toLowerCase();
 				if (command === "") continue;
 				if (command === "quit" || command === "exit" || command === "abort" || command === "q") {
@@ -161,7 +241,8 @@ export class InteractiveConsole {
 					return;
 				}
 				this.print(
-					'unrecognized input. Commands: "revive <recordID> <reason>", "quit". Tree agents take no direct prompts.',
+					'unrecognized input. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID>", ' +
+						'"flag reject <recordID> [reason]", "quit". Tree agents take no direct prompts.',
 				);
 			}
 		} finally {
@@ -336,6 +417,19 @@ function renderResult(result: EngineResult, runDir: string): string {
 	return lines.join("\n");
 }
 
+/** Compact elapsed time for the CLI timing lines: `3s` / `2m 41s` / `1h 07m`. */
+function formatElapsed(ms: number): string {
+	let sec = Math.max(0, Math.round(ms / 1000));
+	if (sec < 60) return `${sec}s`;
+	const hr = Math.floor(sec / 3600);
+	sec -= hr * 3600;
+	const min = Math.floor(sec / 60);
+	sec -= min * 60;
+	const pad = (n: number) => String(n).padStart(2, "0");
+	if (hr > 0) return `${hr}h ${pad(min)}m`;
+	return `${min}m ${pad(sec)}s`;
+}
+
 /**
  * Assemble the engine stack over an intake-created run directory and drive
  * it to its end (flag / exhausted / aborted). Ctrl+C and `quit` abort via
@@ -408,7 +502,12 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	const onSigint = () => ctl.abort();
 	if (options.handleSigint !== false) process.once("SIGINT", onSigint);
 	const inputConsole = new InteractiveConsole(nextLine, engine, ctl, print, options.onAsk);
-	print('the forest is running. Commands: "revive <recordID> <reason>", "quit". Ctrl+C aborts.');
+	const startedAt = engine.state.startedAt ?? Date.now();
+	print(`run started: ${new Date(startedAt).toLocaleString()}`);
+	print(
+		'the forest is running. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID>", ' +
+			'"flag reject <recordID> [reason]", "quit". Ctrl+C aborts.',
+	);
 	const consoleDone = inputConsole.run();
 	try {
 		const result = await engine.runForest({
@@ -428,6 +527,10 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			forest: engine.state,
 		});
 		print(`terminal verdict: ${terminal.verification.verdict}; writeup: ${terminal.writeupPath}`);
+		const finishedAt = engine.state.finishedAt ?? Date.now();
+		print(
+			`run finished: ${new Date(finishedAt).toLocaleString()} — total ${formatElapsed(finishedAt - startedAt)}`,
+		);
 		const finalResult: EngineResult =
 			terminal.verification.verdict !== "unresolved"
 				? result

@@ -6,6 +6,7 @@ export interface Args {
 	readonly description?: string;
 	readonly target?: string;
 	readonly scopeFile?: string;
+	readonly flagTemplate?: string;
 	readonly budget?: readonly string[];
 	readonly config?: string;
 	readonly model?: string;
@@ -24,6 +25,7 @@ export function parseArgs(argv: readonly string[]): Args {
 	let description: string | undefined;
 	let target: string | undefined;
 	let scopeFile: string | undefined;
+	let flagTemplate: string | undefined;
 	let config: string | undefined;
 	let model: string | undefined;
 	let help = false;
@@ -63,6 +65,7 @@ export function parseArgs(argv: readonly string[]): Args {
 			arg === "--description" ||
 			arg === "--target" ||
 			arg === "--scope-file" ||
+			arg === "--flag-template" ||
 			arg === "--budget" ||
 			arg === "--config" ||
 			arg === "--model" ||
@@ -86,7 +89,17 @@ export function parseArgs(argv: readonly string[]): Args {
 			} else if (arg === "--description") description = value;
 			else if (arg === "--target") target = value;
 			else if (arg === "--scope-file") scopeFile = value;
-			else if (arg === "--budget") budget.push(value);
+			else if (arg === "--flag-template") {
+				try {
+					new RegExp(value);
+					flagTemplate = value;
+				} catch (error) {
+					diagnostics.push({
+						type: "error",
+						message: `--flag-template does not compile as a regex: ${(error as Error).message}`,
+					});
+				}
+			} else if (arg === "--budget") budget.push(value);
 			else if (arg === "--config") config = value;
 			else if (arg === "--model") model = value;
 			else if (arg === "--web-host") webHost = value;
@@ -110,6 +123,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		...(description !== undefined ? { description } : {}),
 		...(target !== undefined ? { target } : {}),
 		...(scopeFile !== undefined ? { scopeFile } : {}),
+		...(flagTemplate !== undefined ? { flagTemplate } : {}),
 		...(budget.length > 0 ? { budget } : {}),
 		...(config !== undefined ? { config } : {}),
 		...(model !== undefined ? { model } : {}),
@@ -130,6 +144,7 @@ Options:
   --description <text>      Required challenge description
   --target <url|host>       Optional authorized remote target
   --scope-file <path>       JSON scope and constraints file
+  --flag-template <regex>   Optional flag format; non-matching candidates are auto-rejected
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json
   --model <provider/model>  Default model for all roles

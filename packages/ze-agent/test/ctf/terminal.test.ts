@@ -221,6 +221,48 @@ describe("terminal safety fallbacks", () => {
 		});
 	});
 
+	it("verifies the operator-confirmed candidate when several records pass the gate (F12)", () => {
+		const forest = verifiedForest(); // t1/r3 passes the gate with CTF{remote-proof}
+		const tree = forest.trees["t1/a0"];
+		// a second gate-passing pair, inserted AFTER the first, carries the
+		// operator-confirmed flag — verification must target it, not the first
+		const withTwo: Forest = {
+			...forest,
+			flag: "CTF{operator-confirmed}",
+			trees: {
+				"t1/a0": {
+					...tree,
+					records: {
+						...tree.records,
+						"t1/r4": {
+							...tree.records["t1/r2"],
+							id: "t1/r4",
+							payload: { source: "remote", summary: "response contained CTF{operator-confirmed}" },
+						},
+						"t1/r5": {
+							...tree.records["t1/r3"],
+							id: "t1/r5",
+							refs: ["t1/r4"],
+							payload: {
+								status: "verified",
+								source: "remote",
+								target: "http://lab.local/flag",
+								command: "curl http://lab.local/real-flag",
+								candidateFlag: "CTF{operator-confirmed}",
+								observation: "response contained CTF{operator-confirmed}",
+							},
+						},
+					},
+				},
+			},
+		};
+		expect(resolveVerification(undefined, withTwo, REMOTE_SCOPE)).toMatchObject({
+			verdict: "remote-verified",
+			acceptedFlag: "CTF{operator-confirmed}",
+			evidence: ["t1/r5", "t1/r4"],
+		});
+	});
+
 	it("uses the deterministic report when the writeup session returns garbage", () => {
 		expect(resolveWriteup({ markdown: 42 }, "# fallback")).toBe("# fallback");
 		expect(resolveWriteup(undefined, "# fallback")).toBe("# fallback");

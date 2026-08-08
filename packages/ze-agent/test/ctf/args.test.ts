@@ -47,3 +47,22 @@ describe("web control-plane flags (§13.8: opt-in listener)", () => {
 		expect(args.webToken).toBe("x".repeat(16));
 	});
 });
+
+describe("--flag-template (§6.1)", () => {
+	it("parses a compiling regex", () => {
+		const args = parseArgs(["--category", "re", "--description", "x", "--flag-template", "flag\\{[0-9a-f]{32}\\}"]);
+		expect(args.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+		expect(args.diagnostics).toEqual([]);
+	});
+
+	it("rejects a non-compiling regex with a diagnostic", () => {
+		const args = parseArgs(["--flag-template", "("]);
+		expect(args.flagTemplate).toBeUndefined();
+		expect(args.diagnostics[0]?.message).toContain("--flag-template does not compile as a regex");
+	});
+
+	it("requires a value", () => {
+		const args = parseArgs(["--flag-template"]);
+		expect(args.diagnostics[0]?.message).toContain("--flag-template requires a value");
+	});
+});

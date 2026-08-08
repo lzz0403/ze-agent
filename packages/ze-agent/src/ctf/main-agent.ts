@@ -1,24 +1,34 @@
 /**
  * main-agent.ts — the main agent (strategic layer, §3.1, §7, §13.2).
  *
- * One persistent AgentHarness per run, gated to three tools — `submit_seeds`,
- * `patrol_decision`, `load_skill` (§3.1: the main agent never runs exploits
- * and never writes into a tree's blackboard). Two turn kinds:
+ * One persistent AgentHarness per run with every tool installed once; the
+ * §13.10.5 phase controller swaps the ACTIVE tool allowlist only while the
+ * harness is idle (between turns). Main never runs exploits inside a tree
+ * and never writes into a tree's blackboard (§3.1). Three phases:
  *
- * - Seed generation (§3.1.1): proposals are captured via `submit_seeds`,
- *   validated field by field (untrusted output, §17), deduplicated by
- *   fingerprint, and truncated to the top `maxTrees` by priority (ties break
- *   by listed order); leftovers are kept for later planting. §14.17: an
- *   empty answer is re-asked once with a stricter prompt, then the user is
- *   asked for direction (the engine drives that loop).
- * - Patrol decision (§7): every patrol tick the main agent receives the
- *   forest digest — the only place global visibility enters an LLM context —
- *   and answers via `patrol_decision` (wakes / plants / finish). The engine
- *   validates and applies the decision; an LLM failure is a no-op tick.
+ * - Scout (seed generation, §3.1.1/§13.10.5): one bounded reconnaissance
+ *   pass with bash/read/write/edit/save_artifact/load_skill/submit_seeds
+ *   active, hard-bounded by wall time (mainReconTimeoutSec), tool
+ *   executions (mainReconMaxToolCalls, enforced in the tool_result hook),
+ *   and per-command time (mainReconCommandTimeoutSec, enforced by wrapping
+ *   the bash tool). A valid submit_seeds ends seed generation directly.
+ * - Router: when Scout ends without valid seeds, the same session continues
+ *   with only submit_seeds active and must route the observed facts into
+ *   independent, priority-ordered seeds. The §14.17 strict retry is another
+ *   Router prompt — it never restores the reconnaissance tools. A user
+ *   direction starts a fresh bounded Scout pass instead (budgets reset).
+ * - Patrol (§7): every patrol tick exposes only patrol_decision.
+ *
+ * Proposals are captured via `submit_seeds`, validated field by field
+ * (untrusted output, §17), deduplicated by fingerprint, and truncated to
+ * the top `maxTrees` by priority (ties break by listed order); leftovers
+ * are kept for later planting. The engine drives the §14.17 escalation
+ * loop. Patrol answers via `patrol_decision`; an LLM failure is a no-op
+ * tick.
  *
  * The pure helpers (normalizeSeeds, selectSeeds, parsePatrolDecision,
- * forestDigest) carry the truncation/dedup/digest logic and are unit-tested
- * without a harness.
+ * forestDigest, clampScoutBashTimeout) carry the truncation/dedup/digest/
+ * clamp logic and are unit-tested without a harness.
  */
 
 import { join } from "node:path";
@@ -45,7 +55,7 @@ import {
 	type Skill,
 	Type,
 } from "./pi.ts";
-import { mainAgentSystemPrompt, renderPatrolTurn, renderSeedGenerationTurn } from "./prompts.ts";
+import { mainAgentSystemPrompt, renderPatrolTurn, renderSeedRouteTurn, renderSeedScoutTurn } from "./prompts.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { ideaPayloadOf } from "./tree/merge.ts";
 import { stalledTrees, wakeTarget } from "./tree/projection.ts";
@@ -111,6 +121,65 @@ function createPatrolDecisionTool(): AgentHarnessTool<RunnerToolContext, typeof 
 			content: [{ type: "text" as const, text: "patrol decision recorded" }],
 			details: params,
 		}),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// §13.10.5 phases: Scout (bounded recon) → Router (submit-only) / patrol
+// ---------------------------------------------------------------------------
+
+/** The phase state the hooks and the bash clamp read between/within turns. */
+export type MainPhase =
+	| { readonly kind: "scout"; readonly deadlineAt: number; toolCalls: number }
+	| { readonly kind: "router" }
+	| { readonly kind: "patrol" };
+
+const SCOUT_TOOLS = ["bash", "read", "write", "edit", "save_artifact", "load_skill", "submit_seeds"];
+const ROUTER_TOOLS = ["submit_seeds"];
+const PATROL_TOOLS = ["patrol_decision"];
+
+/**
+ * §13.10.5: a Scout bash command never outlives the Scout deadline. An
+ * absent or excessive requested timeout is clamped down to
+ * min(mainReconCommandTimeoutSec, Scout time remaining); a reasonable
+ * request passes through untouched. The remaining time is clamped to at
+ * least one second so the result is always a finite positive number (the
+ * bash tool's validateTimeout rejects non-positive/non-finite values).
+ */
+export function clampScoutBashTimeout(
+	requestedSec: number | undefined,
+	commandCapSec: number,
+	scoutRemainingSec?: number,
+): number {
+	const cap = Math.max(1, Math.min(commandCapSec, scoutRemainingSec ?? commandCapSec));
+	if (requestedSec === undefined || !Number.isFinite(requestedSec) || requestedSec <= 0) return cap;
+	return Math.min(requestedSec, cap);
+}
+
+/**
+ * The main-agent bash tool with the §13.10.5 Scout clamp: every execution
+ * gets its timeout capped by the command budget and the remaining Scout
+ * wall time, so no command can outlive the Scout deadline.
+ */
+function createMainBashTool(
+	getPhase: () => MainPhase | undefined,
+	commandCapSec: number,
+): AgentHarnessTool<any, any, any> {
+	const inner = createBashTool();
+	return {
+		...inner,
+		execute: (toolCallId, params, signal, onUpdate, context) => {
+			const phase = getPhase();
+			const remainingSec = phase?.kind === "scout" ? (phase.deadlineAt - Date.now()) / 1000 : undefined;
+			const input = params as { command: string; timeout?: number };
+			return inner.execute(
+				toolCallId,
+				{ ...input, timeout: clampScoutBashTimeout(input.timeout, commandCapSec, remainingSec) },
+				signal,
+				onUpdate,
+				context,
+			);
+		},
 	};
 }
 
@@ -298,7 +367,8 @@ function ageSec(now: number, ts: number): string {
  * Render the compact forest digest the main agent decides over (§7): counts,
  * newest activity, dead-idea digest, budget usage, stalled trees with their
  * suggested wake targets, blocked (failed) agents highlighted, untried ideas,
- * and the leftover seeds with their planting indices.
+ * the leftover seeds with their planting indices, and the §14.9/F12 operator
+ * flag queue (pending/rejected candidates, informational only).
  */
 export function forestDigest(forest: Forest, now: number, windowSec: number): string {
 	const lines: string[] = ["## Forest digest"];
@@ -318,6 +388,20 @@ export function forestDigest(forest: Forest, now: number, windowSec: number): st
 		}
 	} else {
 		lines.push("leftover seeds: none");
+	}
+
+	// §14.9/F12: the operator flag queue, informational only — the decision is
+	// the operator's; a non-empty queue also blocks every finish path.
+	const pendingFlags = forest.pendingFlags ?? [];
+	const rejectedFlags = forest.rejectedFlags ?? [];
+	if (pendingFlags.length > 0 || rejectedFlags.length > 0) {
+		lines.push("flag candidates (operator queue — the human operator accepts or rejects; never finish while pending):");
+		for (const entry of pendingFlags) {
+			lines.push(`  PENDING ${entry.recordId} [${entry.tree}]: "${entry.candidateFlag}" — proof command: ${entry.command}`);
+		}
+		for (const entry of rejectedFlags) {
+			lines.push(`  REJECTED "${entry.candidateFlag}" (${entry.recordId}) — ${entry.reason}; the string stays rejected`);
+		}
 	}
 
 	const stalled = new Set(stalledTrees(forest, now, windowSec));
@@ -392,6 +476,8 @@ export interface MainAgentDeps {
 interface MainHandle {
 	readonly harness: AgentHarness<any>;
 	captured?: { toolName: string; details: unknown };
+	/** Current §13.10.5 phase; read by the tool_result hook and the bash clamp. */
+	phase?: MainPhase;
 }
 
 export class MainAgent {
@@ -423,8 +509,10 @@ export class MainAgent {
 		};
 		// Mixed context types across built-in and engine tools: the harness
 		// binds `toolContext` per turn; the union collapses to any here.
+		// All tools are installed once; the phase controller only changes the
+		// active allowlist (§13.10.5). The bash tool carries the Scout clamp.
 		const tools: AgentHarnessTool<any, any, any>[] = [
-			createBashTool(),
+			createMainBashTool(() => this.handle?.phase, deps.budgets.mainReconCommandTimeoutSec),
 			createReadTool(),
 			createWriteTool(),
 			createEditTool(),
@@ -464,27 +552,53 @@ export class MainAgent {
 		const policy = createPolicyHook(deps.scope);
 		handle.harness.on("tool_call", (event) => policy(event));
 		handle.harness.on("tool_result", (event) => {
-			if (event.toolName !== "submit_seeds" && event.toolName !== "patrol_decision") return undefined;
-			handle.captured = { toolName: event.toolName, details: event.details };
-			return { terminate: true };
+			if (event.toolName === "submit_seeds" || event.toolName === "patrol_decision") {
+				handle.captured = { toolName: event.toolName, details: event.details };
+				return { terminate: true };
+			}
+			// §13.10.5: the Scout tool-call budget is enforced here, not in
+			// prompt text. The last allowed nonterminal result is persisted
+			// normally, then the turn terminates and the controller advances
+			// to Router.
+			const phase = handle.phase;
+			if (phase?.kind === "scout") {
+				phase.toolCalls += 1;
+				if (phase.toolCalls >= deps.budgets.mainReconMaxToolCalls) return { terminate: true };
+			}
+			return undefined;
 		});
 		this.handle = handle;
 		return handle;
 	}
 
 	/**
+	 * §13.10.5 phase transition: swap the active tool allowlist and reset the
+	 * phase-local counters/deadline. Only ever called between turns, when the
+	 * harness is idle (turn() awaited the previous prompt to its end), so it
+	 * can never race a running prompt.
+	 */
+	private async enterPhase(handle: MainHandle, phase: MainPhase, tools: readonly string[]): Promise<void> {
+		handle.phase = phase;
+		await handle.harness.setActiveTools([...tools]);
+	}
+
+	/**
 	 * One main-agent turn: resolves with the captured tool details, or
 	 * undefined on provider error, timeout, abort, or a turn that ended
 	 * without the expected tool call (the engine treats it as a failed turn,
-	 * never as evidence — §5.5).
+	 * never as evidence — §5.5). The wall-clock timer aborts the turn after
+	 * `timeoutSec` — the phase budget, not always agentTurnTimeoutSec.
 	 */
-	private async turn(promptText: string, expectedTool: string): Promise<unknown | undefined> {
-		const handle = await this.harness();
-		const timeoutMs = this.deps.budgets.agentTurnTimeoutSec * 1000;
+	private async turn(
+		handle: MainHandle,
+		promptText: string,
+		expectedTool: string,
+		timeoutSec: number,
+	): Promise<unknown | undefined> {
 		handle.captured = undefined;
 		const timer = setTimeout(() => {
 			void handle.harness.abort();
-		}, timeoutMs);
+		}, timeoutSec * 1000);
 		try {
 			await handle.harness.prompt(promptText);
 			// The hook mutates `captured` out of band; TS narrowed it to undefined
@@ -500,26 +614,83 @@ export class MainAgent {
 	}
 
 	/**
-	 * The §3.1 seed-generation turn. `strict` re-asks after an empty answer
-	 * (§14.17); `direction` carries the user's steering text. Returns the
-	 * validated proposals, or undefined when the turn itself failed.
+	 * One bounded Scout pass (§13.10.5): the reconnaissance tools are active,
+	 * bounded by the wall clock (mainReconTimeoutSec), the hook-side tool
+	 * counter (mainReconMaxToolCalls), and the per-command bash clamp
+	 * (mainReconCommandTimeoutSec). Resolves with the submit_seeds details,
+	 * or undefined when the pass ended without a submission.
+	 */
+	private async runScout(handle: MainHandle, direction?: string): Promise<unknown | undefined> {
+		const { budgets } = this.deps;
+		await this.enterPhase(
+			handle,
+			{ kind: "scout", deadlineAt: Date.now() + budgets.mainReconTimeoutSec * 1000, toolCalls: 0 },
+			SCOUT_TOOLS,
+		);
+		return this.turn(
+			handle,
+			renderSeedScoutTurn(this.deps.scope, budgets, direction !== undefined ? { direction } : {}),
+			"submit_seeds",
+			budgets.mainReconTimeoutSec,
+		);
+	}
+
+	/**
+	 * The Router pass (§13.10.5): same session as the Scout, but only
+	 * submit_seeds is active — no further probing. `strict` is the §14.17
+	 * re-ask after an empty answer and never restores the recon tools.
+	 */
+	private async runRouter(
+		handle: MainHandle,
+		options: { strict?: boolean; direction?: string },
+	): Promise<unknown | undefined> {
+		const { budgets } = this.deps;
+		await this.enterPhase(handle, { kind: "router" }, ROUTER_TOOLS);
+		return this.turn(
+			handle,
+			renderSeedRouteTurn(this.deps.scope, budgets, options),
+			"submit_seeds",
+			budgets.mainRouteTimeoutSec,
+		);
+	}
+
+	/**
+	 * The §3.1 seed-generation flow as the §13.10.5 Scout → Router
+	 * controller. The first attempt (`strict: false`) runs a bounded Scout
+	 * pass; a valid Scout submission ends seed generation, otherwise the
+	 * Router must route the facts already in the session into seeds. The one
+	 * strict retry (§14.17) skips Scout — it never restores the
+	 * reconnaissance tools. A user direction (the engine's third attempt)
+	 * starts a fresh bounded Scout pass with reset budgets in the same
+	 * persistent session, with Router as the fallback. Returns the validated
+	 * proposals, or undefined when the attempt itself failed.
 	 */
 	async generateSeeds(options: { strict?: boolean; direction?: string } = {}): Promise<NormalizedSeeds | undefined> {
-		const details = await this.turn(
-			renderSeedGenerationTurn(this.deps.scope, { maxTrees: this.deps.budgets.maxTrees }, options),
-			"submit_seeds",
-		);
-		if (details === undefined) return undefined;
-		return normalizeSeeds(details);
+		const handle = await this.harness();
+		if (options.direction !== undefined || options.strict !== true) {
+			const scouted = await this.runScout(handle, options.direction);
+			if (scouted !== undefined) return normalizeSeeds(scouted);
+		}
+		const routed = await this.runRouter(handle, options);
+		if (routed === undefined) return undefined;
+		return normalizeSeeds(routed);
 	}
 
 	/**
 	 * The §7 patrol turn: the digest is the only global-visibility LLM
-	 * context. Returns the validated decision, or undefined on turn failure
-	 * (the engine treats it as a no-op tick).
+	 * context, and patrol_decision is the only active tool (§13.10.5).
+	 * Returns the validated decision, or undefined on turn failure (the
+	 * engine treats it as a no-op tick).
 	 */
 	async patrolDecision(digest: string): Promise<ParsedPatrolDecision | undefined> {
-		const details = await this.turn(renderPatrolTurn(digest), "patrol_decision");
+		const handle = await this.harness();
+		await this.enterPhase(handle, { kind: "patrol" }, PATROL_TOOLS);
+		const details = await this.turn(
+			handle,
+			renderPatrolTurn(digest),
+			"patrol_decision",
+			this.deps.budgets.agentTurnTimeoutSec,
+		);
 		if (details === undefined) return undefined;
 		return parsePatrolDecision(details);
 	}

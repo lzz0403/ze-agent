@@ -55,17 +55,21 @@ and role models:
 ```json
 {
   "budgets": {
-    "maxTrees": 4,
+    "maxTrees": 6,
     "maxDepth": 5,
     "maxNodesPerTree": 16,
     "maxTotalNodes": 48,
     "maxIdeasPerTurn": 3,
     "maxRefillsPerIdea": 2,
-    "maxConcurrentAgents": 3,
+    "maxConcurrentAgents": 6,
     "agentTurnTimeoutSec": 600,
     "maxAgentRespawns": 2,
     "maxConsecutiveAgentFailures": 3,
-    "patrolIntervalSec": 120
+    "patrolIntervalSec": 120,
+    "mainReconTimeoutSec": 180,
+    "mainReconMaxToolCalls": 12,
+    "mainReconCommandTimeoutSec": 90,
+    "mainRouteTimeoutSec": 60
   },
   "mainModel": "kimi/k3",
   "treeModel": "kimi/k3",

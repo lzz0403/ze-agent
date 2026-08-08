@@ -27,7 +27,7 @@ import {
 	type RoleModelNames,
 } from "../run.ts";
 import type { Budgets } from "../tree/types.ts";
-import type { RunConsoleResult, RunConsoleView, SupervisorApi, SupervisorLaunchOutcome } from "./api.ts";
+import { parseRunIDTimestamp, type RunConsoleResult, type RunConsoleView, type SupervisorApi, type SupervisorLaunchOutcome } from "./api.ts";
 import type { WebControlPlane } from "./server.ts";
 
 // ---------------------------------------------------------------------------
@@ -40,6 +40,8 @@ export interface WizardSpec {
 	readonly target?: string;
 	readonly scope: readonly string[];
 	readonly constraints: readonly string[];
+	/** §6.1: optional flag format regex; non-matching candidates fail the gate. */
+	readonly flagTemplate?: string;
 	readonly budgets: Partial<Budgets>;
 	readonly roleModels: {
 		readonly model?: string;
@@ -99,6 +101,20 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		else constraints = (doc.constraints as string[]).map((entry) => entry.trim());
 	}
 
+	let flagTemplate: string | undefined;
+	if (doc.flagTemplate !== undefined) {
+		if (typeof doc.flagTemplate !== "string" || doc.flagTemplate.trim() === "") {
+			problems.push(`"flagTemplate" must be a non-empty regex string when provided`);
+		} else {
+			try {
+				new RegExp(doc.flagTemplate.trim());
+				flagTemplate = doc.flagTemplate.trim();
+			} catch (cause) {
+				problems.push(`"flagTemplate" does not compile as a regex — ${(cause as Error).message}`);
+			}
+		}
+	}
+
 	let budgets: Partial<Budgets> = {};
 	if (doc.budgets !== undefined) {
 		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
@@ -134,6 +150,7 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 			...(target !== undefined ? { target } : {}),
 			scope,
 			constraints,
+			...(flagTemplate !== undefined ? { flagTemplate } : {}),
 			budgets,
 			roleModels,
 		},
@@ -312,6 +329,7 @@ export class RunManager implements SupervisorApi {
 				...(spec.target !== undefined ? { target: spec.target } : {}),
 				allowed: spec.scope,
 				constraints: spec.constraints,
+				...(spec.flagTemplate !== undefined ? { flagTemplate: spec.flagTemplate } : {}),
 			};
 			const now = this.options.now ?? (() => new Date());
 			const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
@@ -387,8 +405,12 @@ export class RunManager implements SupervisorApi {
 	consoleView(runID: string): RunConsoleView {
 		const managed = this.runs.get(runID);
 		if (managed !== undefined) {
+			// F12 run timing: the live engine state carries the persisted start;
+			// the runID timestamp covers the boot window before the stack is up.
+			const startedAt = this.plane?.getRun(runID)?.engine.state.startedAt ?? parseRunIDTimestamp(runID);
 			return {
 				active: true,
+				...(startedAt !== undefined ? { startedAt } : {}),
 				...(managed.pendingQuestion !== undefined ? { pendingQuestion: managed.pendingQuestion } : {}),
 				...(managed.result !== undefined ? { result: managed.result } : {}),
 			};

@@ -1,7 +1,8 @@
 # CTF Recursive Tree-GoT Architecture (Pi Edition)
 
-> Status: implemented baseline (v1) — P0–F7 and F9–F10 complete; F8 and
-> F11 planned. Phase status markers live in §16 and §19; live-smoke outcomes
+> Status: implemented baseline (v1) — P0–F7 and F9–F10 complete; F11 Slice B
+> (bounded Main Scout/Router) complete; F8 and F11 Slice A (observability)
+> planned. Phase status markers live in §16 and §19; live-smoke outcomes
 > and pending acceptance criteria are recorded there.
 >
 > Base: a fork of **pi** (`pi-main`), rebuilt into a **dedicated CTF agent** —
@@ -401,10 +402,16 @@ this command outside the normal prompt path, §14.19):
   `remoteExploit.status = "verified"`, a non-placeholder candidate flag, the
   remote target, the executed command, and a `remote` observation containing
   the same flag, with top-level and nested flags in agreement.
-- A verified flag record on any tree's blackboard ends the search phase for
-  the whole forest: the orchestrator halts remaining trees (their harness
-  sessions are aborted but preserved on disk for the report) and the main
-  agent runs the terminal phase.
+- When the scope carries a flag template (`--flag-template`, scope file, or
+  the launch wizard), the candidate must additionally full-match that regex
+  anchored (`^(?:template)$`); non-matching candidates fail the gate, and a
+  template that does not compile counts as a mismatch (§6.1).
+- The deterministic gate is only stage one (§14.9, F12): a gate-passed flag
+  record joins the operator queue and the search CONTINUES; only the human
+  operator's confirmation sets the flag, halts the remaining trees (their
+  harness sessions are aborted but preserved on disk for the report), and
+  starts the terminal phase. A rejection voids the candidate and wakes its
+  author with the reason.
 - Local placeholder flags stay in local-lab records and never qualify.
 
 ## 7. Supervision: Patrol and Wake
@@ -444,8 +451,12 @@ this command outside the normal prompt path, §14.19):
 
 Run as fresh, dedicated `AgentHarness` sessions with restricted tool sets:
 
-- **verify**: re-check the flag record against the proof standard; reject
-  local-only or placeholder results with a concrete reason. Read-only tools.
+- **verify**: independently reproduce the candidate's proof — re-run the flag
+  record's proof command (read + bash, the same §13.6 scope gate as every
+  tree agent) and accept only when the fresh output contains the candidate
+  verbatim; missing artifacts, unrunnable commands, or flag-less output are
+  `unresolved` with the gap named, and record-shape self-consistency alone
+  never accepts (F12).
 - **writeup**: reproducible steps along the winning lineage; per-tree digests
   including dead ideas and their death reasons; explicit verdict —
   remote-verified, local-only, or unresolved; references to blackboards,
@@ -464,13 +475,13 @@ is called done.
 
 | Budget                | Default | Meaning                                          |
 | --------------------- | ------- | ------------------------------------------------ |
-| `maxTrees`            | 4       | seed trees (plus later plantings count too)      |
+| `maxTrees`            | 6       | seed trees (plus later plantings count too)      |
 | `maxDepth`            | 5       | max lineage length in a tree                     |
 | `maxNodesPerTree`     | 16      | agents per tree                                  |
 | `maxTotalNodes`       | 48      | agents across the forest                         |
 | `maxIdeasPerTurn`     | 3       | decomposition fan-out per agent turn             |
 | `maxRefillsPerIdea`   | 2       | refill questions per idea before forced death    |
-| `maxConcurrentAgents` | 3       | agent turns running at once across the forest    |
+| `maxConcurrentAgents` | 6       | agent turns running at once across the forest    |
 | `agentTurnTimeoutSec` | 600     | per-turn timeout; a timeout is execution failure |
 | `maxAgentRespawns`    | 2       | same-session salvage continuations                |
 | `maxConsecutiveAgentFailures` | 3 | failed turns before the wake circuit opens     |
@@ -1241,10 +1252,11 @@ to `submit_seeds` only, and calls `renderSeedRouteTurn`. Router sees the same
 session history and must turn the observed facts into independent,
 priority-ordered entrances; it cannot perform another probe.
 
-The Scout counter is enforced in hooks, not only in prompt text. After the
-last allowed nonterminal tool result is persisted, the controller aborts the
-Scout turn and advances to Router. The Main Bash tool is wrapped so an absent
-or excessive requested timeout is clamped to
+The Scout counter is enforced in hooks, not only in prompt text. When the
+last allowed nonterminal tool result settles, the hook terminates the Scout
+turn through the harness's terminate patch — the result is persisted first —
+and the controller advances to Router. The Main Bash tool is wrapped so an
+absent or excessive requested timeout is clamped to
 `min(mainReconCommandTimeoutSec, Scout time remaining)`; a command can never
 outlive the Scout deadline. The phase timer is an orchestrator-side
 `abort()` backstop as well as a model stream timeout.
@@ -1299,9 +1311,20 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
 8. **Cross-tree duplication.** Accepted as the cost of isolation; mitigated
    only at seed generation time by the main agent's own dedup and priority
    ordering.
-9. **Flag race.** The first verified flag record wins; the orchestrator
-   calls `abort()` on every other harness (their JSONL sessions stay on
-   disk) and preserves forest state for the report.
+9. **Flag race.** A gate-passed flag record no longer wins by itself — the
+   §6 gate is stage one of a two-stage gate (F12): the candidate joins the
+   run's persistent operator queue (`Forest.pendingFlags`, mirrored into
+   `forest.json`) and the forest KEEPS RUNNING, so other agents may submit
+   further candidates. Stage two is the human operator: `confirmFlag`
+   (CLI `flag accept <recordID>`, web `POST .../flags/accept`, or the
+   console-tab confirmation panel) sets the flag, halts scheduling, and
+   aborts the harnesses (their JSONL sessions stay on disk);
+   `rejectFlag` moves the candidate to `Forest.rejectedFlags` — the same
+   string never pends again — and wakes the author with the operator's
+   reason so the chain keeps working. While the queue is non-empty every
+   finish path is refused: the run owes the operator a decision and never
+   ends on its own. Gate failures are emitted as visible events naming the
+   failed check (they were silently ignored before F12).
 10. **Crash recovery.** `forest.json` plus per-tree `blackboard.json` plus
     per-agent JSONL sessions are sufficient to rebuild state — agent
     sessions being durable is strictly better than the original spec's
@@ -1522,7 +1545,7 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
     degrade observability and surface an error event, but never fail the CTF
     run.
 37. **Main capability is phase-bounded, not globally weakened (F11,
-    planned).** Seed generation becomes Scout → Router. Scout retains the
+    implemented).** Seed generation becomes Scout → Router. Scout retains the
     full reconnaissance tools required for Web/Pwn/RE/Crypto/Misc intake but
     is bounded by wall time, tool calls, and per-command time. Router reuses
     Scout's session and can call only `submit_seeds`; patrol can call only
@@ -1848,6 +1871,40 @@ cannot call them either. A tree agent can still run a long RE/Pwn tool under
 `agentTurnTimeoutSec`. Focused tests, full suite, tsgo, Biome, build,
 desktop/mobile browser smoke, and a Docker live run are green.
 
+### F12: Operator-confirmed flags and a verification chain that re-runs proofs
+
+**Status: implemented.** Motivated by a live run in which a wrong flag passed
+the deterministic gate (record-shape self-consistency only), instantly halted
+the whole forest, and the read-only verify agent then stamped it
+`local-verified` without being able to re-run anything. §6/§14.9 redefine
+acceptance as a two-stage gate — deterministic gate, then human operator —
+and turn terminal verification into an actual reproduction.
+
+Scope: (a) `Forest.pendingFlags`/`rejectedFlags` persisted in `forest.json`;
+a gate-passed candidate pends instead of halting, gate failures emit named
+events, and a once-rejected candidate string never pends again; (b)
+`Engine.confirmFlag` (sets the flag, halts, terminal phase) and
+`Engine.rejectFlag` (records the reason, wakes the author with it); a
+non-empty queue blocks every finish path; (c) CLI `flag` / `flag accept` /
+`flag reject`, web `GET /api/runs/:id/flags` + `POST .../flags/accept` +
+`POST .../flags/reject`, and a console-tab confirmation panel (5s poll +
+SSE refresh); (d) the optional per-challenge flag template
+(`--flag-template`, scope file, launch wizard) enforced as an anchored
+full-match at the gate and stated in the tree-agent, Scout, and verify
+prompts; (e) the verify role gains `bash` through the same §13.6 scope gate
+and its prompt requires re-running the proof command — record-shape
+self-consistency is `unresolved`; tree-agent evidence discipline requires
+`save_artifact`-persisted proof and verbatim output quotes; (f) run timing —
+`Forest.startedAt` (stamped by `createRun`) and `Forest.finishedAt` (stamped
+once in `runForest`'s finally, covering flag/finished/aborted) persist in
+`forest.json` and surface through the runs API (a runID-timestamp fallback
+covers pre-F12 runs), the web list/detail headers (locally ticking
+elapsed), and the CLI start/end lines.
+
+Exit: covered by focused tests (gate template anchoring, pending/confirm/
+reject/re-pend, finish barrier, console parsing, API endpoints) plus the
+full suite and tsgo.
+
 ## 17. Safety Constraints
 
 - Only user-provided paths and authorized CTF targets; generated ideas may
@@ -1862,6 +1919,9 @@ desktop/mobile browser smoke, and a Docker live run are green.
   validation on every artifact write.
 - Agent output is untrusted: validated and normalized field by field; no
   command is executed merely because another agent's record listed it.
+- The terminal verify agent's bash (F12: it re-runs proof commands) passes
+  the identical `tool_call` scope gate as every tree agent — reproduction
+  never widens the authorized scope.
 - Agents never read or write blackboard files directly — prompt rule plus
   `tool_call` hook enforcement.
 - Local placeholder flags are rejected as final results.
@@ -2528,12 +2588,19 @@ wake loop.
 
 ### 19.15 Phase F11: Agent Observability and Bounded Main-Agent Reconnaissance (5–7 days)
 
-**Status: planned.** Spec: §13.10, §14.34–37, §16 F11, and the F11 test
-matrix in §18. Implement this phase in two reviewable vertical slices:
+**Status: Slice B (Main Scout/Router convergence) implemented; Slice A
+(agent observability) planned.** Spec: §13.10, §14.34–37, §16 F11, and the
+F11 test matrix in §18. Implement this phase in two reviewable vertical slices:
 observability first (so the current Docker behavior becomes measurable),
 then Main Scout/Router convergence (so its effect is visible through the new
 instrumentation). Do not modify `packages/agent` or `packages/ai`; all needed
 lifecycle events and `setActiveTools()` already exist on `AgentHarness`.
+Slice B landed ahead of Slice A: the four §13.10.5 budgets, the Scout →
+Router phase controller with hook-enforced tool-call cap and bash clamp,
+the split Scout/Router prompts, and the submit-only strict retry and
+patrol-only allowlists are in place, along with the §18 Main-convergence
+tests. The activity emission points named below remain unwired — Slice A
+adds the observability surface and the Docker before/after acceptance.
 
 #### Slice A — durable, role-neutral agent observability
 
@@ -2631,6 +2698,11 @@ Docker scenario before changing Main behavior and retain the activity log as
 the before-state evidence.
 
 #### Slice B — converge Main from reconnaissance to delegation
+
+**Slice B status: implemented** (budgets, phase controller, hook-enforced
+caps, prompt split, allowlist lock-down, §18 Main-convergence tests). The
+activity emission mentioned in items 11–12 and the Docker acceptance in
+item 15 ride on Slice A and remain open.
 
 10. **Add and plumb Main-only budgets.** Extend `Budgets` and
     `DEFAULT_BUDGETS` in `tree/types.ts` with the four §13.10.5 keys; let the

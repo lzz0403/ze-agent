@@ -72,7 +72,7 @@ describe("runIntake state machine (§16/F2)", () => {
 		const forestPath = join(worktree, ".ctf", "run-20260802-101212-abcd", "forest.json");
 		const forest = JSON.parse(await readFile(forestPath, "utf8"));
 		expect(forest).toMatchObject({ runID: "run-20260802-101212-abcd", trees: [] });
-		expect(forest.budgets.maxTrees).toBe(4);
+		expect(forest.budgets.maxTrees).toBe(6);
 	});
 
 	it("CLI budget flags land in the run's forest.json", async () => {
@@ -81,6 +81,23 @@ describe("runIntake state machine (§16/F2)", () => {
 		expect(result.budgets!.maxTrees).toBe(2);
 		const forest = JSON.parse(await readFile(join(result.run!.runDir, "forest.json"), "utf8"));
 		expect(forest.budgets.maxTrees).toBe(2);
+	});
+
+	it("--flag-template lands on the confirmed scope and the confirm render (§6.1)", async () => {
+		const io = scriptedIo(["", "", "yes"]);
+		const result = await runIntake(
+			io,
+			baseOptions({ target: "https://target.htb", flagTemplate: "flag\\{[0-9a-f]{32}\\}" }),
+		);
+		expect(result.scope?.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+		expect(io.output).toContain("flag format: flag\\{[0-9a-f]{32}\\}");
+
+		// the scope file is the fallback when the CLI flag is absent
+		const scopeFile = join(worktree, "templated-scope.json");
+		await writeFile(scopeFile, JSON.stringify({ flagTemplate: "HTB\\{.+\\}" }), "utf8");
+		const io2 = scriptedIo(["", "", "yes"]);
+		const result2 = await runIntake(io2, baseOptions({ target: "https://target.htb", scopeFile, random: () => "ef01" }));
+		expect(result2.scope?.flagTemplate).toBe("HTB\\{.+\\}");
 	});
 
 	it("confirm(no) loops back to collect; a re-entered scope runs", async () => {
@@ -237,6 +254,20 @@ describe("scope file parser", () => {
 		const parsed = parseScopeFile(JSON.stringify({ target: 5, scope: ["ok", 3] }), "f");
 		expect(parsed.scope).toBeUndefined();
 		expect(parsed.problems).toHaveLength(2);
+	});
+
+	it("accepts a compiling flagTemplate and rejects a broken one (§6.1)", () => {
+		const ok = parseScopeFile(JSON.stringify({ flagTemplate: "flag\\{[0-9a-f]{32}\\}" }), "f");
+		expect(ok.problems).toEqual([]);
+		expect(ok.scope?.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+
+		const bad = parseScopeFile(JSON.stringify({ flagTemplate: "(" }), "f");
+		expect(bad.scope).toBeUndefined();
+		expect(bad.problems[0]).toContain('"flagTemplate" does not compile as a regex');
+
+		const empty = parseScopeFile(JSON.stringify({ flagTemplate: "  " }), "f");
+		expect(empty.scope).toBeUndefined();
+		expect(empty.problems[0]).toContain('"flagTemplate" must be a non-empty regex string');
 	});
 });
 

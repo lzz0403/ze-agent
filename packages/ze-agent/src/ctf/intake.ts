@@ -23,6 +23,7 @@
  *     "target": "https://target.htb",            // optional; may come from --target
  *     "scope": ["target.htb", "10.10.10.0/24"],  // optional extra in-scope entries
  *     "constraints": ["no brute force on /login"] // optional rules of engagement
+ *     "flagTemplate": "flag\\{[0-9a-f]{32}\\}"    // optional flag format regex (§6.1)
  *   }
  *
  * The machine is UI-agnostic: `runIntake` drives it through the injected
@@ -70,6 +71,11 @@ export interface ConfirmedScope {
 	readonly allowed: readonly string[];
 	/** Rules of engagement (free text). */
 	readonly constraints: readonly string[];
+	/**
+	 * §6.1 optional flag format regex: candidates must full-match it
+	 * (`^(?:template)$`) or the deterministic gate auto-rejects them.
+	 */
+	readonly flagTemplate?: string;
 }
 
 /** I/O the state machine drives — readline in the CLI, scripted in tests. */
@@ -86,6 +92,8 @@ export interface IntakeOptions {
 	readonly description?: string;
 	readonly target?: string;
 	readonly scopeFile?: string;
+	/** §6.1: --flag-template, an optional flag format regex. */
+	readonly flagTemplate?: string;
 	readonly budgetFlags?: readonly string[];
 	readonly configPath?: string;
 	/** Skip the ~/.ze-agent/ze-agent.json fallback (tests). */
@@ -115,6 +123,7 @@ interface ScopeFile {
 	target?: string;
 	scope?: string[];
 	constraints?: string[];
+	flagTemplate?: string;
 }
 
 /** Parse a --scope-file document. Returns problems; nothing throws. */
@@ -128,7 +137,7 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
 		return {
 			problems: [
-				`${origin}: top level must be an object { category?, description?, target?, scope?, constraints? }`,
+				`${origin}: top level must be an object { category?, description?, target?, scope?, constraints?, flagTemplate? }`,
 			],
 		};
 	}
@@ -157,6 +166,18 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 			continue;
 		}
 		scope[key] = (doc[key] as string[]).map((entry) => entry.trim());
+	}
+	if (doc.flagTemplate !== undefined) {
+		if (typeof doc.flagTemplate !== "string" || doc.flagTemplate.trim() === "") {
+			problems.push(`${origin}: "flagTemplate" must be a non-empty regex string`);
+		} else {
+			try {
+				new RegExp(doc.flagTemplate.trim());
+				scope.flagTemplate = doc.flagTemplate.trim();
+			} catch (error) {
+				problems.push(`${origin}: "flagTemplate" does not compile as a regex — ${(error as Error).message}`);
+			}
+		}
 	}
 	return { scope: problems.length === 0 ? scope : undefined, problems };
 }
@@ -206,6 +227,7 @@ function renderScope(scope: ConfirmedScope, budgets: Budgets): string {
 		`  target:      ${scope.target ?? "(none — local/offline challenge)"}`,
 		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(network disabled)"}`,
 		`  constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
+		`  flag format: ${scope.flagTemplate ?? "(any non-placeholder string)"}`,
 		"────────────────── budgets ─────────────────",
 		...Object.entries(budgets).map(([key, value]) => `  ${key.padEnd(22)} ${value}`),
 		"───────────────────────────────────────────",
@@ -288,12 +310,15 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 			constraints = splitList(constraintAnswer);
 		}
 
+		// §6.1: CLI --flag-template wins over the scope file; neither is re-asked
+		const flagTemplate = options.flagTemplate ?? fileScope.flagTemplate;
 		scope = {
 			category,
 			description,
 			...(target !== undefined ? { target } : {}),
 			allowed,
 			constraints,
+			...(flagTemplate !== undefined ? { flagTemplate } : {}),
 		};
 
 		// ---- confirm -----------------------------------------------------------
@@ -428,6 +453,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 		description: parsed.description,
 		target: parsed.target,
 		scopeFile: parsed.scopeFile,
+		flagTemplate: parsed.flagTemplate,
 		budgetFlags: parsed.budget,
 		configPath: parsed.config,
 	});

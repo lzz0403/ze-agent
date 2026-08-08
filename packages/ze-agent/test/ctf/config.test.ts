@@ -170,7 +170,7 @@ describe("validation", () => {
 		const config = parseZeAgentConfig(text, "ze-agent.example.json");
 		expect(config.model).toBe("k3");
 		expect(config.maxConcurrentRuns).toBe(2);
-		expect(config.budgets?.maxTrees).toBe(4);
+		expect(config.budgets?.maxTrees).toBe(6);
 	});
 });
 

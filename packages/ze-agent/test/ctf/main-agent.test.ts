@@ -1,7 +1,9 @@
 /**
- * main-agent.test.ts — the F4 main agent (§3.1, §7, §14.17): seed validation,
- * priority truncation with leftover retention, patrol-decision parsing, the
- * forest digest, and the harness-level turn contract (offline scripted model).
+ * main-agent.test.ts — the F4 main agent (§3.1, §7, §14.17) plus the F11
+ * §13.10.5 Scout → Router phase controller: seed validation, priority
+ * truncation with leftover retention, patrol-decision parsing, the forest
+ * digest, the bash timeout clamp, and the harness-level turn contract
+ * (offline scripted model).
  */
 
 import { mkdtemp, rm } from "node:fs/promises";
@@ -9,11 +11,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
-import { forestDigest, MainAgent, normalizeSeeds, parsePatrolDecision, selectSeeds } from "../../src/ctf/main-agent.ts";
+import {
+	clampScoutBashTimeout,
+	forestDigest,
+	MainAgent,
+	normalizeSeeds,
+	parsePatrolDecision,
+	selectSeeds,
+} from "../../src/ctf/main-agent.ts";
 import { killIdea } from "../../src/ctf/tree/death.ts";
 import { mergeRecords } from "../../src/ctf/tree/merge.ts";
-import { DEFAULT_BUDGETS, type Forest, type SeedProposal } from "../../src/ctf/tree/types.ts";
-import { createScriptedModels, prose, submit } from "./fakes.ts";
+import { type Budgets, DEFAULT_BUDGETS, type Forest, type SeedProposal } from "../../src/ctf/tree/types.ts";
+import {
+	createScriptedModels,
+	fauxAssistantMessage,
+	fauxToolCall,
+	lastPromptText,
+	prose,
+	type ScriptContext,
+	type ScriptStep,
+	submit,
+} from "./fakes.ts";
 import { makeIdeaRecord, makeTree } from "./tree/helpers.ts";
 
 const SCOPE: ConfirmedScope = {
@@ -210,7 +228,18 @@ describe("forestDigest (§7)", () => {
 // MainAgent harness (scripted model, offline)
 // ---------------------------------------------------------------------------
 
-describe("MainAgent harness (§14.12 mechanics)", () => {
+const SCOUT_TOOL_NAMES = ["bash", "read", "write", "edit", "save_artifact", "load_skill", "submit_seeds"];
+
+/** A valid single-seed payload for the scripted submit_seeds call. */
+const VALID_SEEDS = {
+	seeds: [{ title: "dir leak", prompt: "probe /.git/", rationale: "r", expectedObservation: "e", priority: 9 }],
+};
+
+function toolNames(call: ScriptContext | undefined): string[] {
+	return call?.tools?.map((tool) => tool.name) ?? [];
+}
+
+describe("MainAgent harness (§14.12 mechanics, §13.10.5 phases)", () => {
 	let worktree: string;
 
 	beforeEach(async () => {
@@ -221,7 +250,7 @@ describe("MainAgent harness (§14.12 mechanics)", () => {
 		await rm(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 	});
 
-	function makeMainAgent(scripts: Parameters<typeof createScriptedModels>[0]) {
+	function makeMainAgent(scripts: Parameters<typeof createScriptedModels>[0], budgetOverrides: Partial<Budgets> = {}) {
 		const { models, model, calls } = createScriptedModels(scripts);
 		const mainAgent = new MainAgent({
 			worktree,
@@ -230,24 +259,18 @@ describe("MainAgent harness (§14.12 mechanics)", () => {
 			skills: [],
 			models,
 			model,
-			budgets: DEFAULT_BUDGETS,
+			budgets: { ...DEFAULT_BUDGETS, ...budgetOverrides },
 		});
 		return { mainAgent, calls };
 	}
 
-	it("generateSeeds captures submit_seeds and normalizes the proposals", async () => {
+	it("a valid Scout submit_seeds ends seed generation without a Router pass", async () => {
 		const { mainAgent, calls } = makeMainAgent({
 			main: [
 				submit(
 					{
 						seeds: [
-							{
-								title: "dir leak",
-								prompt: "probe /.git/",
-								rationale: "r",
-								expectedObservation: "e",
-								priority: 9,
-							},
+							...VALID_SEEDS.seeds,
 							{ title: "broken", prompt: "p" }, // missing priority — rejected
 						],
 					},
@@ -258,29 +281,120 @@ describe("MainAgent harness (§14.12 mechanics)", () => {
 		const result = await mainAgent.generateSeeds();
 		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
 		expect(result?.rejected).toHaveLength(1);
-		expect(calls.get("main")).toHaveLength(1);
+		expect(calls.get("main")).toHaveLength(1); // Scout submitted — Router never ran
 		const call = calls.get("main")?.[0];
-		expect(call?.tools?.map((tool) => tool.name)).toEqual(
-			expect.arrayContaining(["bash", "read", "write", "edit", "save_artifact", "load_skill", "submit_seeds"]),
-		);
+		expect(toolNames(call)).toEqual(SCOUT_TOOL_NAMES);
+		expect(lastPromptText(call!)).toContain("Scout the challenge");
 		expect(call?.systemPrompt).toContain("perform initial reconnaissance");
 		expect(call?.systemPrompt).toContain("Probe the authorized web target");
 		await mainAgent.shutdown();
 	});
 
-	it("generateSeeds returns undefined when the turn ends without the tool call", async () => {
-		const { mainAgent } = makeMainAgent({ main: [prose()] });
-		expect(await mainAgent.generateSeeds()).toBeUndefined();
+	it("a Scout pass that ends clean without seeds enters the submit-only Router (same session)", async () => {
+		const { mainAgent, calls } = makeMainAgent({
+			main: [prose(), submit(VALID_SEEDS, "submit_seeds")],
+		});
+		const result = await mainAgent.generateSeeds();
+		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
+		expect(calls.get("main")).toHaveLength(2);
+		const [scoutCall, routerCall] = calls.get("main")!;
+		expect(toolNames(scoutCall)).toEqual(SCOUT_TOOL_NAMES);
+		expect(toolNames(routerCall)).toEqual(["submit_seeds"]); // no bash/read/write/edit/save/load
+		expect(lastPromptText(routerCall)).toContain("Reconnaissance is over");
 		await mainAgent.shutdown();
 	});
 
-	it("patrolDecision captures and parses the decision", async () => {
-		const { mainAgent } = makeMainAgent({
-			main: [submit({ wakes: ["t1/a1"], plants: [{ leftover: 0 }] }, "patrol_decision")],
+	it("the Scout tool-call cap terminates the pass and enters the Router", async () => {
+		const { mainAgent, calls } = makeMainAgent(
+			{
+				main: [
+					submit({ command: "echo one" }, "bash"),
+					submit({ command: "echo two" }, "bash"), // 2nd nonterminal tool result — cap hit
+					submit(VALID_SEEDS, "submit_seeds"),
+				],
+			},
+			{ mainReconMaxToolCalls: 2 },
+		);
+		const result = await mainAgent.generateSeeds();
+		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
+		const mainCalls = calls.get("main")!;
+		expect(mainCalls).toHaveLength(3); // two Scout model calls, one Router call
+		expect(toolNames(mainCalls[0])).toEqual(SCOUT_TOOL_NAMES);
+		expect(toolNames(mainCalls[2])).toEqual(["submit_seeds"]);
+		expect(lastPromptText(mainCalls[2])).toContain("Reconnaissance is over");
+		await mainAgent.shutdown();
+	});
+
+	it("the strict retry is Router-only and never restores the reconnaissance tools", async () => {
+		const { mainAgent, calls } = makeMainAgent({ main: [submit(VALID_SEEDS, "submit_seeds")] });
+		const result = await mainAgent.generateSeeds({ strict: true });
+		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
+		expect(calls.get("main")).toHaveLength(1); // no Scout pass at all
+		const call = calls.get("main")?.[0];
+		expect(toolNames(call)).toEqual(["submit_seeds"]);
+		expect(lastPromptText(call!)).toContain("previous answer produced no valid seeds");
+		await mainAgent.shutdown();
+	});
+
+	it("a user direction starts a fresh bounded Scout pass, with the strict Router as fallback", async () => {
+		const { mainAgent, calls } = makeMainAgent({
+			main: [prose(), submit(VALID_SEEDS, "submit_seeds")],
+		});
+		const result = await mainAgent.generateSeeds({ strict: true, direction: "focus on the JWT cookie" });
+		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
+		const [scoutCall, routerCall] = calls.get("main")!;
+		expect(toolNames(scoutCall)).toEqual(SCOUT_TOOL_NAMES); // direction re-opens a Scout pass
+		expect(lastPromptText(scoutCall)).toContain("focus on the JWT cookie");
+		expect(toolNames(routerCall)).toEqual(["submit_seeds"]);
+		expect(lastPromptText(routerCall)).toContain("focus on the JWT cookie");
+		expect(lastPromptText(routerCall)).toContain("previous answer produced no valid seeds");
+		await mainAgent.shutdown();
+	});
+
+	it("the Scout wall clock bounds a still-running tool, then the Router completes", async () => {
+		// `sleep` works in Git Bash and PowerShell alike (same pattern as the
+		// engine concurrency tests). The 5s sleep carries no timeout of its
+		// own, so only the Scout bounds (bash clamp to the remaining wall time
+		// + the abort backstop) can end it: without them this pass takes ≥5s.
+		const sleepOnce: ScriptStep = () =>
+			fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 5" }, { id: "sleep-1" }), {
+				stopReason: "toolUse",
+			});
+		// Works under either abort semantic: if the aborted turn's loop
+		// continues, the scripted model answers prose (ending the Scout clean);
+		// if the turn ended at the abort, this is already the Router call.
+		const proseOrSubmit: ScriptStep = (ctx) =>
+			toolNames(ctx).includes("bash") ? prose()(ctx) : submit(VALID_SEEDS, "submit_seeds")(ctx);
+		const { mainAgent, calls } = makeMainAgent(
+			{ main: [sleepOnce, proseOrSubmit, submit(VALID_SEEDS, "submit_seeds")] },
+			{ mainReconTimeoutSec: 1 }, // 1s Scout wall clock; the sleep can never finish
+		);
+		const startedAt = performance.now();
+		const result = await mainAgent.generateSeeds();
+		const elapsedMs = performance.now() - startedAt;
+		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
+		expect(elapsedMs).toBeLessThan(4000); // an unbounded sleep would take ≥5s
+		const mainCalls = calls.get("main")!;
+		expect(toolNames(mainCalls[0])).toEqual(SCOUT_TOOL_NAMES);
+		expect(toolNames(mainCalls[mainCalls.length - 1])).toEqual(["submit_seeds"]);
+		await mainAgent.shutdown();
+	});
+
+	it("patrol exposes only patrol_decision, and a later Scout re-activates the recon tools", async () => {
+		const { mainAgent, calls } = makeMainAgent({
+			main: [
+				submit({ wakes: ["t1/a1"], plants: [{ leftover: 0 }] }, "patrol_decision"),
+				submit(VALID_SEEDS, "submit_seeds"),
+			],
 		});
 		const parsed = await mainAgent.patrolDecision("## Forest digest\n(synthetic)");
 		expect(parsed?.decision.wakes).toEqual(["t1/a1"]);
 		expect(parsed?.decision.plants).toEqual([{ kind: "leftover", index: 0 }]);
+		expect(toolNames(calls.get("main")?.[0])).toEqual(["patrol_decision"]);
+
+		const result = await mainAgent.generateSeeds();
+		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
+		expect(toolNames(calls.get("main")?.[1])).toEqual(SCOUT_TOOL_NAMES);
 		await mainAgent.shutdown();
 	});
 
@@ -288,5 +402,41 @@ describe("MainAgent harness (§14.12 mechanics)", () => {
 		const { mainAgent } = makeMainAgent({ main: [submit({ seeds: [] }, "submit_seeds")] });
 		expect(await mainAgent.patrolDecision("digest")).toBeUndefined();
 		await mainAgent.shutdown();
+	});
+
+	it("generateSeeds returns undefined when neither phase submits", async () => {
+		const { mainAgent, calls } = makeMainAgent({ main: [prose(), prose()] });
+		expect(await mainAgent.generateSeeds()).toBeUndefined();
+		expect(calls.get("main")).toHaveLength(2); // Scout prose, then Router prose
+		await mainAgent.shutdown();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// clampScoutBashTimeout (§13.10.5) — pure
+// ---------------------------------------------------------------------------
+
+describe("clampScoutBashTimeout (§13.10.5)", () => {
+	it("passes a reasonable request through untouched", () => {
+		expect(clampScoutBashTimeout(30, 90, 120)).toBe(30);
+		expect(clampScoutBashTimeout(0.5, 90)).toBe(0.5);
+	});
+
+	it("clamps an excessive or absent request to the command cap", () => {
+		expect(clampScoutBashTimeout(300, 90, 120)).toBe(90);
+		expect(clampScoutBashTimeout(undefined, 90, 120)).toBe(90);
+		expect(clampScoutBashTimeout(undefined, 90)).toBe(90); // outside a Scout pass: cap only
+	});
+
+	it("clamps to the remaining Scout time when that is tighter than the cap", () => {
+		expect(clampScoutBashTimeout(300, 90, 30)).toBe(30);
+		expect(clampScoutBashTimeout(undefined, 90, 30)).toBe(30);
+	});
+
+	it("always returns a finite positive number (validateTimeout rejects the rest)", () => {
+		expect(clampScoutBashTimeout(undefined, 90, 0.2)).toBe(1); // remaining clamps up to 1s
+		expect(clampScoutBashTimeout(Number.NaN, 90)).toBe(90);
+		expect(clampScoutBashTimeout(-5, 90)).toBe(90);
+		expect(clampScoutBashTimeout(Number.POSITIVE_INFINITY, 90, 10)).toBe(10);
 	});
 });
