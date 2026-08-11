@@ -42,6 +42,8 @@ export interface WizardSpec {
 	readonly constraints: readonly string[];
 	/** §6.1: optional flag format regex; non-matching candidates fail the gate. */
 	readonly flagTemplate?: string;
+	/** F13: number of operator-confirmed flag slots (default 1, max 32). */
+	readonly flagCount?: number;
 	readonly budgets: Partial<Budgets>;
 	readonly roleModels: {
 		readonly model?: string;
@@ -115,6 +117,15 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		}
 	}
 
+	let flagCount: number | undefined;
+	if (doc.flagCount !== undefined) {
+		if (typeof doc.flagCount !== "number" || !Number.isInteger(doc.flagCount) || doc.flagCount < 1 || doc.flagCount > 32) {
+			problems.push(`"flagCount" must be an integer between 1 and 32 when provided`);
+		} else {
+			flagCount = doc.flagCount;
+		}
+	}
+
 	let budgets: Partial<Budgets> = {};
 	if (doc.budgets !== undefined) {
 		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
@@ -151,6 +162,7 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 			scope,
 			constraints,
 			...(flagTemplate !== undefined ? { flagTemplate } : {}),
+			...(flagCount !== undefined ? { flagCount } : {}),
 			budgets,
 			roleModels,
 		},
@@ -236,6 +248,7 @@ export class RunManager implements SupervisorApi {
 				liveApi: {
 					...this.options.liveApi,
 					...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
+					...(resolved.api !== undefined ? { api: resolved.api } : {}),
 					...(resolved.token !== undefined ? { token: resolved.token } : {}),
 					...(resolved.credentials !== undefined ? { credentials: resolved.credentials } : {}),
 				},
@@ -330,6 +343,7 @@ export class RunManager implements SupervisorApi {
 				allowed: spec.scope,
 				constraints: spec.constraints,
 				...(spec.flagTemplate !== undefined ? { flagTemplate: spec.flagTemplate } : {}),
+				...(spec.flagCount !== undefined ? { flagCount: spec.flagCount } : {}),
 			};
 			const now = this.options.now ?? (() => new Date());
 			const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));

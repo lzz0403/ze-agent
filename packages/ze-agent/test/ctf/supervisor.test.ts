@@ -445,10 +445,17 @@ describe("supervisor launches (§13.9)", () => {
 				return t1?.dead === true && t2 !== undefined && t2.records >= 2 && t2.activeAgents === 0;
 			});
 
-			// wake via the console input line (t2/a0 is alive and waiting).
-			const wake = await post(plane, `/api/runs/${runID}/console/input`, { line: "wake t2/a0" });
-			expect(wake.status).toBe(200);
-			expect(((await wake.json()) as { ok: boolean }).ok).toBe(true);
+			// wake via the console input line (t2/a0 is alive and waiting — but the
+			// scheduler may pick it up again between the forest check and this POST,
+			// and engine.wake rejects a running agent, so retry into a waiting window).
+			let wakeOk = false;
+			await waitFor(async () => {
+				const wake = await post(plane, `/api/runs/${runID}/console/input`, { line: "wake t2/a0" });
+				if (wake.status !== 200) return false;
+				wakeOk = ((await wake.json()) as { ok: boolean }).ok;
+				return wakeOk;
+			});
+			expect(wakeOk).toBe(true);
 
 			// revive the dead seed idea via the console input line.
 			const revive = await post(plane, `/api/runs/${runID}/console/input`, {

@@ -76,6 +76,12 @@ export interface ConfirmedScope {
 	 * (`^(?:template)$`) or the deterministic gate auto-rejects them.
 	 */
 	readonly flagTemplate?: string;
+	/**
+	 * F13 number of operator-confirmed flag slots (default 1). Above 1 the
+	 * forest keeps flag1..flagN slots: one confirmation fills a slot and the
+	 * run ends only when every slot is confirmed.
+	 */
+	readonly flagCount?: number;
 }
 
 /** I/O the state machine drives — readline in the CLI, scripted in tests. */
@@ -94,6 +100,8 @@ export interface IntakeOptions {
 	readonly scopeFile?: string;
 	/** §6.1: --flag-template, an optional flag format regex. */
 	readonly flagTemplate?: string;
+	/** F13: --flag-count, the number of flag slots (default 1, max 32). */
+	readonly flagCount?: number;
 	readonly budgetFlags?: readonly string[];
 	readonly configPath?: string;
 	/** Skip the ~/.ze-agent/ze-agent.json fallback (tests). */
@@ -124,6 +132,7 @@ interface ScopeFile {
 	scope?: string[];
 	constraints?: string[];
 	flagTemplate?: string;
+	flagCount?: number;
 }
 
 /** Parse a --scope-file document. Returns problems; nothing throws. */
@@ -137,7 +146,7 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
 		return {
 			problems: [
-				`${origin}: top level must be an object { category?, description?, target?, scope?, constraints?, flagTemplate? }`,
+				`${origin}: top level must be an object { category?, description?, target?, scope?, constraints?, flagTemplate?, flagCount? }`,
 			],
 		};
 	}
@@ -177,6 +186,13 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 			} catch (error) {
 				problems.push(`${origin}: "flagTemplate" does not compile as a regex — ${(error as Error).message}`);
 			}
+		}
+	}
+	if (doc.flagCount !== undefined) {
+		if (typeof doc.flagCount !== "number" || !Number.isInteger(doc.flagCount) || doc.flagCount < 1 || doc.flagCount > 32) {
+			problems.push(`${origin}: "flagCount" must be an integer between 1 and 32`);
+		} else {
+			scope.flagCount = doc.flagCount;
 		}
 	}
 	return { scope: problems.length === 0 ? scope : undefined, problems };
@@ -228,6 +244,7 @@ function renderScope(scope: ConfirmedScope, budgets: Budgets): string {
 		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(network disabled)"}`,
 		`  constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
 		`  flag format: ${scope.flagTemplate ?? "(any non-placeholder string)"}`,
+		...(scope.flagCount !== undefined && scope.flagCount > 1 ? [`  flag slots:  ${scope.flagCount}`] : []),
 		"────────────────── budgets ─────────────────",
 		...Object.entries(budgets).map(([key, value]) => `  ${key.padEnd(22)} ${value}`),
 		"───────────────────────────────────────────",
@@ -312,6 +329,8 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 
 		// §6.1: CLI --flag-template wins over the scope file; neither is re-asked
 		const flagTemplate = options.flagTemplate ?? fileScope.flagTemplate;
+		// F13: CLI --flag-count wins over the scope file; neither is re-asked
+		const flagCount = options.flagCount ?? fileScope.flagCount;
 		scope = {
 			category,
 			description,
@@ -319,6 +338,7 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 			allowed,
 			constraints,
 			...(flagTemplate !== undefined ? { flagTemplate } : {}),
+			...(flagCount !== undefined ? { flagCount } : {}),
 		};
 
 		// ---- confirm -----------------------------------------------------------
@@ -454,6 +474,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 		target: parsed.target,
 		scopeFile: parsed.scopeFile,
 		flagTemplate: parsed.flagTemplate,
+		flagCount: parsed.flagCount,
 		budgetFlags: parsed.budget,
 		configPath: parsed.config,
 	});
@@ -486,6 +507,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 			},
 			liveApi: {
 				baseUrl: config?.baseUrl,
+				api: config?.api,
 				token: config?.token,
 				credentials: config?.credentials,
 			},

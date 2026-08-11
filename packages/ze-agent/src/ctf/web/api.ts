@@ -6,7 +6,7 @@ import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
 import { progressSnapshot } from "../progress.ts";
-import type { Budgets, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
+import type { Budgets, FlagSlot, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
 import type { WebEventBus } from "./events.ts";
 
 export interface IntakeView {
@@ -27,9 +27,15 @@ export interface EngineControls {
 	wake(agentID: string): Promise<{ ok: boolean; error?: string }>;
 	updateBudgets(budgets: Partial<Budgets>): Promise<{ ok: boolean; error?: string }>;
 	/** §14.9/F12 operator flag queue. */
-	confirmFlag(recordId: string): Promise<{ ok: boolean; error?: string }>;
+	confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }>;
 	rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }>;
-	flagQueue(): { flag?: string; pending: readonly PendingFlag[]; rejected: readonly RejectedFlag[] };
+	flagQueue(): {
+		flag?: string;
+		pending: readonly PendingFlag[];
+		rejected: readonly RejectedFlag[];
+		flagCount: number;
+		slots: readonly FlagSlot[];
+	};
 }
 
 export interface ActiveRun {
@@ -207,7 +213,7 @@ async function listRuns(context: ApiContext): Promise<readonly RunSummary[]> {
 		.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-function forestView(forest: Forest): Record<string, unknown> {
+function forestView(forest: Forest, flagCount = 1): Record<string, unknown> {
 	return {
 		runID: forest.runID,
 		budgets: forest.budgets,
@@ -215,6 +221,8 @@ function forestView(forest: Forest): Record<string, unknown> {
 		startedAt: forest.startedAt,
 		finishedAt: forest.finishedAt,
 		leftoverSeeds: forest.leftoverSeeds ?? [],
+		flagCount,
+		...(forest.flagSlots !== undefined ? { flagSlots: forest.flagSlots } : {}),
 		snapshot: progressSnapshot(forest),
 		trees: Object.values(forest.trees).map((tree) => ({
 			root: tree.root,
@@ -403,13 +411,20 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const runDir = safeRunDir(context.worktree, runID)!;
 	const controls = context.getRun(runID);
 
-	if (request.method === "GET" && rest.length === 1 && rest[0] === "forest") return json(forestView(forest));
+	if (request.method === "GET" && rest.length === 1 && rest[0] === "forest")
+		return json(forestView(forest, controls?.scope.flagCount ?? 1));
 	// §14.9/F12: the operator flag queue — readable for active and ended runs.
+	// F13: flagCount comes from the run's scope (default 1); slots are the
+	// operator-confirmed flag slots so far.
 	if (request.method === "GET" && rest.length === 1 && rest[0] === "flags") {
 		return json({
 			...(forest.flag !== undefined ? { flag: forest.flag } : {}),
 			pending: forest.pendingFlags ?? [],
 			rejected: forest.rejectedFlags ?? [],
+			flagCount: controls?.scope.flagCount ?? 1,
+			slots: forest.flagSlots ?? [],
+			// F14: tree roots — the console groups slot occupancy per tree.
+			trees: Object.keys(forest.trees),
 		});
 	}
 	if (request.method === "GET" && rest.length === 2 && rest[0] === "trees") {
@@ -485,11 +500,13 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		return result.ok ? json(result) : error(result.error ?? "wake rejected", 409);
 	}
 	// §14.9/F12: the operator's accept/reject land on the live engine only.
+	// F13: an optional slot assigns the candidate to that flag1..flagN slot.
 	if (rest.length === 2 && rest[0] === "flags" && rest[1] === "accept") {
 		const body = await readBody(request);
 		if (typeof body.recordId !== "string" || body.recordId.trim() === "") return error("recordId is required");
 		const recordId = body.recordId.trim();
-		const result = await controls.engine.confirmFlag(recordId);
+		const slot = typeof body.slot === "string" && body.slot.trim() !== "" ? body.slot.trim() : undefined;
+		const result = await controls.engine.confirmFlag(recordId, slot);
 		if (result.ok) context.events.publish({ type: "flag", message: `operator confirmed flag candidate ${recordId}`, runID });
 		return result.ok ? json(result) : error(result.error ?? "flag accept rejected", 409);
 	}

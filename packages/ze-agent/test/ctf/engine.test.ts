@@ -43,14 +43,19 @@ afterEach(async () => {
 	await rm(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-async function makeEngine(scripts: Record<string, ScriptStep[]>, budgetOverrides: Partial<Budgets> = {}) {
+async function makeEngine(
+	scripts: Record<string, ScriptStep[]>,
+	budgetOverrides: Partial<Budgets> = {},
+	scopeOverrides: Partial<ConfirmedScope> = {},
+) {
+	const scope: ConfirmedScope = { ...SCOPE, ...scopeOverrides };
 	const budgets: Budgets = { ...DEFAULT_BUDGETS, ...budgetOverrides };
 	const store = await BlackboardStore.createRun(worktree, `run-${Math.random().toString(36).slice(2, 8)}`, budgets);
 	const { models, model, calls } = createScriptedModels(scripts);
 	const runner = new AgentRunner({
 		worktree,
 		runDir: store.run.runDir,
-		scope: SCOPE,
+		scope,
 		skills: [],
 		models,
 		model,
@@ -58,7 +63,7 @@ async function makeEngine(scripts: Record<string, ScriptStep[]>, budgetOverrides
 		systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
 	});
 	const events: EngineEvent[] = [];
-	const engine = await Engine.open({ store, runner, budgets, scope: SCOPE, now: () => 5000, onEvent: (e) => events.push(e) });
+	const engine = await Engine.open({ store, runner, budgets, scope, now: () => 5000, onEvent: (e) => events.push(e) });
 	return { engine, store, runner, calls, events };
 }
 
@@ -392,6 +397,374 @@ describe("flag race (§6, §14.9/F12)", () => {
 		expect(events.some((e) => e.type === "flag" && e.message.includes("failed the deterministic remote flag gate"))).toBe(
 			true,
 		);
+	});
+});
+
+describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
+	const slotProof = (slot: string | undefined, flag: string, context: Record<string, string> = {}) => ({
+		source: "remote",
+		target: "https://target.htb",
+		command: `curl https://target.htb/proof-${flag}`,
+		candidateFlag: flag,
+		observation: `server answered ${flag}`,
+		...(slot !== undefined ? { slot } : {}),
+		...context,
+	});
+	// F14: every flag turn queues a continuation wake for the author; scripts
+	// pad one plain step per expected wake so no turn runs out of script.
+	const executedStep: ScriptStep = submit({ action: "executed" });
+
+	it("flagCount=2, two trees: a tree fills its own slots; the run ends only when every tree is complete and the queue drains", async () => {
+		const { engine, events } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{two}") }), // the continuation wake turn
+					executedStep, // the trailing continuation wake turn
+				],
+				"t2/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{three}") }),
+					executedStep, // the continuation wake turn
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{four}") }), // the manual wake turn
+					executedStep, // the trailing continuation wake turn
+				],
+			},
+			{ maxConcurrentAgents: 1 }, // deterministic: t1's task turn pends first
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.plantSeed({ title: "second starting point", prompt: "elsewhere" });
+		await engine.runUntilQuiescent();
+
+		expect(engine.state.flag).toBeUndefined();
+		expect(engine.state.pendingFlags).toHaveLength(3); // t1: flag1+flag2; t2: flag1
+		const byRecord = (tree: string, slot: string) =>
+			engine.state.pendingFlags!.find((entry) => entry.tree === tree && entry.slot === slot)!.recordId;
+
+		// tree t1 completes — the run keeps going (t2 is incomplete)
+		expect((await engine.confirmFlag(byRecord("t1/a0", "flag1"))).ok).toBe(true);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("tree 1/2 slots filled; forest 0/2 trees complete"))).toBe(
+			true,
+		);
+		expect((await engine.confirmFlag(byRecord("t1/a0", "flag2"))).ok).toBe(true);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("tree 2/2 slots filled; forest 1/2 trees complete"))).toBe(
+			true,
+		);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("the run ends"))).toBe(false);
+		expect(engine.state.flag).toBeUndefined();
+
+		// t2's first slot drains the queue but t2 stays incomplete — still no halt
+		expect((await engine.confirmFlag(byRecord("t2/a0", "flag1"))).ok).toBe(true);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("the run ends"))).toBe(false);
+
+		// t2's second slot (via a manual wake) completes every tree with an empty queue → halt
+		expect((await engine.wake("t2/a0")).ok).toBe(true);
+		await engine.runUntilQuiescent();
+		const last = byRecord("t2/a0", "flag2");
+		expect((await engine.confirmFlag(last)).ok).toBe(true);
+		expect(engine.state.flagSlots ?? []).toHaveLength(4);
+		expect(
+			events.some((e) => e.type === "flag" && e.message.includes("every tree's 2 flag slots confirmed — the run ends")),
+		).toBe(true);
+		// halting is sticky — the queue is closed
+		expect((await engine.confirmFlag(last)).ok).toBe(false);
+	});
+
+	it("the gate refuses a declared slot outside flag1..flagN", async () => {
+		const { engine, events } = await makeEngine(
+			{ "t1/a0": [submit({ action: "flag", solutionProof: slotProof("flag9", "flag{nope}") })] },
+			{},
+			{ flagCount: 3 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		expect(
+			events.some((e) => e.type === "flag" && e.message.includes('slot "flag9" is not one of flag1, flag2, flag3')),
+		).toBe(true);
+	});
+
+	it("per-tree isolation: both trees may declare flag1; confirming tree A's slot leaves tree B's confirmable", async () => {
+		const { engine } = await makeEngine(
+			{
+				"t1/a0": [submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }), executedStep],
+				"t2/a0": [submit({ action: "flag", solutionProof: slotProof("flag1", "flag{two}") }), executedStep],
+			},
+			{ maxConcurrentAgents: 1 },
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.plantSeed({ title: "second starting point", prompt: "elsewhere" });
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(2);
+		expect(engine.state.pendingFlags!.every((entry) => entry.slot === "flag1")).toBe(true);
+
+		const t1 = engine.state.pendingFlags!.find((entry) => entry.tree === "t1/a0")!.recordId;
+		expect((await engine.confirmFlag(t1)).ok).toBe(true);
+		const t2 = engine.state.pendingFlags!.find((entry) => entry.tree === "t2/a0")!.recordId;
+		expect((await engine.confirmFlag(t2)).ok).toBe(true);
+		expect(engine.state.flagSlots).toEqual([
+			expect.objectContaining({ slot: "flag1", tree: "t1/a0", flag: "flag{one}" }),
+			expect.objectContaining({ slot: "flag1", tree: "t2/a0", flag: "flag{two}" }),
+		]);
+	});
+
+	it("the gate refuses a candidate declaring an already-confirmed slot in its own tree", async () => {
+		const { engine, events } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					executedStep, // the continuation wake turn
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{two}") }), // the manual wake turn
+				],
+			},
+			{ maxConcurrentAgents: 1 },
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true); // flag1 filled in t1
+
+		expect((await engine.wake("t1/a0")).ok).toBe(true);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		expect(
+			events.some(
+				(e) => e.type === "flag" && e.message.includes('slot "flag1" is already confirmed in t1/a0 — open slots: flag2'),
+			),
+		).toBe(true);
+	});
+
+	it("confirming without a slot argument and without a declaration errors and lists the open slots", async () => {
+		const { engine } = await makeEngine(
+			{ "t1/a0": [submit({ action: "flag", solutionProof: slotProof(undefined, "flag{one}") }), executedStep] },
+			{},
+			{ flagCount: 3 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		const recordId = engine.state.pendingFlags![0].recordId;
+
+		const refused = await engine.confirmFlag(recordId);
+		expect(refused.ok).toBe(false);
+		expect(refused.error).toContain("no flag slot given");
+		expect(refused.error).toContain("flag1, flag2, flag3");
+		// the operator can still assign the slot explicitly
+		expect((await engine.confirmFlag(recordId, "flag2")).ok).toBe(true);
+		expect(engine.state.flagSlots).toEqual([expect.objectContaining({ slot: "flag2", flag: "flag{one}" })]);
+	});
+
+	it("confirming an already-filled slot errors and lists the tree's open slots", async () => {
+		const { engine } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{two}") }), // the continuation wake turn
+					executedStep, // the trailing continuation wake turn
+				],
+			},
+			{ maxConcurrentAgents: 1 },
+			{ flagCount: 3 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(2);
+
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true); // flag1 via declaration
+		const second = engine.state.pendingFlags![0].recordId;
+		const refused = await engine.confirmFlag(second, "flag1");
+		expect(refused.ok).toBe(false);
+		expect(refused.error).toContain('flag slot "flag1" is already filled in t1/a0');
+		expect(refused.error).toContain("flag2, flag3");
+		// the candidate's own declared slot still works
+		expect((await engine.confirmFlag(second)).ok).toBe(true);
+	});
+
+	it("same (tree, slot) rivals: confirming one supersedes the other — dequeued, never rejected, the string may re-pend", async () => {
+		const { engine, events } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{two}") }), // continuation wake: same tree, same slot
+					executedStep, // the trailing continuation wake turn
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{two}") }), // manual wake: the string earns another slot
+					executedStep, // the trailing continuation wake turn
+				],
+			},
+			{ maxConcurrentAgents: 1 },
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(2);
+		expect(engine.state.pendingFlags!.every((entry) => entry.slot === "flag1" && entry.tree === "t1/a0")).toBe(true);
+
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0); // the rival is dequeued…
+		expect(engine.state.rejectedFlags ?? []).toHaveLength(0); // …but never rejected
+		expect(
+			events.some((e) => e.type === "flag" && e.message.includes("superseded by") && e.message.includes("flag{two}")),
+		).toBe(true);
+
+		// the superseded string pends again for another slot
+		expect((await engine.wake("t1/a0")).ok).toBe(true);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(1);
+		expect(engine.state.pendingFlags![0]).toEqual(expect.objectContaining({ slot: "flag2", candidateFlag: "flag{two}" }));
+	});
+
+	it("cross-tree rivals keep their own namespaces: confirming one tree's flag1 leaves the other tree's candidate queued", async () => {
+		const { engine } = await makeEngine(
+			{
+				"t1/a0": [submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }), executedStep],
+				"t2/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{two}") }),
+					executedStep, // the continuation wake turn
+					executedStep, // the rejection wake turn
+				],
+			},
+			{ maxConcurrentAgents: 1 },
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.plantSeed({ title: "second starting point", prompt: "elsewhere" });
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(2);
+		expect(engine.state.pendingFlags!.every((entry) => entry.slot === "flag1")).toBe(true);
+
+		const t1 = engine.state.pendingFlags!.find((entry) => entry.tree === "t1/a0")!.recordId;
+		expect((await engine.confirmFlag(t1)).ok).toBe(true);
+		// the cross-tree rival is still queued — the operator may reject it
+		expect(engine.state.pendingFlags).toHaveLength(1);
+		expect((await engine.rejectFlag(engine.state.pendingFlags![0].recordId, "weaker proof")).ok).toBe(true);
+		expect(engine.state.rejectedFlags).toHaveLength(1);
+		expect(engine.state.flagSlots ?? []).toHaveLength(1);
+	});
+
+	it("a gate-passed candidate bounces the author straight back to depth work (F14 continuation)", async () => {
+		const { engine, calls, events } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({
+						action: "flag",
+						solutionProof: slotProof("flag1", "flag{one}", { port: "8080", service: "http", vuln: "sqli" }),
+					}),
+					executedStep, // the continuation wake turn
+				],
+			},
+			{},
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		expect(calls.get("t1/a0")).toHaveLength(2);
+		const note = lastPromptText(calls.get("t1/a0")![1]);
+		expect(note).toContain('Your flag candidate "flag{one}" was recorded for slot flag1');
+		expect(note).toContain("(https://target.htb:8080 http sqli)");
+		expect(note).toContain("Milestone, not the end — keep going deeper");
+		expect(note).toContain("hunt root flags");
+		expect(note).toContain("recon laterally");
+		expect(events.some((e) => e.type === "flag" && e.message.includes("queued to push deeper"))).toBe(true);
+
+		// F14: the wake turn carries the forest's claimed attack surface (the
+		// pending candidate itself is claimed ground — do not re-tread it);
+		// the first turn ran before anything was claimed and drops the section.
+		expect(note).toContain("## Claimed attack surface");
+		expect(note).toContain('claimed: https://target.htb:8080 http sqli — pending "flag{one}" by t1/a0');
+		const firstTurn = lastPromptText(calls.get("t1/a0")![0]);
+		expect(firstTurn).not.toContain("Claimed attack surface");
+	});
+
+	it("a gate-refused candidate never queues a continuation wake", async () => {
+		// (The dead/circuit/running skip branches inside scheduleContinuation are
+		// defensive mirrors of rejectFlag's chain: at gate time the author is
+		// always mid-successful-turn in a live tree — consecutiveFailures is
+		// about to reset to 0 — so no public path can exercise them. What IS
+		// observable: a candidate that fails the gate pends nothing and wakes
+		// nobody.)
+		const { engine, calls, events } = await makeEngine(
+			{ "t1/a0": [submit({ action: "flag", solutionProof: slotProof("flag9", "flag{nope}") })] },
+			{},
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		expect(calls.get("t1/a0")).toHaveLength(1);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("queued to push deeper"))).toBe(false);
+	});
+
+	it("F14 soft context flows record → pending → slot → flagQueue", async () => {
+		const { engine } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({
+						action: "flag",
+						solutionProof: slotProof("flag1", "flag{one}", { port: "22", service: "ssh", vuln: "weak creds" }),
+					}),
+					executedStep, // the continuation wake turn
+				],
+			},
+			{},
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		const pending = engine.state.pendingFlags![0];
+		expect(pending).toEqual(
+			expect.objectContaining({ target: "https://target.htb", port: "22", service: "ssh", vuln: "weak creds" }),
+		);
+		expect((await engine.confirmFlag(pending.recordId)).ok).toBe(true);
+		expect(engine.state.flagSlots![0]).toEqual(
+			expect.objectContaining({ target: "https://target.htb", port: "22", service: "ssh", vuln: "weak creds" }),
+		);
+		expect(engine.flagQueue().slots[0]).toEqual(
+			expect.objectContaining({ port: "22", service: "ssh", vuln: "weak creds" }),
+		);
+	});
+
+	it("rejecting a multi-slot candidate bounces the author back to work with the reason", async () => {
+		const { engine, calls } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					submit({ action: "executed" }), // the continuation wake turn
+					submit({ action: "executed" }), // the rejection wake turn
+				],
+			},
+			{},
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		expect((await engine.rejectFlag(engine.state.pendingFlags![0].recordId, "looks fabricated")).ok).toBe(true);
+		expect(engine.state.flagSlots ?? []).toHaveLength(0);
+		expect(engine.state.flag).toBeUndefined();
+		await engine.runUntilQuiescent();
+		const wakePrompt = lastPromptText(calls.get("t1/a0")![2]);
+		expect(wakePrompt).toContain("REJECTED");
+		expect(wakePrompt).toContain("looks fabricated");
+	});
+
+	it("flagCount=1 keeps the single-flag behavior even with a declared slot", async () => {
+		const { engine, calls } = await makeEngine(
+			{ "t1/a0": [submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") })] },
+			{},
+			{ flagCount: 1 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		const recordId = engine.state.pendingFlags![0].recordId;
+		expect((await engine.confirmFlag(recordId)).ok).toBe(true);
+		expect(engine.state.flag).toBe("flag{one}");
+		expect(engine.state.flagSlots ?? []).toHaveLength(0); // single-slot mode never writes slots
+		expect((await engine.confirmFlag(recordId)).ok).toBe(false); // halting is sticky
+		// F14: single-slot turn prompts stay byte-clean of the claimed-surface section
+		expect(lastPromptText(calls.get("t1/a0")![0])).not.toContain("Claimed attack surface");
 	});
 });
 

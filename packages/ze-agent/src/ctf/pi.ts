@@ -127,6 +127,9 @@ export {
 // Wire protocol for Anthropic-compatible endpoints (lazy — no catalog data
 // import, works without the generated providers/data/*.json files).
 export { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+// Wire protocol for OpenAI chat/completions-compatible endpoints (same lazy
+// pattern; DeepSeek/OpenRouter/vLLM/OneAPI-style third-party endpoints).
+export { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 
 // ---------------------------------------------------------------------------
 // TypeBox (output contract schemas, §14.12)

@@ -7,6 +7,7 @@ export interface Args {
 	readonly target?: string;
 	readonly scopeFile?: string;
 	readonly flagTemplate?: string;
+	readonly flagCount?: number;
 	readonly budget?: readonly string[];
 	readonly config?: string;
 	readonly model?: string;
@@ -26,6 +27,7 @@ export function parseArgs(argv: readonly string[]): Args {
 	let target: string | undefined;
 	let scopeFile: string | undefined;
 	let flagTemplate: string | undefined;
+	let flagCount: number | undefined;
 	let config: string | undefined;
 	let model: string | undefined;
 	let help = false;
@@ -66,6 +68,7 @@ export function parseArgs(argv: readonly string[]): Args {
 			arg === "--target" ||
 			arg === "--scope-file" ||
 			arg === "--flag-template" ||
+			arg === "--flag-count" ||
 			arg === "--budget" ||
 			arg === "--config" ||
 			arg === "--model" ||
@@ -99,6 +102,13 @@ export function parseArgs(argv: readonly string[]): Args {
 						message: `--flag-template does not compile as a regex: ${(error as Error).message}`,
 					});
 				}
+			} else if (arg === "--flag-count") {
+				const parsed = Number(value);
+				if (!Number.isInteger(parsed) || parsed < 1 || parsed > 32) {
+					diagnostics.push({ type: "error", message: "--flag-count must be an integer between 1 and 32" });
+				} else {
+					flagCount = parsed;
+				}
 			} else if (arg === "--budget") budget.push(value);
 			else if (arg === "--config") config = value;
 			else if (arg === "--model") model = value;
@@ -124,6 +134,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		...(target !== undefined ? { target } : {}),
 		...(scopeFile !== undefined ? { scopeFile } : {}),
 		...(flagTemplate !== undefined ? { flagTemplate } : {}),
+		...(flagCount !== undefined ? { flagCount } : {}),
 		...(budget.length > 0 ? { budget } : {}),
 		...(config !== undefined ? { config } : {}),
 		...(model !== undefined ? { model } : {}),
@@ -140,11 +151,12 @@ Usage:
   ${APP_NAME} --serve [--web-host <host>] [--web-token <token>]
 
 Options:
-  --category <direction>    Challenge direction: web, pwn, re, crypto, misc
+  --category <direction>    Challenge direction: web, pwn, re, crypto, misc, pentest
   --description <text>      Required challenge description
   --target <url|host>       Optional authorized remote target
   --scope-file <path>       JSON scope and constraints file
   --flag-template <regex>   Optional flag format; non-matching candidates are auto-rejected
+  --flag-count <n>          Number of operator-confirmed flag slots (1-32, default 1)
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json
   --model <provider/model>  Default model for all roles

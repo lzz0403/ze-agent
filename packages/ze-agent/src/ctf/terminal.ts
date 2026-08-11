@@ -28,6 +28,12 @@ export interface VerificationResult {
 	readonly acceptedFlag?: string;
 	readonly reason: string;
 	readonly evidence: readonly string[];
+	/**
+	 * F13 multi-slot mode: per-slot verdicts parsed from the verify agent's
+	 * structured result when present — informational only, never required;
+	 * the verdict main flow does not depend on them.
+	 */
+	readonly slotResults?: readonly { slot: string; verdict: string; reason: string }[];
 }
 
 export interface TerminalResult {
@@ -43,6 +49,10 @@ const SubmitVerificationSchema = Type.Object({
 	acceptedFlag: Type.Optional(Type.String()),
 	reason: Type.Optional(Type.String()),
 	evidence: Type.Optional(Type.Array(Type.String())),
+	// F13 multi-slot mode: one entry per confirmed slot (informational).
+	slotResults: Type.Optional(
+		Type.Array(Type.Object({ slot: Type.String(), verdict: Type.String(), reason: Type.String() })),
+	),
 });
 
 const SubmitWriteupSchema = Type.Object({ markdown: Type.Optional(Type.String()) });
@@ -100,14 +110,32 @@ export function normalizeVerification(
 	const evidence = Array.isArray(value.evidence)
 		? value.evidence.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
 		: [];
+	// F13: optional per-slot verdicts — parsed when well-formed, omitted otherwise.
+	const slotResults = parseSlotResults(value.slotResults);
 	if (verdict !== expectedVerdict && verdict !== "unresolved") return undefined;
 	if (reason === "") return undefined;
 	if (verdict === expectedVerdict) {
 		const acceptedFlag = typeof value.acceptedFlag === "string" ? value.acceptedFlag.trim() : "";
 		if (candidate === undefined || acceptedFlag !== candidate) return undefined;
-		return { verdict: expectedVerdict, acceptedFlag, reason, evidence };
+		return { verdict: expectedVerdict, acceptedFlag, reason, evidence, ...(slotResults !== undefined ? { slotResults } : {}) };
 	}
-	return { verdict: "unresolved", reason, evidence };
+	return { verdict: "unresolved", reason, evidence, ...(slotResults !== undefined ? { slotResults } : {}) };
+}
+
+/** F13: well-formed per-slot verdict entries only; anything else is dropped. */
+function parseSlotResults(
+	raw: unknown,
+): readonly { slot: string; verdict: string; reason: string }[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const entries = raw.flatMap((entry) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
+		const value = entry as Record<string, unknown>;
+		if (typeof value.slot !== "string" || value.slot.trim() === "") return [];
+		if (typeof value.verdict !== "string" || value.verdict.trim() === "") return [];
+		if (typeof value.reason !== "string") return [];
+		return [{ slot: value.slot.trim(), verdict: value.verdict.trim(), reason: value.reason }];
+	});
+	return entries.length > 0 ? entries : undefined;
 }
 
 export function resolveVerification(
@@ -185,6 +213,15 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 		);
 	}
 
+	// F13 multi-slot mode: every operator-confirmed slot with its tree label.
+	const flagSlots = forest.flagSlots ?? [];
+	if (flagSlots.length > 0) {
+		lines.push("", "## Flag Slots", "", "| Slot | Flag | Tree | Record |", "| --- | --- | --- | --- |");
+		for (const entry of flagSlots) {
+			lines.push(`| ${entry.slot} | \`${entry.flag}\` | ${entry.tree} | ${entry.recordId} |`);
+		}
+	}
+
 	for (const tree of Object.values(forest.trees)) {
 		lines.push("", `## Tree ${tree.root}`, "", `- Status: ${tree.dead ? "dead" : "alive"}`);
 		const blocked = Object.values(tree.agents).filter((agent) => agent.state === "failed");
@@ -236,6 +273,22 @@ interface TerminalDeps {
 	readonly models: Models;
 	readonly model: Model<Api>;
 	readonly budgets: Budgets;
+}
+
+/** F13: the confirmed slots with their proof commands for verify to reproduce. */
+function slotProofs(
+	forest: Forest,
+): { slot: string; candidateFlag: string; command: string; recordId: string; tree: string }[] {
+	return (forest.flagSlots ?? []).map((entry) => {
+		const record = forest.trees[entry.tree]?.records[entry.recordId];
+		return {
+			slot: entry.slot,
+			candidateFlag: entry.flag,
+			command: String(record?.payload.command ?? ""),
+			recordId: entry.recordId,
+			tree: entry.tree,
+		};
+	});
 }
 
 async function terminalTurn(
@@ -300,10 +353,14 @@ async function terminalTurn(
 export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: Forest }): Promise<TerminalResult> {
 	const expectedSource = deps.scope.target === undefined ? "local" : "remote";
 	const candidate = candidateRecord(deps.forest, expectedSource, deps.scope.flagTemplate);
+	// F13 multi-slot mode: verify reproduces every confirmed slot's proof.
+	const proofs = (deps.scope.flagCount ?? 1) > 1 ? slotProofs(deps.forest) : [];
 	const verifyInput =
-		candidate === undefined
-			? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
-			: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
+		proofs.length > 0
+			? `Independently reproduce EVERY confirmed flag slot below: re-run each proof command yourself and require each candidateFlag verbatim in its fresh output; report one slotResults entry per slot.\n${JSON.stringify(proofs, null, 2)}`
+			: candidate === undefined
+				? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
+				: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
 	const rawVerification = await terminalTurn(deps, "verify", verifySystemPrompt(deps.scope), verifyInput);
 	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);

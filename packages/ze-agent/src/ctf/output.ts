@@ -73,6 +73,15 @@ export const SolutionProofInputSchema = Type.Object({
 	command: Type.String(),
 	candidateFlag: Type.String(),
 	observation: Type.String(),
+	// F13 multi-slot mode: the flag1..flagN slot this candidate claims.
+	// Optional — a missing slot is not a rejection; the engine/operator
+	// assigns it on confirmation.
+	slot: Type.Optional(Type.String()),
+	// F14 soft context (optional, never gate-checked): where/how the flag
+	// was earned — feeds the operator queue and the claimed-surface digest.
+	port: Type.Optional(Type.String()),
+	service: Type.Optional(Type.String()),
+	vuln: Type.Optional(Type.String()),
 });
 
 export const SubmitTurnResultSchema = Type.Object({
@@ -344,6 +353,13 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 						command: proof.command,
 						candidateFlag: proof.candidateFlag,
 						observation: proof.observation,
+						// F13: a declared slot passes through (no shape gate) — the
+						// engine validates it against the flag1..flagN slots.
+						...(nonEmpty(proof.slot) ? { slot: proof.slot } : {}),
+						// F14: soft context passes through the same way.
+						...(nonEmpty(proof.port) ? { port: proof.port } : {}),
+						...(nonEmpty(proof.service) ? { service: proof.service } : {}),
+						...(nonEmpty(proof.vuln) ? { vuln: proof.vuln } : {}),
 					},
 					[observation.id],
 				),

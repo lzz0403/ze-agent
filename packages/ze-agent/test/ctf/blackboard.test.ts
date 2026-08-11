@@ -102,6 +102,26 @@ describe("tree blackboard round-trip (§4.1)", () => {
 		expect(manifest.flag).toBe("flag{round-trip}");
 		expect(manifest.records).toBeUndefined();
 	});
+
+	it("confirmed flag slots round-trip through the manifest (F13)", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1");
+		const flagSlots = [
+			{ slot: "flag1", flag: "flag{one}", tree: "t1/a0", recordId: "t1/r3", at: 1 },
+			{ slot: "flag2", flag: "flag{two}", tree: "t2/a0", recordId: "t2/r7", at: 2 },
+		];
+		const forest = await store.loadForest();
+		await store.saveForest({ ...forest, flagSlots });
+
+		expect((await store.loadForest()).flagSlots).toEqual(flagSlots);
+		const manifest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
+		expect(manifest.flagSlots).toEqual(flagSlots);
+
+		// a forest without slots stays slot-less on disk — no phantom field
+		await store.saveForest({ ...(await store.loadForest()), flagSlots: undefined });
+		const bare = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
+		expect(bare.flagSlots).toBeUndefined();
+		expect((await store.loadForest()).flagSlots).toBeUndefined();
+	});
 });
 
 describe("confinement (§14.24, §17)", () => {

@@ -37,6 +37,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 
 	const liveApi: LiveApiConfig = {
 		...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
+		...(resolved.api !== undefined ? { api: resolved.api } : {}),
 		...(resolved.token !== undefined ? { token: resolved.token } : {}),
 		...(resolved.credentials !== undefined ? { credentials: resolved.credentials } : {}),
 	};

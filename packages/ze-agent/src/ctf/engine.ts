@@ -30,7 +30,7 @@
 import type { AgentRunner, TurnOutcome, ValidateSubmission } from "./agent-runner.ts";
 import type { BlackboardStore } from "./blackboard.ts";
 import type { ConfirmedScope } from "./intake.ts";
-import { forestDigest, type MainAgent, type PatrolDecision, selectSeeds } from "./main-agent.ts";
+import { claimedSurfaceLines, forestDigest, type MainAgent, type PatrolDecision, selectSeeds } from "./main-agent.ts";
 import { normalizeTurnOutput } from "./output.ts";
 import { renderRefillTurn, renderRevivalResumeTurn, renderTaskTurn, renderWakeTurn } from "./prompts.ts";
 import { childrenDead, ideaDead, killIdea, ownerOfIdea, reviveIdea } from "./tree/death.ts";
@@ -42,6 +42,7 @@ import { projectionFor } from "./tree/projection.ts";
 import type {
 	BlackboardRecord,
 	Budgets,
+	FlagSlot,
 	Forest,
 	IdeaPayload,
 	PendingFlag,
@@ -366,7 +367,7 @@ export class Engine {
 				if (this.halted || this.finished || signal?.aborted) break;
 				await this.patrolSleep(tickDelayMs, signal);
 			}
-			end = this.forest.flag !== undefined ? "flag" : signal?.aborted ? "aborted" : "finished";
+			end = this.forest.flag !== undefined || this.allTreesSlotsComplete() ? "flag" : signal?.aborted ? "aborted" : "finished";
 			return { ...this.result(), end };
 		} finally {
 			await this.markFinished(); // every end — flag, finished, aborted, no-seeds
@@ -391,6 +392,9 @@ export class Engine {
 			const generated = await mainAgent.generateSeeds({
 				strict: attempt > 0,
 				...(direction !== undefined ? { direction } : {}),
+				// F14: never seed ground the forest has already claimed (usually
+				// empty this early — the Scout prompt drops the section then).
+				claimed: claimedSurfaceLines(this.forest),
 			});
 			const seeds = generated?.seeds ?? [];
 			for (const note of generated?.rejected ?? []) this.emit("seeds", `seed rejected: ${note}`);
@@ -440,7 +444,7 @@ export class Engine {
 		if (this.halted || this.forest.flag !== undefined) return;
 		if (Object.keys(this.forest.trees).length === 0) return;
 
-		const digest = forestDigest(this.forest, this.now(), this.budgets.patrolIntervalSec);
+		const digest = forestDigest(this.forest, this.now(), this.budgets.patrolIntervalSec, this.flagCount());
 		const parsed = await mainAgent.patrolDecision(digest);
 		if (parsed === undefined) {
 			this.emit("patrol", "main-agent patrol turn failed — tick skipped (§5.5: not evidence)");
@@ -521,20 +525,28 @@ export class Engine {
 		}
 
 		// §14.9/F12: an unanswered operator queue blocks every finish path —
-		// the run owes the operator a decision and must not end.
+		// the run owes the operator a decision and must not end. F13/F14
+		// multi-slot: an exhausted finish is still allowed with open slots; the
+		// emit notes the per-tree confirmation progress.
 		const operatorPending = (this.forest.pendingFlags ?? []).length > 0;
+		const slotNote =
+			this.flagCount() > 1
+				? ` — flag slots by tree: ${Object.keys(this.forest.trees)
+						.map((root) => `${root} ${this.filledSlotNames(root).length}/${this.flagCount()}`)
+						.join(", ")}`
+				: "";
 		if (decision.finish) {
 			if (operatorPending) {
 				this.emit("finish", "finish refused: a flag candidate awaits operator confirmation (§14.9/F12)");
 			} else if (this.allTreesDeadAndQuiet()) {
 				this.finished = true;
-				this.emit("finish", "main agent declines to plant more — the forest is exhausted (§14.11)");
+				this.emit("finish", `main agent declines to plant more — the forest is exhausted (§14.11)${slotNote}`);
 			} else {
 				this.emit("finish", "finish ignored: trees are still alive (§14.11)");
 			}
 		} else if (!operatorPending && planted === 0 && this.allTreesDeadAndQuiet()) {
 			this.finished = true;
-			this.emit("finish", "all trees dead and nothing planted — the forest is exhausted (§14.11)");
+			this.emit("finish", `all trees dead and nothing planted — the forest is exhausted (§14.11)${slotNote}`);
 		}
 		if (decision.note) this.emit("patrol", `main-agent note: ${decision.note}`);
 	}
@@ -646,35 +658,166 @@ export class Engine {
 		return template;
 	}
 
+	// -- F13 multi-slot flag helpers -------------------------------------------
+
+	/** F13: the number of operator-confirmed flag slots this run collects. */
+	private flagCount(): number {
+		return this.deps.scope.flagCount ?? 1;
+	}
+
+	/** The slot names for this run: ["flag1", …, "flagN"] (same namespace per tree). */
+	private slotNames(): string[] {
+		return Array.from({ length: this.flagCount() }, (_, index) => `flag${index + 1}`);
+	}
+
+	/** F14: slots live in a PER-TREE namespace — uniqueness is (tree, slot). */
+	private filledSlotNames(tree: string): string[] {
+		return (this.forest.flagSlots ?? []).filter((entry) => entry.tree === tree).map((entry) => entry.slot);
+	}
+
+	/** Slots of one tree still awaiting an operator confirmation. */
+	private openSlots(tree: string): string[] {
+		const filled = new Set(this.filledSlotNames(tree));
+		return this.slotNames().filter((slot) => !filled.has(slot));
+	}
+
+	/** F14 multi-slot mode only: every slot of one tree is operator-confirmed. */
+	private treeSlotsComplete(tree: string): boolean {
+		return this.flagCount() > 1 && this.openSlots(tree).length === 0;
+	}
+
+	/** F14: every tree in the forest has all of its slots operator-confirmed. */
+	private allTreesSlotsComplete(): boolean {
+		if (this.flagCount() <= 1) return false;
+		const roots = Object.keys(this.forest.trees);
+		return roots.length > 0 && roots.every((root) => this.treeSlotsComplete(root));
+	}
+
 	/** Read-only view of the §14.9/F12 operator queue for the input layer/API. */
-	flagQueue(): { flag?: string; pending: readonly PendingFlag[]; rejected: readonly RejectedFlag[] } {
+	flagQueue(): {
+		flag?: string;
+		pending: readonly PendingFlag[];
+		rejected: readonly RejectedFlag[];
+		flagCount: number;
+		slots: readonly FlagSlot[];
+		trees: readonly string[];
+	} {
 		return {
 			...(this.forest.flag !== undefined ? { flag: this.forest.flag } : {}),
 			pending: this.forest.pendingFlags ?? [],
 			rejected: this.forest.rejectedFlags ?? [],
+			flagCount: this.flagCount(),
+			slots: this.forest.flagSlots ?? [],
+			trees: Object.keys(this.forest.trees),
 		};
 	}
 
 	/**
-	 * §14.9/F12 stage two — the operator confirms a pending candidate: the
-	 * flag is set, the queue drains, scheduling halts, and the run proceeds
-	 * to the terminal phase. Unknown records and an ended run are refused.
+	 * §14.9/F12 stage two — the operator confirms a pending candidate. Single
+	 * slot (flagCount 1): the flag is set, the queue drains, scheduling halts,
+	 * and the run proceeds to the terminal phase. F13/F14 multi-slot: slots
+	 * live in the candidate's TREE namespace — the target slot (argument, else
+	 * the candidate's declared slot) is filled for that tree and the run KEEPS
+	 * GOING; rival pendings for the same (tree, slot) are superseded (dequeued,
+	 * not rejected). Only when every tree's slots are complete AND the operator
+	 * queue is empty does the confirmation halt the run. Unknown records and an
+	 * ended run are refused.
 	 */
-	async confirmFlag(recordId: string): Promise<{ ok: boolean; error?: string }> {
+	async confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }> {
 		if (this.halted) return { ok: false, error: "the run has ended — confirmation is no longer possible" };
 		const pending = (this.forest.pendingFlags ?? []).find((entry) => entry.recordId === recordId);
 		if (pending === undefined) {
 			return { ok: false, error: `no pending flag candidate for record "${recordId}"` };
 		}
+		if (this.flagCount() <= 1) {
+			// single-slot mode: unchanged — a declared slot on the candidate is ignored
+			await this.apply(async () => {
+				this.forest = {
+					...this.forest,
+					flag: pending.candidateFlag,
+					pendingFlags: (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId),
+				};
+				await this.deps.store.saveForest(this.forest);
+			});
+			this.emit("flag", `operator confirmed ${recordId} — flag: ${pending.candidateFlag}`);
+			this.halted = true;
+			this.queue.length = 0;
+			void this.deps.runner.shutdownAll();
+			this.poke(); // the patrol sleeper must not doze past the operator's decision
+			return { ok: true };
+		}
+
+		// F14 multi-slot mode: fill exactly one slot in the candidate's tree
+		// namespace, keep the run alive.
+		const target = (slot !== undefined && slot.trim() !== "" ? slot.trim() : pending.slot) ?? "";
+		const treeOpen = this.openSlots(pending.tree);
+		if (target === "") {
+			return {
+				ok: false,
+				error: `no flag slot given and the candidate declares none — open slots for ${pending.tree}: ${treeOpen.join(", ")}`,
+			};
+		}
+		if (!this.slotNames().includes(target)) {
+			return {
+				ok: false,
+				error: `unknown flag slot "${target}" — open slots for ${pending.tree}: ${treeOpen.join(", ")}`,
+			};
+		}
+		if (this.filledSlotNames(pending.tree).includes(target)) {
+			return {
+				ok: false,
+				error: `flag slot "${target}" is already filled in ${pending.tree} — open slots: ${treeOpen.join(", ")}`,
+			};
+		}
+		// Rivals for the same (tree, slot) are superseded: dequeued WITHOUT a
+		// rejection — the string stays submittable for another slot, the author
+		// is not woken.
+		const superseded = (this.forest.pendingFlags ?? []).filter(
+			(entry) => entry.recordId !== recordId && entry.tree === pending.tree && entry.slot === target,
+		);
 		await this.apply(async () => {
 			this.forest = {
 				...this.forest,
-				flag: pending.candidateFlag,
-				pendingFlags: (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId),
+				flagSlots: [
+					...(this.forest.flagSlots ?? []),
+					{
+						slot: target,
+						flag: pending.candidateFlag,
+						tree: pending.tree,
+						recordId,
+						...(pending.target !== undefined ? { target: pending.target } : {}),
+						...(pending.port !== undefined ? { port: pending.port } : {}),
+						...(pending.service !== undefined ? { service: pending.service } : {}),
+						...(pending.vuln !== undefined ? { vuln: pending.vuln } : {}),
+						at: this.now(),
+					},
+				],
+				pendingFlags: (this.forest.pendingFlags ?? []).filter(
+					(entry) => entry.recordId !== recordId && !(entry.tree === pending.tree && entry.slot === target),
+				),
 			};
 			await this.deps.store.saveForest(this.forest);
 		});
-		this.emit("flag", `operator confirmed ${recordId} — flag: ${pending.candidateFlag}`);
+		for (const entry of superseded) {
+			this.emit(
+				"flag",
+				`${entry.recordId} ("${entry.candidateFlag}") superseded by ${recordId} for ${pending.tree} slot ${target} — not a rejection; the string may still earn another slot`,
+			);
+		}
+		const trees = Object.keys(this.forest.trees);
+		const completeTrees = trees.filter((root) => this.treeSlotsComplete(root)).length;
+		this.emit(
+			"flag",
+			`${pending.tree} slot ${target} confirmed — tree ${this.filledSlotNames(pending.tree).length}/${this.flagCount()} slots filled; forest ${completeTrees}/${trees.length} trees complete`,
+		);
+		const queueLeft = (this.forest.pendingFlags ?? []).length;
+		if (!this.allTreesSlotsComplete() || queueLeft > 0) {
+			if (this.allTreesSlotsComplete() && queueLeft > 0) {
+				this.emit("flag", `every tree's slots are confirmed — ${queueLeft} candidate(s) still await your decision`);
+			}
+			return { ok: true };
+		}
+		this.emit("flag", `every tree's ${this.flagCount()} flag slots confirmed — the run ends`);
 		this.halted = true;
 		this.queue.length = 0;
 		void this.deps.runner.shutdownAll();
@@ -765,6 +908,10 @@ export class Engine {
 
 		const step = ideaOf(tree.records[agent.ideaRecord]);
 		const projection = projectionFor(tree, agent.id, DEFAULT_PROJECTION_CAPS);
+		// F14: multi-slot turns carry the forest's claimed attack surface so
+		// agents steer away from earned ground; single-slot prompts stay
+		// byte-identical to the pre-F14 shape.
+		const claimed = this.flagCount() > 1 ? claimedSurfaceLines(this.forest) : [];
 		const ctx = {
 			agent,
 			stepTitle: step?.title ?? agent.ideaRecord,
@@ -772,6 +919,7 @@ export class Engine {
 			projection,
 			depthLeft: this.budgets.maxDepth - agent.lineage.length,
 			ideasPerTurn: this.budgets.maxIdeasPerTurn,
+			claimed,
 		};
 		const promptText =
 			turn.kind === "refill"
@@ -970,7 +1118,12 @@ export class Engine {
 		// deterministic gate joins the operator queue (pendingFlags) and the
 		// forest KEEPS RUNNING — other agents may submit further candidates.
 		// Only the operator's confirmFlag sets the flag and halts the run.
-		if (!this.forest.flag) {
+		// F13/F14 multi-slot mode: slots are a per-tree namespace; the gate
+		// stays open until every tree is complete, a declared slot must be one
+		// of flag1..flagN and not yet confirmed IN THIS TREE (a rejected
+		// filled-slot candidate re-submits to an open slot of its tree).
+		const multiSlot = this.flagCount() > 1;
+		if (multiSlot ? !this.allTreesSlotsComplete() : !this.forest.flag) {
 			const expectedSource = this.deps.scope.target === undefined ? "local" : "remote";
 			const flagTemplate = this.flagTemplate();
 			for (const record of Object.values(next.records)) {
@@ -982,17 +1135,54 @@ export class Engine {
 					this.emit("flag", `${record.id} failed the deterministic ${expectedSource} flag gate: ${problem}`);
 					continue;
 				}
+				const declaredSlot = typeof record.payload.slot === "string" ? record.payload.slot.trim() : "";
+				if (multiSlot) {
+					if (this.treeSlotsComplete(next.root)) {
+						this.emit(
+							"flag",
+							`${record.id} failed the deterministic flag gate: every slot of ${next.root} is already confirmed`,
+						);
+						continue;
+					}
+					if (declaredSlot !== "") {
+						if (!this.slotNames().includes(declaredSlot)) {
+							this.emit(
+								"flag",
+								`${record.id} failed the deterministic flag gate: slot "${declaredSlot}" is not one of ${this.slotNames().join(", ")}`,
+							);
+							continue;
+						}
+						if (this.filledSlotNames(next.root).includes(declaredSlot)) {
+							this.emit(
+								"flag",
+								`${record.id} failed the deterministic flag gate: slot "${declaredSlot}" is already confirmed in ${next.root} — open slots: ${this.openSlots(next.root).join(", ")}`,
+							);
+							continue;
+						}
+					}
+				}
 				const candidateFlag = String(record.payload.candidateFlag);
 				if ((this.forest.pendingFlags ?? []).some((entry) => entry.recordId === record.id)) continue;
 				if ((this.forest.rejectedFlags ?? []).some((entry) => entry.candidateFlag === candidateFlag)) {
 					this.emit("flag", `${record.id} skipped: "${candidateFlag}" was already rejected by the operator`);
 					continue;
 				}
+				// F14 soft context (never gate-checked): carried from the record
+				// into the operator queue and, on confirmation, the slot.
+				const softContext = (key: "target" | "port" | "service" | "vuln") => {
+					const value = record.payload[key];
+					return typeof value === "string" && value.trim() !== "" ? { [key]: value.trim() } : {};
+				};
 				const pending: PendingFlag = {
 					recordId: record.id,
 					tree: next.root,
 					candidateFlag,
 					command: String(record.payload.command ?? ""),
+					...(declaredSlot !== "" ? { slot: declaredSlot } : {}),
+					...softContext("target"),
+					...softContext("port"),
+					...softContext("service"),
+					...softContext("vuln"),
 					at: this.now(),
 				};
 				this.forest = { ...this.forest, pendingFlags: [...(this.forest.pendingFlags ?? []), pending] };
@@ -1000,6 +1190,7 @@ export class Engine {
 					"flag",
 					`${record.id} passed the deterministic ${expectedSource} flag gate — candidate "${candidateFlag}" pending operator confirmation`,
 				);
+				if (multiSlot) this.scheduleContinuation(next, record, pending);
 			}
 		}
 
@@ -1037,6 +1228,49 @@ export class Engine {
 			// exhaustion consumed one refill — re-evaluate the barrier (§5.2)
 			await this.driveDeath(next, agent.ideaRecord);
 		}
+	}
+
+	/**
+	 * F14 P1 multi-slot continuation: a gate-passed candidate is a milestone,
+	 * not the end — bounce the author straight back to depth work instead of
+	 * leaving it waiting on the patrol's unreliable stall detection. The
+	 * validation mirrors rejectFlag's wake chain (live tree, non-dead agent,
+	 * circuit check). Unlike rejectFlag there is no running-agent skip: the
+	 * author is always mid-turn at gate time by construction (records merge
+	 * inside its own executeTurn), so the wake is QUEUED and the pump's
+	 * per-agent mutex starts it as soon as the current turn settles — the
+	 * same pattern as the refill re-evaluation below.
+	 */
+	private scheduleContinuation(tree: Tree, record: BlackboardRecord, pending: PendingFlag): void {
+		const author = tree.records[pending.recordId]?.author;
+		const agent = author !== undefined ? tree.agents[author] : undefined;
+		if (author === undefined || agent === undefined) {
+			this.emit("flag", `${record.id} recorded; the author is gone — no continuation wake`);
+			return;
+		}
+		if (tree.dead || agent.state === "dead") {
+			this.emit("flag", `${record.id} recorded; author ${author} is dead — no continuation wake`);
+			return;
+		}
+		if (agent.consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+			this.emit(
+				"flag",
+				`${record.id} recorded; author ${author} circuit open after ${agent.consecutiveFailures} failures — no continuation wake`,
+			);
+			return;
+		}
+		const where = [pending.target ?? "", pending.port !== undefined ? `:${pending.port}` : ""].join("");
+		const context = [where !== "" ? where : undefined, pending.service, pending.vuln]
+			.filter((part) => part !== undefined)
+			.join(" ");
+		const note =
+			`Your flag candidate "${pending.candidateFlag}" was recorded for ` +
+			`${pending.slot !== undefined ? `slot ${pending.slot}` : "a slot the operator assigns"}` +
+			`${context !== "" ? ` (${context})` : ""}. Milestone, not the end — keep going deeper: ` +
+			"check for root, escalate if not, hunt root flags, recon laterally (internal hosts / other services " +
+			"on this machine), decompose children per new direction, until the attack surface is exhausted.";
+		this.schedule(tree.root, author, "wake", note);
+		this.emit("flag", `${author} queued to push deeper after the recorded candidate (F14 continuation)`);
 	}
 
 	/** §14.7 spawn-time admission: depth / per-tree / total budgets. */

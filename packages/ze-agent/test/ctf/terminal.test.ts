@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	deterministicWriteup,
+	normalizeVerification,
 	resolveVerification,
 	resolveWriteup,
 	type VerificationResult,
@@ -270,5 +271,78 @@ describe("terminal safety fallbacks", () => {
 
 	it("accepts a non-empty structured writeup", () => {
 		expect(resolveWriteup({ markdown: "  # model report  " }, "# fallback")).toBe("# model report");
+	});
+});
+
+describe("multi-slot flags (F13)", () => {
+	it("deterministicWriteup renders the confirmed flag slots table", () => {
+		const forest: Forest = {
+			...verifiedForest(),
+			flagSlots: [
+				{ slot: "flag1", flag: "flag{one}", tree: "t1/a0", recordId: "t1/r3", at: 4 },
+				{ slot: "flag2", flag: "flag{two}", tree: "t1/a0", recordId: "t1/r5", at: 5 },
+			],
+		};
+		const verification: VerificationResult = {
+			verdict: "remote-verified",
+			acceptedFlag: "flag{one}",
+			reason: "reproduced",
+			evidence: [],
+			slotResults: [
+				{ slot: "flag1", verdict: "remote-verified", reason: "reproduced" },
+				{ slot: "flag2", verdict: "remote-verified", reason: "reproduced" },
+			],
+		};
+		const report = deterministicWriteup(forest, { ...REMOTE_SCOPE, flagCount: 2 }, verification);
+		expect(report).toContain("## Flag Slots");
+		expect(report).toContain("| Slot | Flag | Tree | Record |");
+		expect(report).toContain("| flag1 | `flag{one}` | t1/a0 | t1/r3 |");
+		expect(report).toContain("| flag2 | `flag{two}` | t1/a0 | t1/r5 |");
+	});
+
+	it("single-slot writeups carry no flag slots table", () => {
+		const report = deterministicWriteup(verifiedForest(), REMOTE_SCOPE, {
+			verdict: "remote-verified",
+			acceptedFlag: "CTF{remote-proof}",
+			reason: "reproduced",
+			evidence: [],
+		});
+		expect(report).not.toContain("## Flag Slots");
+	});
+
+	it("normalizeVerification parses well-formed slotResults and omits them otherwise", () => {
+		const withSlots = normalizeVerification(
+			{
+				verdict: "remote-verified",
+				acceptedFlag: "CTF{remote-proof}",
+				reason: "re-ran the proof",
+				slotResults: [
+					{ slot: "flag1", verdict: "remote-verified", reason: "reproduced" },
+					{ slot: "flag2", verdict: "unresolved", reason: "connection refused" },
+				],
+			},
+			"CTF{remote-proof}",
+			"remote-verified",
+		);
+		expect(withSlots?.slotResults).toEqual([
+			{ slot: "flag1", verdict: "remote-verified", reason: "reproduced" },
+			{ slot: "flag2", verdict: "unresolved", reason: "connection refused" },
+		]);
+
+		// absent or malformed slotResults are simply omitted — the main verdict flow is untouched
+		const plain = normalizeVerification(
+			{ verdict: "remote-verified", acceptedFlag: "CTF{remote-proof}", reason: "re-ran the proof" },
+			"CTF{remote-proof}",
+			"remote-verified",
+		);
+		expect(plain).not.toHaveProperty("slotResults");
+
+		const malformed = normalizeVerification(
+			{ verdict: "unresolved", reason: "cannot reproduce", slotResults: [{ slot: 1 }, "nope"] },
+			"CTF{remote-proof}",
+			"remote-verified",
+		);
+		expect(malformed?.verdict).toBe("unresolved");
+		expect(malformed).not.toHaveProperty("slotResults");
 	});
 });

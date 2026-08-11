@@ -18,7 +18,7 @@ export async function mount(el) {
 	const category = h(
 		"select",
 		{ name: "category", required: true },
-		...["web", "pwn", "re", "crypto", "misc"].map((value) => h("option", { value }, value)),
+		...["web", "pwn", "re", "crypto", "misc", "pentest"].map((value) => h("option", { value }, value)),
 	);
 	const description = h("textarea", {
 		name: "description",
@@ -30,10 +30,25 @@ export async function mount(el) {
 	const scope = h("input", { name: "scope", placeholder: "api.example.com, static.example.com", autocomplete: "off" });
 	const constraints = h("input", { name: "constraints", placeholder: "仅被动扫描, 禁止暴力破解", autocomplete: "off" });
 	const flagTemplate = h("input", { name: "flagTemplate", placeholder: "例如 flag\\{[0-9a-f]{32}\\}", autocomplete: "off" });
+	// F13: operator-confirmed flag slots; pentest pre-fills 3 (editable).
+	const flagCount = h("input", { name: "flagCount", type: "number", min: "1", max: "32", value: "1" });
 
-	const budgetInputs = BUDGET_KEYS.map(([key, label]) =>
-		field(`${label}`, h("input", { name: `budget:${key}`, type: "number", min: "1", placeholder: "不覆盖" }), key),
-	);
+	const budgetFields = BUDGET_KEYS.map(([key, label]) => {
+		const input = h("input", { name: `budget:${key}`, type: "number", min: "1", placeholder: "不覆盖" });
+		return { key, input, el: field(`${label}`, input, key) };
+	});
+	const budgetInputs = budgetFields.map((entry) => entry.el);
+	// F14: pentest campaigns pre-fill forest-scale budgets (still editable);
+	// fields the operator already typed into are never overwritten.
+	const PENTEST_BUDGET_PRESET = { maxTrees: "6", maxDepth: "6", maxConcurrentAgents: "4" };
+	category.addEventListener("change", () => {
+		if (category.value !== "pentest") return;
+		if (flagCount.value === "1") flagCount.value = "3";
+		for (const { key, input } of budgetFields) {
+			if (PENTEST_BUDGET_PRESET[key] !== undefined && input.value.trim() === "") input.value = PENTEST_BUDGET_PRESET[key];
+		}
+	});
+
 	const modelInputs = MODEL_FIELDS.map(([key, label]) =>
 		field(label, h("input", { name: `model:${key}`, placeholder: "留空沿用配置", autocomplete: "off" })),
 	);
@@ -50,6 +65,7 @@ export async function mount(el) {
 		field("Scope（逗号分隔，可空）", scope),
 		field("Constraints（逗号分隔，可空）", constraints),
 		field("Flag 模板 (regex，可选)", flagTemplate, "候选 flag 必须全串匹配该正则，否则确定性闸门自动拒绝。"),
+		field("Flag 槽位数（1–32）", flagCount, "大于 1 时森林维护 flag1..flagN 槽位：每次确认只填一槽，全部槽位被确认后运行才结束。pentest 方向预填 3，并预填 maxTrees 6 / maxDepth 6 / 并发 4（均可改）。"),
 		sectionTitle("Budget overrides", h("span", { class: "muted small" }, "留空 = 不覆盖")),
 		h("div", { class: "budget-grid" }, budgetInputs),
 		sectionTitle("Role model overrides", h("span", { class: "muted small" }, "留空 = 沿用配置")),
@@ -115,6 +131,7 @@ export async function mount(el) {
 		if (list(scope).length) body.scope = list(scope);
 		if (list(constraints).length) body.constraints = list(constraints);
 		if (flagTemplate.value.trim()) body.flagTemplate = flagTemplate.value.trim();
+		if (flagCount.value.trim()) body.flagCount = Number(flagCount.value);
 		const budgets = {};
 		for (const [key] of BUDGET_KEYS) {
 			const input = form.querySelector(`[name="budget:${key}"]`);

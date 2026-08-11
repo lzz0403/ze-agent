@@ -98,6 +98,17 @@ export async function mount(el) {
 	);
 	tokenInput.disabled = tokenMode.current !== "set";
 
+	// --- wire protocol select -------------------------------------------------
+	const apiSelect = h(
+		"select",
+		{ name: "api" },
+		[
+			["anthropic", "anthropic 兼容（messages）"],
+			["openai", "openai 兼容（chat/completions）"],
+		].map(([value, label]) => h("option", { value }, label)),
+	);
+	apiSelect.value = config.api ?? "anthropic";
+
 	// --- form -----------------------------------------------------------------
 	const problems = h("div", { class: "problems-slot" });
 	const form = h(
@@ -110,6 +121,7 @@ export async function mount(el) {
 		sectionTitle("模型与 API"),
 		MODEL_FIELDS.map(([key, label]) => textField(key, label, config[key])),
 		textField("baseUrl", "Base URL", config.baseUrl),
+		field("协议", apiSelect, "自定义端点的线协议：anthropic 兼容（默认，如 Kimi coding 端点）或 openai 兼容（DeepSeek/OpenRouter/vLLM/OneAPI 等）。"),
 		field("Token", h("div", { class: "stack" }, tokenRadios, tokenInput), "token 优先于 credentials；当前已配置时可保持不变、设置新值或删除。"),
 		textField("credentials", "Credentials 文件路径", config.credentials, "JSON 文件，内含 access_token。"),
 		sectionTitle("预算（§9）", h("span", { class: "muted small" }, "留空表示不写入该键")),
@@ -126,6 +138,9 @@ export async function mount(el) {
 		const doc = {};
 		for (const [key] of MODEL_FIELDS) if (values[key]?.trim()) doc[key] = values[key].trim();
 		if (values.baseUrl?.trim()) doc.baseUrl = values.baseUrl.trim();
+		// "anthropic" is the default — omit it to keep the config file clean
+		// (and to drop a previously saved "openai" when switching back).
+		if (values.api === "openai") doc.api = "openai";
 		if (values.credentials?.trim()) doc.credentials = values.credentials.trim();
 		if (tokenMode.current === "set" && tokenInput.value.trim()) doc.token = tokenInput.value.trim();
 		// tokenMode "remove": key absent → dropped; "keep": carry the old value back.

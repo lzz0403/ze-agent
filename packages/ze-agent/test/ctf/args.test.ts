@@ -66,3 +66,19 @@ describe("--flag-template (§6.1)", () => {
 		expect(args.diagnostics[0]?.message).toContain("--flag-template requires a value");
 	});
 });
+
+describe("--flag-count (F13)", () => {
+	it("parses a 1-32 integer", () => {
+		const args = parseArgs(["--flag-count", "3"]);
+		expect(args.flagCount).toBe(3);
+		expect(args.diagnostics).toEqual([]);
+	});
+
+	it("rejects out-of-range and non-integer values with a diagnostic", () => {
+		for (const bad of ["0", "33", "1.5", "three"]) {
+			const args = parseArgs(["--flag-count", bad]);
+			expect(args.flagCount).toBeUndefined();
+			expect(args.diagnostics[0]?.message).toContain("--flag-count must be an integer between 1 and 32");
+		}
+	});
+});

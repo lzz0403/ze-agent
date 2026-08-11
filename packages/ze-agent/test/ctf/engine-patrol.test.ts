@@ -59,15 +59,16 @@ interface Rig {
 async function makeRig(
 	scripts: Record<string, ScriptStep[]>,
 	budgetOverrides: Partial<Budgets> = {},
-	options: { now?: number } = {},
+	options: { now?: number; scopeOverrides?: Partial<ConfirmedScope> } = {},
 ): Promise<Rig> {
+	const scope: ConfirmedScope = { ...SCOPE, ...options.scopeOverrides };
 	const budgets: Budgets = { ...DEFAULT_BUDGETS, ...budgetOverrides };
 	const store = await BlackboardStore.createRun(worktree, `run-${Math.random().toString(36).slice(2, 8)}`, budgets);
 	const { models, model, calls } = createScriptedModels(scripts);
 	const runner = new AgentRunner({
 		worktree,
 		runDir: store.run.runDir,
-		scope: SCOPE,
+		scope,
 		skills: [],
 		models,
 		model,
@@ -77,7 +78,7 @@ async function makeRig(
 	const mainAgent = new MainAgent({
 		worktree,
 		runDir: store.run.runDir,
-		scope: SCOPE,
+		scope,
 		skills: [],
 		models,
 		model,
@@ -89,7 +90,7 @@ async function makeRig(
 		store,
 		runner,
 		budgets,
-		scope: SCOPE,
+		scope,
 		now: () => now,
 		onEvent: (e) => events.push(e),
 	});
@@ -484,6 +485,106 @@ describe("flag end (§6, §14.9/F12)", () => {
 		expect((await rig.engine.confirmFlag(rig.engine.state.pendingFlags![0].recordId)).ok).toBe(true);
 		const result = await run;
 		expect(result.end).toBe("flag");
+	});
+
+	it("multi-slot (F14): runForest ends with end 'flag' only when every tree's slots are confirmed", async () => {
+		const slotProof = (slot: string, flag: string) => ({
+			source: "remote",
+			target: "https://target.htb",
+			command: `curl https://target.htb/proof-${flag}`,
+			candidateFlag: flag,
+			observation: `server answered ${flag}`,
+			slot,
+		});
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed A", 9], ["seed B", 8]), "submit_seeds"),
+					...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+				],
+				// F14: every flag turn queues a continuation wake; pad plain steps.
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{two}") }),
+					executedOnce,
+				],
+				"t2/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{three}") }),
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{four}") }),
+					executedOnce,
+				],
+			},
+			{ maxTrees: 2 },
+			{ scopeOverrides: { flagCount: 2 } },
+		);
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+
+		// partial confirmations fill per-tree slots — the run keeps going
+		await waitFor(() => (rig.engine.state.pendingFlags ?? []).length === 4);
+		const confirm = async (tree: string, slot: string) => {
+			const recordId = rig.engine.state.pendingFlags!.find((entry) => entry.tree === tree && entry.slot === slot)!
+				.recordId;
+			expect((await rig.engine.confirmFlag(recordId)).ok).toBe(true);
+		};
+		await confirm("t1/a0", "flag1");
+		expect(rig.engine.state.flag).toBeUndefined();
+		expect(rig.engine.state.flagSlots).toHaveLength(1);
+		await waitFor(() => rig.events.some((e) => e.type === "flag" && e.message.includes("forest 0/2 trees complete")));
+		await confirm("t1/a0", "flag2"); // t1 complete — t2 is not
+		await waitFor(() => rig.events.some((e) => e.type === "flag" && e.message.includes("forest 1/2 trees complete")));
+		expect(rig.events.some((e) => e.type === "flag" && e.message.includes("the run ends"))).toBe(false);
+		await confirm("t2/a0", "flag1"); // queue drains but t2 stays incomplete — still no halt
+		expect(rig.events.some((e) => e.type === "flag" && e.message.includes("the run ends"))).toBe(false);
+
+		// the last open slot of the last tree halts and classifies as a flag end
+		await confirm("t2/a0", "flag2");
+		const result = await run;
+		expect(result.end).toBe("flag");
+		expect(rig.engine.state.flagSlots).toHaveLength(4);
+	});
+
+	it("an exhausted finish notes the per-tree slot progress (F14)", async () => {
+		const patrolStep: ScriptStep = (ctx) => {
+			const prompt = lastPromptText(ctx);
+			if (prompt.includes("t1/a0 — DEAD") || prompt.includes("t1/a0 — ARCHIVED")) {
+				return submit({ finish: true }, "patrol_decision")(ctx);
+			}
+			return submit({}, "patrol_decision")(ctx);
+		};
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+					...Array.from({ length: 300 }, () => patrolStep),
+				],
+				"t1/a0": [
+					submit({
+						action: "flag",
+						solutionProof: {
+							source: "remote",
+							target: "https://target.htb",
+							command: "curl https://target.htb/proof",
+							candidateFlag: "flag{one}",
+							observation: "server answered flag{one}",
+							slot: "flag1",
+						},
+					}),
+					exhausted, // the continuation wake turn — the tree dies
+				],
+			},
+			{},
+			{ scopeOverrides: { flagCount: 2 } },
+		);
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		// the candidate pends; the operator confirms slot flag1 of t1 (1/2)
+		await waitFor(() => (rig.engine.state.pendingFlags ?? []).length === 1);
+		expect((await rig.engine.confirmFlag(rig.engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+
+		const result = await run;
+		expect(result.end).toBe("finished");
+		expect(
+			rig.events.some((e) => e.type === "finish" && e.message.includes("flag slots by tree: t1/a0 1/2")),
+		).toBe(true);
 	});
 });
 

@@ -9,9 +9,11 @@
  *   prompt dispatch (§14.19): the line is validated and applied through
  *   `Engine.revive` → `reviveIdea` → the owner is woken (§5.6); unknown or
  *   alive records are rejected with an explanation. The §14.9/F12 operator
- *   commands (`flag`, `flag accept <recordID>`, `flag reject <recordID>
+ *   commands (`flag`, `flag accept <recordID> [slot]`, `flag reject <recordID>
  *   [reason]`) drive the flag confirmation queue through `Engine.confirmFlag`/
- *   `rejectFlag`. `quit` aborts via the root AbortController (§7). Anything
+ *   `rejectFlag` (F13 multi-slot: accept fills one slot, the run ends only
+ *   when every slot is confirmed). `quit` aborts via the root AbortController
+ *   (§7). Anything
  *   else gets a usage hint — tree agents never take direct user prompts.
  * - the §14.17 empty-seed path asks the user THROUGH the same console, so a
  *   pending question always wins the next line over command dispatch.
@@ -34,6 +36,7 @@ import { MainAgent } from "./main-agent.ts";
 import {
 	type Api,
 	anthropicMessagesApi,
+	openAICompletionsApi,
 	createModels,
 	createProvider,
 	type Model,
@@ -42,7 +45,7 @@ import {
 } from "./pi.ts";
 import { renderProgress } from "./progress.ts";
 import { runTerminalPhase } from "./terminal.ts";
-import type { Budgets, PendingFlag, RejectedFlag } from "./tree/types.ts";
+import type { Budgets, FlagSlot, PendingFlag, RejectedFlag } from "./tree/types.ts";
 import { isWebSocketTarget, scopeViaTunnel, startWsrxTunnel, type TunnelHandle } from "./tunnel.ts";
 import type { WebControlPlane } from "./web/server.ts";
 
@@ -68,9 +71,17 @@ export function parseReviveCommand(line: string): ReviveCommand | "invalid" | un
 export interface ReviveTarget {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 	/** §14.9/F12 operator queue entries (same implementations as the web API). */
-	confirmFlag(recordId: string): Promise<{ ok: boolean; error?: string }>;
+	confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }>;
 	rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }>;
-	flagQueue(): { flag?: string; pending: readonly PendingFlag[]; rejected: readonly RejectedFlag[] };
+	flagQueue(): {
+		flag?: string;
+		pending: readonly PendingFlag[];
+		rejected: readonly RejectedFlag[];
+		flagCount: number;
+		slots: readonly FlagSlot[];
+		/** F14: every tree root — per-tree slot grouping shows untouched trees too. */
+		trees: readonly string[];
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -79,22 +90,26 @@ export interface ReviveTarget {
 
 export type FlagCommand =
 	| { readonly action: "list" }
-	| { readonly action: "accept"; readonly recordId: string }
+	| { readonly action: "accept"; readonly recordId: string; readonly slot?: string }
 	| { readonly action: "reject"; readonly recordId: string; readonly reason: string };
 
 /**
  * Parse one input line: `flag` lists the operator queue, `flag accept
- * <recordID>` confirms a pending candidate, `flag reject <recordID> [reason]`
- * bounces it back to the author. Returns "invalid" for a malformed flag line,
- * undefined when the line is not a flag command.
+ * <recordID> [slot]` confirms a pending candidate (F13 multi-slot: the slot
+ * may be given explicitly, else the candidate's declared slot is used),
+ * `flag reject <recordID> [reason]` bounces it back to the author. Returns
+ * "invalid" for a malformed flag line, undefined when the line is not a flag
+ * command.
  */
 export function parseFlagCommand(line: string): FlagCommand | "invalid" | undefined {
 	const trimmed = line.trim();
 	if (!/^flag(?:\s|$)/i.test(trimmed)) return undefined;
 	const rest = trimmed.replace(/^flag/i, "").trim();
 	if (rest === "") return { action: "list" };
-	const accept = /^accept\s+(\S+)\s*$/i.exec(rest);
-	if (accept !== null) return { action: "accept", recordId: accept[1] };
+	const accept = /^accept\s+(\S+)(?:\s+(\S+))?\s*$/i.exec(rest);
+	if (accept !== null) {
+		return { action: "accept", recordId: accept[1], ...(accept[2] !== undefined ? { slot: accept[2] } : {}) };
+	}
 	const reject = /^reject\s+(\S+)(?:\s+(\S.*))?$/i.exec(rest);
 	if (reject !== null) {
 		return { action: "reject", recordId: reject[1], reason: reject[2]?.trim() || "no reason given" };
@@ -102,19 +117,69 @@ export function parseFlagCommand(line: string): FlagCommand | "invalid" | undefi
 	return "invalid";
 }
 
-/** The `flag` list view: accepted flag, pending candidates, sticky rejections. */
+/** F14: one soft-context summary (`host:port service vuln`); "" when nothing is known. */
+function flagContext(entry: { target?: string; port?: string; service?: string; vuln?: string }): string {
+	const where = `${entry.target ?? ""}${entry.port !== undefined ? `:${entry.port}` : ""}`;
+	return [where !== "" ? where : undefined, entry.service, entry.vuln]
+		.filter((part) => part !== undefined)
+		.join(" ");
+}
+
+/** The `flag` list view: accepted flag, per-tree slot occupancy (F13/F14), pending candidates, sticky rejections. */
 export function renderFlagQueue(queue: {
 	flag?: string;
 	pending: readonly PendingFlag[];
 	rejected: readonly RejectedFlag[];
+	flagCount: number;
+	slots: readonly FlagSlot[];
+	trees?: readonly string[];
 }): string {
-	const lines = [`accepted flag: ${queue.flag ?? "(none yet — candidates wait for your confirmation)"}`];
+	const multiSlot = queue.flagCount > 1;
+	const lines: string[] = [];
+	if (multiSlot) {
+		// F14: slots live in a PER-TREE namespace — group occupancy by tree;
+		// trees with nothing confirmed yet still show their open slots.
+		lines.push("flag slots by tree (the run ends when every tree's slots are confirmed):");
+		const byTree = new Map<string, Map<string, FlagSlot>>();
+		for (const entry of queue.slots) {
+			const slots = byTree.get(entry.tree) ?? new Map<string, FlagSlot>();
+			slots.set(entry.slot, entry);
+			byTree.set(entry.tree, slots);
+		}
+		const trees = [
+			...new Set([
+				...(queue.trees ?? []),
+				...queue.slots.map((entry) => entry.tree),
+				...queue.pending.map((entry) => entry.tree),
+			]),
+		];
+		for (const tree of trees) {
+			const filled = byTree.get(tree);
+			const parts: string[] = [];
+			for (let index = 1; index <= queue.flagCount; index++) {
+				const slot = `flag${index}`;
+				const entry = filled?.get(slot);
+				if (entry === undefined) {
+					parts.push(`${slot}: open`);
+				} else {
+					const context = flagContext(entry);
+					parts.push(`${slot}: confirmed — ${entry.flag.slice(0, 40)}${context !== "" ? ` (${context})` : ""}`);
+				}
+			}
+			lines.push(`  ${tree}: ${parts.join("; ")}`);
+		}
+	} else {
+		lines.push(`accepted flag: ${queue.flag ?? "(none yet — candidates wait for your confirmation)"}`);
+	}
 	if (queue.pending.length === 0) {
 		lines.push("pending candidates: (none)");
 	} else {
-		lines.push('pending candidates — decide with "flag accept <recordID>" / "flag reject <recordID> [reason]":');
+		lines.push('pending candidates — decide with "flag accept <recordID> [slot]" / "flag reject <recordID> [reason]":');
 		for (const entry of queue.pending) {
-			lines.push(`  ${entry.recordId} [${entry.tree}] "${entry.candidateFlag}" — proof command: ${entry.command}`);
+			const context = flagContext(entry);
+			lines.push(
+				`  ${entry.recordId} [${entry.tree}]${entry.slot !== undefined ? ` (slot ${entry.slot})` : ""} "${entry.candidateFlag}"${context !== "" ? ` (${context})` : ""} — proof command: ${entry.command}`,
+			);
 		}
 	}
 	if (queue.rejected.length > 0) {
@@ -212,7 +277,7 @@ export class InteractiveConsole {
 				}
 				const flagCommand = parseFlagCommand(line);
 				if (flagCommand === "invalid") {
-					this.print("usage: flag · flag accept <recordID> · flag reject <recordID> [reason]");
+					this.print("usage: flag · flag accept <recordID> [slot] · flag reject <recordID> [reason]");
 					continue;
 				}
 				if (flagCommand !== undefined) {
@@ -222,15 +287,22 @@ export class InteractiveConsole {
 					}
 					const result =
 						flagCommand.action === "accept"
-							? await this.engine.confirmFlag(flagCommand.recordId)
+							? await this.engine.confirmFlag(flagCommand.recordId, flagCommand.slot)
 							: await this.engine.rejectFlag(flagCommand.recordId, flagCommand.reason);
-					this.print(
-						result.ok
-							? flagCommand.action === "accept"
-								? `flag confirmed — the run halts and enters the terminal phase.`
-								: `candidate rejected — the author resumes with your reason.`
-							: `flag ${flagCommand.action} rejected: ${result.error ?? "unknown error"}`,
-					);
+					if (!result.ok) {
+						// the engine's error already names the open slots (F13)
+						this.print(`flag ${flagCommand.action} rejected: ${result.error ?? "unknown error"}`);
+					} else if (flagCommand.action === "accept") {
+						const queue = this.engine.flagQueue();
+						const filled = queue.slots.length;
+						this.print(
+							queue.flagCount > 1 && filled < queue.flagCount
+								? `slot confirmed — ${filled}/${queue.flagCount} flag slots filled; the run continues.`
+								: `flag confirmed — the run halts and enters the terminal phase.`,
+						);
+					} else {
+						this.print(`candidate rejected — the author resumes with your reason.`);
+					}
 					continue;
 				}
 				const command = line.trim().toLowerCase();
@@ -241,7 +313,7 @@ export class InteractiveConsole {
 					return;
 				}
 				this.print(
-					'unrecognized input. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID>", ' +
+					'unrecognized input. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]", ' +
 						'"flag reject <recordID> [reason]", "quit". Tree agents take no direct prompts.',
 				);
 			}
@@ -258,6 +330,8 @@ export class InteractiveConsole {
 /** Endpoint/credential overrides from ze-agent.json (§14.18). */
 export interface LiveApiConfig {
 	readonly baseUrl?: string;
+	/** Wire protocol for the endpoint: "anthropic" (default) or "openai" (chat/completions-compatible). */
+	readonly api?: "openai" | "anthropic";
 	readonly token?: string;
 	readonly credentials?: string;
 }
@@ -281,12 +355,24 @@ function loadAccessToken(api?: LiveApiConfig): string | undefined {
 }
 
 /**
- * Build the live Models registry from the Kimi-compatible endpoint configured
- * through ze-agent.json (`model`, `baseUrl`, `token`, `credentials`, and the
- * role overrides) with ZE_* env as the next fallback (§14.18).
- * Role overrides currently support `kimi/<model>` only; a provider-neutral
- * credential/model registry is deferred until a provider other than the
- * shipped endpoint is enabled.
+ * §14.18 wire protocol for the configured endpoint: config `api` > `ZE_API`
+ * env > "anthropic". An unrecognized `ZE_API` value falls back to anthropic
+ * (zero regression for an unset or misspelled env).
+ */
+function resolveWireProtocol(api?: LiveApiConfig): "anthropic" | "openai" {
+	const raw = api?.api ?? process.env.ZE_API;
+	return raw === "openai" ? "openai" : "anthropic";
+}
+
+/**
+ * Build the live Models registry from the endpoint configured through
+ * ze-agent.json (`model`, `baseUrl`, `api`, `token`, `credentials`, and the
+ * role overrides) with ZE_* env as the next fallback (§14.18). The endpoint
+ * speaks either the Anthropic messages protocol (default, e.g. the shipped
+ * Kimi endpoint) or the OpenAI chat/completions protocol (`api: "openai"`,
+ * e.g. DeepSeek/OpenRouter/vLLM/OneAPI). Role overrides currently support
+ * `kimi/<model>` only; a provider-neutral credential/model registry is
+ * deferred until a provider other than the shipped endpoint is enabled.
  */
 export interface RoleModelNames {
 	readonly default?: string;
@@ -325,14 +411,18 @@ export function createLiveModelsFromEnv(
 		verify: splitModelName(roleModels.verify, fallback),
 	};
 	if (Object.values(selected).some(({ provider }) => provider !== "kimi")) return undefined;
-	const modelById = new Map<string, Model<"anthropic-messages">>();
+	// The protocol is chosen by config `api` (or ZE_API), never inferred from
+	// the model name: third-party endpoints carry their own bare model ids.
+	const protocol = resolveWireProtocol(api);
+	const providerId = protocol === "openai" ? "openai-compatible" : "kimi";
+	const modelById = new Map<string, Model<Api>>();
 	for (const { id } of Object.values(selected)) {
 		if (id === "") return undefined;
 		modelById.set(id, {
 			id,
 			name: `${id} (ze-agent live)`,
-			api: "anthropic-messages",
-			provider: "kimi",
+			api: protocol === "openai" ? "openai-completions" : "anthropic-messages",
+			provider: providerId,
 			baseUrl,
 			reasoning: false,
 			input: ["text"],
@@ -344,12 +434,15 @@ export function createLiveModelsFromEnv(
 	const models = createModels();
 	models.setProvider(
 		createProvider({
-			id: "kimi",
-			name: "Kimi coding endpoint (ze-agent live)",
+			id: providerId,
+			name:
+				protocol === "openai"
+					? "OpenAI-compatible endpoint (ze-agent live)"
+					: "Kimi coding endpoint (ze-agent live)",
 			baseUrl,
 			auth: {
 				apiKey: {
-					name: "kimi access token",
+					name: "endpoint access token",
 					// Re-resolve on every request: the OAuth credential file rotates
 					// under long runs (refreshed externally), so the token captured at
 					// startup must not be pinned for the process lifetime.
@@ -360,7 +453,7 @@ export function createLiveModelsFromEnv(
 				},
 			},
 			models: [...modelById.values()],
-			api: anthropicMessagesApi(),
+			api: protocol === "openai" ? openAICompletionsApi() : anthropicMessagesApi(),
 		}),
 	);
 	return {
@@ -505,7 +598,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	const startedAt = engine.state.startedAt ?? Date.now();
 	print(`run started: ${new Date(startedAt).toLocaleString()}`);
 	print(
-		'the forest is running. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID>", ' +
+		'the forest is running. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]", ' +
 			'"flag reject <recordID> [reason]", "quit". Ctrl+C aborts.',
 	);
 	const consoleDone = inputConsole.run();

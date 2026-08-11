@@ -180,13 +180,19 @@ describe("F6 web control plane", () => {
 		fixture.forest = { ...fixture.forest, pendingFlags: [pendingEntry] };
 		const flags = (await fetch(`${controlPlane.url}/api/runs/${fixture.runID}/flags`).then((response) =>
 			response.json(),
-		)) as { pending: { recordId: string }[]; rejected: unknown[] };
+		)) as { pending: { recordId: string }[]; rejected: unknown[]; flagCount: number; slots: unknown[] };
 		expect(flags.pending.map((entry) => entry.recordId)).toEqual(["t1/r5"]);
 		expect(flags.rejected).toEqual([]);
+		// F13: the queue reports the scope's slot count (default 1) and the confirmed slots
+		expect(flags.flagCount).toBe(1);
+		expect(flags.slots).toEqual([]);
 
 		// accept/reject dispatch to the engine and publish an SSE event
 		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5" })).status).toBe(200);
-		expect(confirmFlag).toHaveBeenCalledWith("t1/r5");
+		expect(confirmFlag).toHaveBeenCalledWith("t1/r5", undefined);
+		// F13: an optional slot in the body is forwarded to the engine
+		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5", slot: "flag2" })).status).toBe(200);
+		expect(confirmFlag).toHaveBeenCalledWith("t1/r5", "flag2");
 		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r9" })).status).toBe(409);
 		expect((await post(`/api/runs/${fixture.runID}/flags/reject`, { recordId: "t1/r5" })).status).toBe(200);
 		expect(rejectFlag).toHaveBeenCalledWith("t1/r5", "no reason given");
@@ -203,14 +209,40 @@ describe("F6 web control plane", () => {
 			...fixture.forest,
 			pendingFlags: [{ recordId: "t1/r7", tree: "t1/a0", candidateFlag: "flag{disk}", command: "./solve", at: 2 }],
 			rejectedFlags: [{ recordId: "t1/r6", candidateFlag: "flag{nope}", reason: "fabricated", at: 1 }],
+			flagSlots: [
+				{
+					slot: "flag1",
+					flag: "flag{disk}",
+					tree: "t1/a0",
+					recordId: "t1/r4",
+					target: "https://target.htb",
+					port: "8080",
+					service: "http",
+					vuln: "sqli",
+					at: 3,
+				},
+			],
 		});
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
 		// no registerRun: the run is not active — the queue comes off disk
 		const flags = (await fetch(`${controlPlane.url}/api/runs/${fixture.runID}/flags`).then((response) =>
 			response.json(),
-		)) as { pending: { candidateFlag: string }[]; rejected: { reason: string }[] };
+		)) as {
+			pending: { candidateFlag: string }[];
+			rejected: { reason: string }[];
+			slots: { slot: string; port?: string; service?: string; vuln?: string }[];
+			trees: string[];
+		};
 		expect(flags.pending.map((entry) => entry.candidateFlag)).toEqual(["flag{disk}"]);
 		expect(flags.rejected.map((entry) => entry.reason)).toEqual(["fabricated"]);
+		// F13: confirmed slots survive on disk too
+		expect(flags.slots.map((entry) => entry.slot)).toEqual(["flag1"]);
+		// F14: the slots keep their soft context, and the tree list comes along
+		// so the console can group occupancy per tree
+		expect(flags.slots[0]).toEqual(
+			expect.objectContaining({ target: "https://target.htb", port: "8080", service: "http", vuln: "sqli" }),
+		);
+		expect(flags.trees).toContain("t1/a0");
 		// mutating an inactive run is refused
 		const response = await fetch(`${controlPlane.url}/api/runs/${fixture.runID}/flags/accept`, {
 			method: "POST",

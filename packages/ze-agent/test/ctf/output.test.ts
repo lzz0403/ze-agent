@@ -138,4 +138,41 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		expect(isSchemaValid({ action: "nope" })).toBe(false);
 		expect(isSchemaValid({ action: "exhausted", exhaustion: { blockedAt: 1 } })).toBe(false);
 	});
+
+	it("passes a declared slot through to the flag record; none declared, none written (F13)", () => {
+		const withSlot = normalizeTurnOutput(
+			{
+				action: "flag",
+				solutionProof: {
+					source: "remote",
+					target: "https://target.htb",
+					command: "curl https://target.htb/admin",
+					candidateFlag: "flag{real}",
+					observation: "server answered flag{real}",
+					slot: "flag2",
+				},
+			},
+			ctx(),
+		);
+		expect(withSlot.ok).toBe(true);
+		if (!withSlot.ok) return;
+		expect(withSlot.records[1].payload).toMatchObject({ candidateFlag: "flag{real}", slot: "flag2" });
+
+		const withoutSlot = normalizeTurnOutput(
+			{
+				action: "flag",
+				solutionProof: {
+					source: "remote",
+					target: "https://target.htb",
+					command: "curl https://target.htb/admin",
+					candidateFlag: "flag{real}",
+					observation: "server answered flag{real}",
+				},
+			},
+			ctx(),
+		);
+		expect(withoutSlot.ok).toBe(true);
+		if (!withoutSlot.ok) return;
+		expect(withoutSlot.records[1].payload).not.toHaveProperty("slot");
+	});
 });

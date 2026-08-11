@@ -213,3 +213,81 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 		expect(text).toContain("User direction");
 	});
 });
+
+
+describe("F14 pentest playbook + claimed attack surface", () => {
+	const PENTEST_SCOPE: ConfirmedScope = {
+		category: "pentest",
+		description: "Pentest the lab network",
+		target: "10.0.0.0/24",
+		allowed: ["10.0.0.0/24"],
+		constraints: [],
+		flagCount: 3,
+	};
+	const SCOUT_BUDGETS = {
+		maxTrees: 6,
+		mainReconTimeoutSec: 180,
+		mainReconMaxToolCalls: 12,
+		mainReconCommandTimeoutSec: 90,
+	};
+
+	it("tree agents get the full pentest playbook; other directions do not", () => {
+		const prompt = treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: PENTEST_SCOPE, skills: [] });
+		expect(prompt).toContain("## Pentest playbook (multi-flag campaign)");
+		expect(prompt).toContain("claimed attack surface section of your turn prompt");
+		expect(prompt).toContain("target/port/service/vuln");
+		expect(prompt).toContain("milestone, not the end");
+		expect(prompt).toContain("whoami");
+		expect(prompt).toContain("privilege-escalation child idea");
+		expect(prompt).toContain("hunt the root flag");
+		expect(prompt).toContain("move sideways");
+		expect(prompt).toContain("Lateral conquest stays inside your tree");
+
+		const web = treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: SCOPE, skills: [] });
+		expect(web).not.toContain("## Pentest playbook");
+	});
+
+	it("the pentest Scout turn carries the per-port seeding doctrine; other directions do not", () => {
+		const text = renderSeedScoutTurn(PENTEST_SCOPE, SCOUT_BUDGETS);
+		expect(text).toContain("## Pentest seeding doctrine");
+		expect(text).toContain("nmap -sV");
+		expect(text).toContain('"host:port service"');
+		expect(text).toContain("Order priorities by exploitability");
+		expect(text).toContain("6 concrete per-port seeds");
+
+		const web = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS);
+		expect(web).not.toContain("Pentest seeding doctrine");
+	});
+
+	it("the Scout turn renders the claimed attack surface only when there is one", () => {
+		const claimed = ['claimed: 10.0.0.1:80 http sqli — flag "flag{a}" by t1/a0'];
+		const withClaimed = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS, { claimed });
+		expect(withClaimed).toContain("## Claimed attack surface (already earned or awaiting the operator — do not seed these again)");
+		expect(withClaimed).toContain(`- ${claimed[0]}`);
+
+		// empty early-run forests drop the section entirely (no token waste)
+		expect(renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS)).not.toContain("Claimed attack surface");
+		expect(renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS, { claimed: [] })).not.toContain("Claimed attack surface");
+	});
+
+	it("task/wake turns render the claimed attack surface; an empty list drops the section", () => {
+		const tree = makeTree();
+		const agent = tree.agents["t1/a0"];
+		const ctx = {
+			agent,
+			stepTitle: "probe the ssh banner",
+			stepPrompt: "probe",
+			projection: projectionFor(tree, "t1/a0"),
+			depthLeft: 5,
+			ideasPerTurn: 3,
+			claimed: ['claimed: 10.0.0.1:22 ssh weak-creds — pending "flag{x}" by t2/a0'],
+		};
+		for (const text of [renderTaskTurn(ctx), renderWakeTurn(ctx, "stalled")]) {
+			expect(text).toContain("## Claimed attack surface (already earned or awaiting the operator — do NOT re-tread)");
+			expect(text).toContain('- claimed: 10.0.0.1:22 ssh weak-creds — pending "flag{x}" by t2/a0');
+		}
+		const bare = { agent, stepTitle: "probe", stepPrompt: "probe", projection: ctx.projection, depthLeft: 5, ideasPerTurn: 3 };
+		expect(renderTaskTurn(bare)).not.toContain("Claimed attack surface");
+		expect(renderTaskTurn({ ...bare, claimed: [] })).not.toContain("Claimed attack surface");
+	});
+});

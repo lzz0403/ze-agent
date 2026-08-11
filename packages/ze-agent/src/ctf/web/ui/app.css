@@ -268,6 +268,9 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 
 .flag-line { color: var(--gold-fg); font-size: 13.5px; display: flex; align-items: center; gap: 8px; word-break: break-all; font-weight: 650; }
 .flag-glyph { animation: flagPulse 2.2s ease-in-out infinite; }
+.flag-slots { margin: 6px 0 10px; display: grid; gap: 3px; }
+.flag-tree { margin-top: 5px; display: grid; gap: 2px; }
+.flag-slot-line.confirmed { color: var(--banner-ok-fg, #7ee2a8); }
 
 .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 18px; }
 .metric { padding: 14px 16px; }

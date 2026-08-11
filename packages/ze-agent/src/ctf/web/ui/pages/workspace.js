@@ -110,6 +110,10 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 					}, "中止运行")
 				: null;
 
+		// F13 multi-slot progress: confirmed slots out of the scope's flagCount.
+		const slotCount = forest?.flagCount ?? 1;
+		const slotProgress = slotCount > 1 ? pill(`slots ${(forest?.flagSlots ?? []).length}/${slotCount}`, "amber") : null;
+
 		patch(
 			hero,
 			h(
@@ -118,6 +122,7 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 				statusPill(lifecycle, { label: lifecycle === "active" ? "运行中" : END_LABELS[lifecycle] ?? "已结束" }),
 				result?.finishedAt ? h("span", { class: "muted small" }, `结束于 ${formatDateTime(result.finishedAt)}`) : null,
 				ctx.consoleView?.pendingQuestion ? pill("等待你的回答", "amber") : null,
+				slotProgress,
 				h("span", { class: "hero-actions" }, abortBtn),
 			),
 			flag ? h("div", { class: "flag-line mono" }, h("span", { class: "flag-glyph" }, "⚑"), flag) : null,

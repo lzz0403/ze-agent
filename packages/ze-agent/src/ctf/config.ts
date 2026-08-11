@@ -12,6 +12,8 @@
  *     "treeModel": "...",
  *     "verifyModel": "...",
  *     "baseUrl": "https://api.kimi.com/coding",  // endpoint (§14.18)
+ *     "api": "anthropic",                 // wire protocol: "anthropic" (default)
+ *                                         // or "openai" (chat/completions-compatible)
  *     "token": "…",                         // direct token (prefer "credentials")
  *     "credentials": "<path-to-json>",      // credentials file with access_token
  *     "webPort": 4317,
@@ -39,6 +41,7 @@ export interface ZeAgentConfig {
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
 	readonly baseUrl?: string;
+	readonly api?: "openai" | "anthropic";
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
@@ -92,6 +95,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		treeModel?: string;
 		verifyModel?: string;
 		baseUrl?: string;
+		api?: "openai" | "anthropic";
 		token?: string;
 		credentials?: string;
 		webPort?: number;
@@ -134,6 +138,13 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			problems.push(`${origin}: "baseUrl" must be an http(s) URL`);
 		} else {
 			config.baseUrl = doc.baseUrl;
+		}
+	}
+	if (doc.api !== undefined) {
+		if (doc.api !== "openai" && doc.api !== "anthropic") {
+			problems.push(`${origin}: "api" must be "openai" or "anthropic"`);
+		} else {
+			config.api = doc.api;
 		}
 	}
 	for (const field of ["token", "credentials"] as const) {
@@ -254,6 +265,7 @@ export interface ResolvedConfig {
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
 	readonly baseUrl?: string;
+	readonly api?: "openai" | "anthropic";
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
@@ -355,6 +367,7 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 		...(file?.treeModel !== undefined ? { treeModel: file.treeModel } : {}),
 		...(file?.verifyModel !== undefined ? { verifyModel: file.verifyModel } : {}),
 		...(file?.baseUrl !== undefined ? { baseUrl: file.baseUrl } : {}),
+		...(file?.api !== undefined ? { api: file.api } : {}),
 		...(file?.token !== undefined ? { token: file.token } : {}),
 		...(file?.credentials !== undefined ? { credentials: file.credentials } : {}),
 		...(file?.webPort !== undefined ? { webPort: file.webPort } : {}),

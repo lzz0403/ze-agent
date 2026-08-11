@@ -82,10 +82,21 @@ export async function mount(el, ctx) {
 	// --- §14.9/F12 operator flag queue -------------------------------------
 	const flagsUrl = `/api/runs/${encodeURIComponent(runID)}/flags`;
 
-	async function decideFlag(entry, action) {
+	async function decideFlag(entry, action, flagCount) {
 		try {
 			if (action === "accept") {
-				await post(`${flagsUrl}/accept`, { recordId: entry.recordId });
+				// F13 multi-slot: let the operator assign/override the slot;
+				// empty keeps the candidate's declared slot.
+				let slot;
+				if (flagCount > 1) {
+					const answer = prompt(
+						`确认候选 ${entry.recordId} 到哪个槽位？（flag1..flag${flagCount}；留空 = 沿用候选声明${entry.slot ? ` ${entry.slot}` : "（未声明）"}；取消 = 不操作）:`,
+						entry.slot ?? "",
+					);
+					if (answer === null) return;
+					if (answer.trim()) slot = answer.trim();
+				}
+				await post(`${flagsUrl}/accept`, slot ? { recordId: entry.recordId, slot } : { recordId: entry.recordId });
 				toast(`已确认 flag：${entry.candidateFlag}`);
 			} else {
 				const reason = prompt(`拒绝候选 ${entry.recordId} 的理由（留空 = 无理由；取消 = 不操作）:`, "");
@@ -102,10 +113,68 @@ export async function mount(el, ctx) {
 	function renderFlags(data) {
 		const pending = data?.pending ?? [];
 		const rejected = data?.rejected ?? [];
-		if (!data?.flag && pending.length === 0 && rejected.length === 0) {
+		const slots = data?.slots ?? [];
+		const flagCount = data?.flagCount ?? 1;
+		const multiSlot = flagCount > 1;
+		if (!data?.flag && pending.length === 0 && rejected.length === 0 && slots.length === 0) {
 			patch(flagSlot);
 			return;
 		}
+		// F13/F14: slot occupancy grouped per tree — slots live in a per-tree
+		// namespace, so every tree fills its own flag1..flagN.
+		const contextOf = (entry) =>
+			[
+				`${entry?.target ?? ""}${entry?.port !== undefined ? `:${entry.port}` : ""}` || undefined,
+				entry?.service,
+				entry?.vuln,
+			]
+				.filter(Boolean)
+				.join(" ");
+		const filledByTree = new Map();
+		for (const entry of slots) {
+			if (!filledByTree.has(entry.tree)) filledByTree.set(entry.tree, new Map());
+			filledByTree.get(entry.tree).set(entry.slot, entry);
+		}
+		const treeNames = [
+			...new Set([...(data?.trees ?? []), ...slots.map((entry) => entry.tree), ...pending.map((entry) => entry.tree)]),
+		];
+		const slotGrid = multiSlot
+			? h(
+					"div",
+					{ class: "flag-slots" },
+					h(
+						"div",
+						{ class: "muted small" },
+						`槽位按树命名空间 —— 每棵树各自填满 flag1..flag${flagCount}，全部树填满后运行才结束：`,
+					),
+					...treeNames.map((tree) => {
+						const filled = filledByTree.get(tree);
+						return h(
+							"div",
+							{ class: "flag-tree", key: tree },
+							h("div", { class: "muted small mono" }, `${tree} — ${filled?.size ?? 0}/${flagCount}`),
+							...Array.from({ length: flagCount }, (_, index) => {
+								const name = `flag${index + 1}`;
+								const entry = filled?.get(name);
+								const context = entry ? contextOf(entry) : "";
+								return h(
+									"div",
+									{ class: `flag-slot-line mono small${entry ? " confirmed" : ""}` },
+									entry
+										? h(
+												"span",
+												{},
+												h("strong", {}, name),
+												`：已确认 — ${entry.flag}`,
+												context ? h("span", { class: "muted" }, ` (${context})`) : null,
+											)
+										: h("span", { class: "muted" }, `${name}：待定（open）`),
+								);
+							}),
+						);
+					}),
+				)
+			: null;
 		patch(
 			flagSlot,
 			h(
@@ -115,6 +184,7 @@ export async function mount(el, ctx) {
 				data?.flag
 					? h("div", { class: "flag-line mono" }, h("span", { class: "flag-glyph" }, "⚑"), data.flag)
 					: null,
+				slotGrid,
 				pending.map((entry) =>
 					h(
 						"div",
@@ -123,20 +193,23 @@ export async function mount(el, ctx) {
 							"div",
 							{ class: "row" },
 							h("span", { class: "mono small muted" }, entry.recordId),
+							h("span", { class: "pill small" }, entry.tree),
+							entry.slot ? h("span", { class: "pill small" }, entry.slot) : null,
 							h("span", { class: "flag-line mono" }, entry.candidateFlag),
 						),
+						contextOf(entry) ? h("div", { class: "muted small mono" }, `目标: ${contextOf(entry)}`) : null,
 						h("div", { class: "muted small mono" }, `证明命令: ${entry.command}`),
 						h(
 							"div",
 							{ class: "row" },
 							h(
 								"button",
-								{ class: "btn primary small", type: "button", onclick: () => decideFlag(entry, "accept") },
+								{ class: "btn primary small", type: "button", onclick: () => decideFlag(entry, "accept", flagCount) },
 								"确认",
 							),
 							h(
 								"button",
-								{ class: "btn danger small", type: "button", onclick: () => decideFlag(entry, "reject") },
+								{ class: "btn danger small", type: "button", onclick: () => decideFlag(entry, "reject", flagCount) },
 								"拒绝",
 							),
 						),

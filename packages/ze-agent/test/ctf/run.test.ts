@@ -13,7 +13,7 @@ import {
 	parseReviveCommand,
 	type ReviveTarget,
 } from "../../src/ctf/run.ts";
-import type { PendingFlag, RejectedFlag } from "../../src/ctf/tree/types.ts";
+import type { FlagSlot, PendingFlag, RejectedFlag } from "../../src/ctf/tree/types.ts";
 
 describe("parseReviveCommand (§14.19)", () => {
 	it("parses `revive <recordID> <reason>` with a multi-word reason", () => {
@@ -37,20 +37,27 @@ describe("parseReviveCommand (§14.19)", () => {
 	});
 });
 
-function makeConsole(lines: string[], reviveResult: { ok: boolean; error?: string } = { ok: true }) {
+function makeConsole(
+	lines: string[],
+	reviveResult: { ok: boolean; error?: string } = { ok: true },
+	queueOptions: { flagCount?: number; slots?: FlagSlot[]; trees?: string[] } = {},
+) {
 	const queue = [...lines];
 	const prints: string[] = [];
 	const reviveCalls: [string, string][] = [];
 	const flagCalls: [string, string, string?][] = [];
 	let pending: PendingFlag[] = [];
 	const rejected: RejectedFlag[] = [];
+	const queueFlagCount = queueOptions.flagCount ?? 1;
+	const queueSlots = queueOptions.slots ?? [];
+	const queueTrees = queueOptions.trees ?? [];
 	const engine: ReviveTarget = {
 		revive: async (recordID, reason) => {
 			reviveCalls.push([recordID, reason]);
 			return reviveResult;
 		},
-		confirmFlag: async (recordId) => {
-			flagCalls.push(["accept", recordId]);
+		confirmFlag: async (recordId, slot) => {
+			flagCalls.push(slot === undefined ? ["accept", recordId] : ["accept", recordId, slot]);
 			const found = pending.some((entry) => entry.recordId === recordId);
 			if (found) pending = pending.filter((entry) => entry.recordId !== recordId);
 			return found ? { ok: true } : { ok: false, error: `no pending flag candidate for record "${recordId}"` };
@@ -63,7 +70,7 @@ function makeConsole(lines: string[], reviveResult: { ok: boolean; error?: strin
 			rejected.push({ recordId, candidateFlag: entry.candidateFlag, reason, at: 1 });
 			return { ok: true };
 		},
-		flagQueue: () => ({ pending, rejected }),
+		flagQueue: () => ({ pending, rejected, flagCount: queueFlagCount, slots: queueSlots, trees: queueTrees }),
 	};
 	const ctl = new AbortController();
 	const console_ = new InteractiveConsole(
@@ -128,7 +135,7 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 				revive: async () => ({ ok: true }),
 				confirmFlag: async () => ({ ok: true }),
 				rejectFlag: async () => ({ ok: true }),
-				flagQueue: () => ({ pending: [], rejected: [] }),
+				flagQueue: () => ({ pending: [], rejected: [], flagCount: 1, slots: [], trees: [] }),
 			},
 			ctl,
 			() => undefined,
@@ -144,6 +151,7 @@ describe("parseFlagCommand (§14.9/F12)", () => {
 		expect(parseFlagCommand("flag")).toEqual({ action: "list" });
 		expect(parseFlagCommand("  FLAG   ")).toEqual({ action: "list" });
 		expect(parseFlagCommand("flag accept t1/r5")).toEqual({ action: "accept", recordId: "t1/r5" });
+		expect(parseFlagCommand("flag accept t1/r5 flag2")).toEqual({ action: "accept", recordId: "t1/r5", slot: "flag2" });
 		expect(parseFlagCommand("flag reject t1/r5")).toEqual({
 			action: "reject",
 			recordId: "t1/r5",
@@ -185,6 +193,54 @@ describe("InteractiveConsole flag commands (§14.9/F12)", () => {
 		]);
 		expect(prints.some((p) => p.includes("flag confirmed"))).toBe(true);
 		expect(prints.some((p) => p.includes("flag accept rejected") && p.includes("t1/r9"))).toBe(true);
+	});
+
+	it("`flag accept <recordID> <slot>` forwards the slot to the engine (F13)", async () => {
+		const { console_, prints, flagCalls, seedPending } = makeConsole(["flag accept t1/r5 flag2"]);
+		seedPending({ recordId: "t1/r5", tree: "t1/a0", candidateFlag: "flag{abc}", command: "cat /flag", at: 1 });
+		await console_.run();
+		expect(flagCalls).toEqual([["accept", "t1/r5", "flag2"]]);
+		expect(prints.some((p) => p.includes("flag confirmed"))).toBe(true);
+	});
+
+	it("`flag` renders per-tree slot occupancy above the pending queue (F13/F14)", async () => {
+		const { console_, prints, seedPending } = makeConsole(["flag"], { ok: true }, {
+			flagCount: 2,
+			trees: ["t1/a0", "t2/a0"],
+			slots: [
+				{
+					slot: "flag1",
+					flag: "flag{abc}",
+					tree: "t1/a0",
+					recordId: "t1/r3",
+					target: "https://target.htb",
+					port: "8080",
+					service: "http",
+					vuln: "sqli",
+					at: 1,
+				},
+			],
+		});
+		seedPending({
+			recordId: "t2/r5",
+			tree: "t2/a0",
+			candidateFlag: "flag{def}",
+			command: "./solve",
+			slot: "flag2",
+			target: "10.0.0.2",
+			port: "22",
+			service: "ssh",
+			at: 2,
+		});
+		await console_.run();
+		const output = prints.join("\n");
+		expect(output).toContain("flag slots by tree (the run ends when every tree's slots are confirmed):");
+		// the filled tree leads with its confirmed slot, soft context in parens
+		expect(output).toContain("t1/a0: flag1: confirmed — flag{abc} (https://target.htb:8080 http sqli); flag2: open");
+		// a tree with nothing confirmed still shows its open slots
+		expect(output).toContain("t2/a0: flag1: open; flag2: open");
+		// pending candidates carry their soft context too
+		expect(output).toContain('t2/r5 [t2/a0] (slot flag2) "flag{def}" (10.0.0.2:22 ssh) — proof command: ./solve');
 	});
 
 	it("`flag reject` forwards the default and the explicit reason", async () => {
@@ -235,5 +291,41 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 		vi.stubEnv("SPIKE_KIMI_CREDENTIALS", undefined);
 		// a credentials path that does not exist either → no token → undefined
 		expect(createLiveModelsFromEnv({}, { credentials: "C:/nonexistent/cfg-creds.json" })).toBeUndefined();
+	});
+
+	it("defaults to the anthropic-messages protocol when api and ZE_API are unset", () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", "tok");
+		vi.stubEnv("ZE_API", undefined);
+		const live = createLiveModelsFromEnv({});
+		expect(live?.mainModel.api).toBe("anthropic-messages");
+		expect(live?.mainModel.provider).toBe("kimi");
+	});
+
+	it('api: "openai" wires the openai-completions protocol and provider shape', () => {
+		const live = createLiveModelsFromEnv(
+			{},
+			{ token: "tok", baseUrl: "https://openrouter.example.com/v1", api: "openai" },
+		);
+		expect(live?.mainModel.api).toBe("openai-completions");
+		expect(live?.mainModel.provider).toBe("openai-compatible");
+		expect(live?.treeModel.api).toBe("openai-completions");
+		expect(live?.verifyModel.api).toBe("openai-completions");
+		// the endpoint's own bare model ids pass through under either protocol
+		expect(createLiveModelsFromEnv({ default: "deepseek-chat" }, { token: "tok", api: "openai" })?.mainModel.id).toBe(
+			"deepseek-chat",
+		);
+	});
+
+	it("ZE_API=openai is the env fallback; the config api field wins over it", () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", "tok");
+		vi.stubEnv("ZE_API", "openai");
+		expect(createLiveModelsFromEnv({})?.mainModel.api).toBe("openai-completions");
+		expect(createLiveModelsFromEnv({}, { api: "anthropic" })?.mainModel.api).toBe("anthropic-messages");
+	});
+
+	it("an unrecognized ZE_API falls back to anthropic", () => {
+		vi.stubEnv("ZE_KIMI_TOKEN", "tok");
+		vi.stubEnv("ZE_API", "gemini");
+		expect(createLiveModelsFromEnv({})?.mainModel.api).toBe("anthropic-messages");
 	});
 });

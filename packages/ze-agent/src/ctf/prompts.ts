@@ -36,6 +36,19 @@ function renderScopeBlock(scope: ConfirmedScope): string {
 		...(scope.flagTemplate !== undefined
 			? [`flag format (anchored regex): ${scope.flagTemplate} — candidates not matching are auto-rejected.`]
 			: []),
+		// F13: multi-slot runs collect flag1..flagN independently.
+		...(scope.flagCount !== undefined && scope.flagCount > 1
+			? [
+				`flag slots: flag1..flag${scope.flagCount} — submit each flag with its "slot" field; every slot is confirmed independently by the operator.`,
+			]
+			: []),
+		// F13 pentest playbook: recon first, multi-target discipline, one flag
+		// per machine/service, slot declared on every submission.
+		...(scope.category === "pentest"
+			? [
+				'pentest playbook: enumerate ports/services first, then probe web surfaces; harvest credentials and reuse them laterally. Keep multi-target discipline across the in-scope hosts — one flag per machine/service, and every flag submission must declare its "slot".',
+			]
+			: []),
 	].join("\n");
 }
 
@@ -67,6 +80,25 @@ export interface TreeAgentPromptContext {
 
 /** The §13.5 tree-agent skeleton, interpolated per agent. */
 export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
+	// F13: multi-slot runs collect flag1..flagN; submissions declare their slot.
+	const flagCount = ctx.scope.flagCount ?? 1;
+	const slotNote =
+		flagCount > 1
+			? `\n- This run collects ${flagCount} flags in slots flag1..flag${flagCount}: declare the "slot" field on every solutionProof, aim at an open slot (a confirmed slot rejects further candidates), and keep working after a slot is confirmed — the run only ends when every slot is operator-confirmed.`
+			: "";
+	// F14: the full pentest playbook — the scope block carries one orientation
+	// line for every role; tree agents get the complete campaign doctrine.
+	const pentestPlaybook =
+		ctx.scope.category === "pentest"
+			? `
+## Pentest playbook (multi-flag campaign)
+- Own your attack surface: work the host:port/service your step names end to end. Before re-probing anything, check the claimed attack surface section of your turn prompt — ground already claimed (confirmed or awaiting the operator) is off limits.
+- Cadence per target: enumerate the service -> fingerprint the version -> exploit -> prove. Submit the moment you have a flag: every solutionProof declares its "slot" plus the soft context fields (target/port/service/vuln) — that context is what steers the rest of the forest away from your ground.
+- A confirmed flag is a milestone, not the end: the engine wakes you automatically to keep going deeper on the same host.
+- Check whoami after every foothold. Not root -> decompose a privilege-escalation child idea (kernel version, suid, sudo -l, cron, looted credentials); the root flag is a slot of its own. Root -> hunt the root flag.
+- Then move sideways from your foothold: enumerate this host's remaining services and probe the internal network (arp, routes, /etc/hosts, looted credentials — staying inside the confirmed scope, the scope hook blocks the rest). For EVERY newly reachable host or service, decompose a child idea — one child per new target; that child owns its target end to end under this same doctrine, and its flags fill your tree's own slots. Lateral conquest stays inside your tree: never hand new targets off as bare observations for someone else to plant.
+- Decompose every independent direction into child ideas; file exhaustion only when your own surface genuinely has no new idea left.`
+			: "";
 	return `You are agent ${ctx.agentID} in a CTF solving tree. You own exactly one step of one attack chain.
 Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 
@@ -87,7 +119,7 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 - An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
 - Never claim success without matching evidence: remote for a targeted challenge, local command output for an offline challenge. Placeholder flags do not count.
 - Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
-- A submitted flag passes a deterministic gate and then waits for OPERATOR confirmation — the run keeps going; a rejected candidate bounces back to you with the operator's reason.
+- A submitted flag passes a deterministic gate and then waits for OPERATOR confirmation — the run keeps going; a rejected candidate bounces back to you with the operator's reason.${slotNote}
 - A tool or network failure is not a failure of the idea — say which.
 - Every claim carries evidence references.
 
@@ -97,7 +129,7 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 - Split long scans into chunks; redirect large output to files and read pages.
 - Every network command must target the confirmed scope; local analysis commands remain allowed:
 ${renderScopeBlock(ctx.scope)}
-
+${pentestPlaybook}
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — unloaded skills cost no context:
 ${renderSkillIndex(ctx.skills)}
@@ -143,6 +175,11 @@ ${renderSkillIndex(skills)}`;
 export function verifySystemPrompt(scope: ConfirmedScope): string {
 	const source = scope.target === undefined ? "local" : "remote";
 	const verdict = source === "remote" ? "remote-verified" : "local-verified";
+	// F13: multi-slot runs additionally report one slotResults entry per slot.
+	const slotNote =
+		(scope.flagCount ?? 1) > 1
+			? "\n- slotResults: one entry per confirmed slot { slot, verdict, reason } reporting whether your re-run of that slot's proof command reproduced its candidateFlag."
+			: "";
 	return `You are the verify agent in the terminal phase of a CTF run. You INDEPENDENTLY REPRODUCE the candidate flag's proof before accepting anything:
 - Re-run the flag record's proof command yourself (bash) and confirm your own fresh output contains the exact candidate flag verbatim. When the record cites artifacts (proof script, captured output), check they exist (read) and re-execute the script rather than trusting the capture.
 - verdict "${verdict}" ONLY when your own re-run reproduced output containing the candidate flag.
@@ -151,7 +188,7 @@ export function verifySystemPrompt(scope: ConfirmedScope): string {
 - The ${source}-proof standard also requires: source "${source}"${source === "remote" ? ", the authorized target," : ""} a non-placeholder candidate, and the executed command. A mismatched source or a placeholder is "unresolved" with a concrete reason.
 End the turn with exactly one submit_verification call:
 - verdict: exactly "${verdict}" when your reproduction succeeded, otherwise "unresolved".
-- acceptedFlag: when verified, the candidate flag repeated verbatim.
+- acceptedFlag: when verified, the candidate flag repeated verbatim.${slotNote}
 - reason: always required; name the evidence record IDs you relied on in evidence.
 Your tools are read and bash; every network command must stay inside the confirmed scope:
 ${renderScopeBlock(scope)}`;
@@ -249,6 +286,19 @@ export interface TurnPromptContext {
 	readonly depthLeft: number;
 	/** Max ideas this turn (maxIdeasPerTurn). */
 	readonly ideasPerTurn: number;
+	/**
+	 * F14: the forest's claimed attack surface (one line per confirmed slot /
+	 * pending candidate, in the digest's `claimed:` format). Rendered in task
+	 * and wake turns so agents steer away from earned ground; omitted when
+	 * empty or absent (single-slot runs never set it).
+	 */
+	readonly claimed?: readonly string[];
+}
+
+/** The F14 claimed-attack-surface section; empty string when there is nothing to show. */
+function renderClaimedBlock(claimed: readonly string[] | undefined): string {
+	if (claimed === undefined || claimed.length === 0) return "";
+	return `## Claimed attack surface (already earned or awaiting the operator — do NOT re-tread)\n${claimed.map((line) => `- ${line}`).join("\n")}\n\n`;
 }
 
 function renderBudgets(ctx: TurnPromptContext): string {
@@ -264,7 +314,7 @@ If a submission is rejected, correct the reported entries and resubmit in this s
 export function renderTaskTurn(ctx: TurnPromptContext): string {
 	return `${renderProjection(ctx.projection)}
 
-## Your step
+${renderClaimedBlock(ctx.claimed)}## Your step
 "${ctx.stepTitle}"
 ${ctx.stepPrompt}
 
@@ -290,7 +340,7 @@ Refill questions left for this idea after this one: ${refillsLeft}. ${renderBudg
 export function renderWakeTurn(ctx: TurnPromptContext, reason: string): string {
 	return `${renderProjection(ctx.projection)}
 
-## Wake from the patrol
+${renderClaimedBlock(ctx.claimed)}## Wake from the patrol
 ${reason}
 ${renderSubmitContract(ctx)}
 Re-read the projection, then continue your step "${ctx.stepTitle}". End the turn with a valid submit_turn_result call.
@@ -327,7 +377,7 @@ export function renderSeedScoutTurn(
 		mainReconMaxToolCalls: number;
 		mainReconCommandTimeoutSec: number;
 	},
-	options: { direction?: string } = {},
+	options: { direction?: string; claimed?: readonly string[] } = {},
 ): string {
 	const sections: string[] = [];
 	if (options.direction !== undefined) {
@@ -340,6 +390,26 @@ ${renderScopeBlock(scope)}`,
 		"This is a bounded reconnaissance pass, not a solve. Establish the challenge shape — what kind of target it is, which files or services matter, which attack surfaces look promising — and collect only enough evidence to choose genuinely different starting points; then submit. You are not tasked with completing an exploit: the tree agents take over from your seeds.",
 		`Hard bounds, enforced by the engine rather than by your judgment: the Scout pass ends ${budgets.mainReconTimeoutSec} seconds after it started or after ${budgets.mainReconMaxToolCalls} tool executions, whichever comes first, and every bash command is capped at ${budgets.mainReconCommandTimeoutSec} seconds. Prefer a few decisive probes over a serial checklist; submit as early as your evidence allows.`,
 		`Propose up to ${budgets.maxTrees * 2} genuinely different starting points ("what do we investigate first, and how"). Include relevant reconnaissance evidence in each seed prompt. Divergence lives at the starting points: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
+	);
+	// F14: pentest runs seed one tree per confirmed service port.
+	if (scope.category === "pentest") {
+		sections.push(
+			"## Pentest seeding doctrine",
+			"- Spend the bounded pass on a full port scan and service identification first (nmap -sV, chunked; a full -p- pass when the bounds allow) — decide from actual banners, never guesses.",
+			'- Propose one seed per confirmed service port: the title carries "host:port service", and the prompt carries the reconnaissance starting point — banner, version, and the first exploitation hypothesis.',
+			"- Order priorities by exploitability: known-vulnerable versions and anonymous-access services first, hardened or filtered services last.",
+			`- Spend the whole tree budget when the ports justify it: ${budgets.maxTrees} concrete per-port seeds beat two vague "probe the web" ones.`,
+		);
+	}
+	// F14: never seed ground that is already claimed (empty early in the run —
+	// the section simply drops out).
+	if (options.claimed !== undefined && options.claimed.length > 0) {
+		sections.push(
+			"## Claimed attack surface (already earned or awaiting the operator — do not seed these again)",
+			options.claimed.map((line) => `- ${line}`).join("\n"),
+		);
+	}
+	sections.push(
 		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
 	);
 	return sections.join("\n");

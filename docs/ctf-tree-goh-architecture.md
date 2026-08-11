@@ -412,6 +412,21 @@ this command outside the normal prompt path, §14.19):
   harness sessions are aborted but preserved on disk for the report), and
   starts the terminal phase. A rejection voids the candidate and wakes its
   author with the reason.
+- Multi-flag challenges (F13/F14): when the scope carries `flagCount` > 1
+  (`--flag-count`, scope file, or the launch wizard; 1–32, default 1), the
+  run collects the slots `flag1..flagN` PER TREE instead of a single flag
+  (F14: slot uniqueness is `(tree, slot)` — every tree fills its own
+  `flag1..flagN`). A solutionProof names its target slot in its optional
+  `slot` field and may carry soft context (`target`/`port`/`service`/`vuln`)
+  that feeds the claimed-attack-surface views; the operator's confirmation
+  (`flag accept <recordID> [slot]`) fills exactly one slot in the
+  candidate's tree and the search CONTINUES — only every tree's slots
+  confirmed (and the operator queue drained) halts the forest and starts
+  the terminal phase. Confirmed slots persist as `Forest.flagSlots` in
+  `forest.json`. A gate-passed candidate also wakes its author
+  automatically (F14 continuation): the flag is a milestone, not the end —
+  the agent pushes deeper (privilege escalation, root flags, lateral
+  recon) while the operator decides.
 - Local placeholder flags stay in local-lab records and never qualify.
 
 ## 7. Supervision: Patrol and Wake
@@ -533,6 +548,7 @@ type Forest = {
   readonly trees: Record<string, Tree>
   readonly budgets: Budgets
   readonly flag?: string
+  readonly flagSlots?: FlagSlot[] // F13/F14: { slot, flag, tree, recordId, target?/port?/service?/vuln?, at } per confirmed slot — F14: uniqueness is (tree, slot)
 }
 ```
 
@@ -1343,7 +1359,21 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
    reason so the chain keeps working. While the queue is non-empty every
    finish path is refused: the run owes the operator a decision and never
    ends on its own. Gate failures are emitted as visible events naming the
-   failed check (they were silently ignored before F12).
+   failed check (they were silently ignored before F12). F13/F14 generalize
+   the queue to multi-flag challenges: with `flagCount` > 1 slots live in a
+   PER-TREE namespace (uniqueness is `(tree, slot)` — F14) — a confirmation
+   fills exactly one slot in the candidate's tree (`Forest.flagSlots`,
+   mirrored into `forest.json`) and scheduling continues; the halt fires
+   only when every tree's slots are confirmed and the operator queue is
+   drained, and a slot-less accept in multi-slot mode is refused with the
+   open slots named. A finish by exhaustion notes per-tree occupancy
+   (`flag slots by tree: <root> N/M, ...`). F14 adds two steering loops: a
+   gate-passed candidate auto-wakes its author to push deeper (the flag is
+   a milestone, not the end), and the claimed attack surface — confirmed
+   and pending candidates with their soft context
+   (`target`/`port`/`service`/`vuln`) — renders into the patrol digest, the
+   multi-slot tree-agent task/wake turns, and the Scout prompt, so no role
+   re-treads earned ground.
 10. **Crash recovery.** `forest.json` plus per-tree `blackboard.json` plus
     per-agent JSONL sessions are sufficient to rebuild state — agent
     sessions being durable is strictly better than the original spec's
@@ -1398,8 +1428,12 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
     `model` (default for all roles), per-role overrides (`mainModel`,
     `treeModel`, `verifyModel`), `baseUrl`, and credentials (`token` direct
     or `credentials` file path, with `ZE_KIMI_TOKEN` /
-    `ZE_KIMI_CREDENTIALS` as env fallbacks). All harnesses share one
-    `Models` registry.
+    `ZE_KIMI_CREDENTIALS` as env fallbacks). The endpoint's wire protocol is
+    chosen by `api` (`"anthropic"` default, Anthropic-messages-compatible;
+    `"openai"` for OpenAI chat/completions-compatible third-party endpoints,
+    with `ZE_API` as env fallback) — never inferred from the model name, so
+    third-party endpoints keep their own bare model ids. All harnesses share
+    one `Models` registry.
 19. **Revival command path.** `revive <recordID> <reason>` typed in the
     engine's interactive session is intercepted by the input layer before
     prompt dispatch, validated against the record, and applied through
@@ -1923,6 +1957,72 @@ elapsed), and the CLI start/end lines.
 Exit: covered by focused tests (gate template anchoring, pending/confirm/
 reject/re-pend, finish barrier, console parsing, API endpoints) plus the
 full suite and tsgo.
+
+### F13: Multi-flag challenges — operator-confirmed flag slots
+
+**Status: implemented.** Pentest-style engagements award several
+independent flags (one per machine or service); F12's single-flag halt
+ended such runs on the first confirmation. §6/§14.9 generalize acceptance
+into per-slot confirmation: the run ends when every slot is
+operator-confirmed, not when the first flag lands.
+
+Scope: (a) `Scope.flagCount` (1–32, default 1) via CLI `--flag-count`, the
+scope file, and the launch wizard — which also gains a `pentest` category
+(pre-fills 3 slots) whose scope block carries a pentest playbook line
+(recon first, multi-target discipline, one flag per machine/service); (b)
+`Forest.flagSlots` persisted in `forest.json`; a solutionProof's optional
+`slot` field names its target `flag1..flagN`, a confirmation fills exactly
+one slot and the run continues, only the last open slot halts into the
+terminal phase, and a slot-less accept in multi-slot mode is refused with
+the open slots named; (c) CLI `flag accept <recordID> [slot]` with the
+`flag` list leading with slot occupancy, web `GET /flags` (now carrying
+`flagCount` and `slots`) and `POST .../flags/accept` accepting an optional
+slot, the console tab's slot grid and per-candidate slot pills, and the
+workspace hero's `slots N/M` progress; (d) the scope block in every prompt
+(tree agent, Scout/Router, verify), the tree-agent skeleton, the verify
+prompt's per-slot `slotResults`, and the main-agent forest digest all state
+slot occupancy when `flagCount` > 1.
+
+Exit: covered by focused tests (slot confirm/refuse, manifest round-trip,
+console parsing and rendering, API endpoints) plus the full suite and tsgo.
+
+### F14: Pentest depth — per-tree slots, continuation, claimed surface
+
+**Status: implemented.** F13's global slot namespace under-drove pentest
+engagements: one tree's confirmed `flag2` blocked every other tree's
+`flag2`, nothing pushed a successful agent deeper, and no role could see
+which host:port/vuln was already earned. F14 turns multi-flag mode into a
+campaign loop.
+
+Engine: slots live in a per-tree namespace (uniqueness `(tree, slot)`; a
+confirmation fills the candidate's own tree, rival candidates for the same
+(tree, slot) are superseded out of the queue); a gate-passed candidate
+schedules a continuation wake for its author ("Milestone, not the end —
+keep going deeper": privilege escalation, root flags, lateral recon, the
+host's remaining services); solutionProof records, pending candidates, and
+confirmed slots carry soft context (`target`/`port`/`service`/`vuln`) end
+to end; and the patrol digest leads with per-tree slot occupancy plus a
+claimed-attack-surface section so the main agent steers away from earned
+ground. Single-slot runs are byte-identical to F13.
+
+Prompts: pentest tree agents carry the full playbook (own your host:port,
+submit with slot + context for dedup, milestone-not-end, whoami →
+privilege-escalation child → root flag, lateral targets owned by the parent's
+own child agents (in-tree, filling the tree's slots), decompose every direction); the Scout's pentest doctrine seeds
+one tree per confirmed service port (`nmap -sV` inside the hard bounds,
+seed titles `host:port service`, priority by exploitability, the whole
+`maxTrees` budget when the ports justify it); and the claimed attack
+surface rides every multi-slot task/wake turn and the Scout turn. The
+launch wizard pre-fills the pentest budgets (`maxTrees` 6 / `maxDepth` 6 /
+concurrency 4, editable).
+
+Surface: the CLI `flag` list and the console tab group slot occupancy per
+tree with per-slot context; `GET /flags` additionally returns the tree
+list; pending candidates show their context on both.
+
+Exit: covered by focused tests (per-tree confirm/supersede, continuation
+wake, context plumbing, playbook/Scout/claimed prompts, console and API
+rendering) plus the full suite (362 tests) and tsgo.
 
 ## 17. Safety Constraints
 

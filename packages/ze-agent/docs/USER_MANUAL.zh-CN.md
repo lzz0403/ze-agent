@@ -86,6 +86,7 @@ npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运�
 | `model` | string | 所有角色的默认模型 id(如 `"k3"`)。 |
 | `mainModel` / `treeModel` / `verifyModel` | string | 按角色的模型覆盖,`provider/model` 形式(目前仅支持 `kimi/<id>`)。 |
 | `baseUrl` | string | 端点 URL,如 `https://api.kimi.com/coding`。 |
+| `api` | string | 端点的线协议:`"anthropic"`(默认;anthropic messages 兼容,如 Kimi coding 端点)或 `"openai"`(OpenAI chat/completions 兼容,如 DeepSeek/OpenRouter/vLLM/OneAPI)。协议由该字段决定,不从模型名推断。 |
 | `token` | string | 直接 token。建议用 `credentials`,别把明文 token 提交进仓库。 |
 | `credentials` | string | 凭证 JSON 文件路径(含 `access_token`;每次请求都重读,轮换自动生效)。 |
 | `budgets` | object | §9 十个预算键的任意子集(下表)。 |
@@ -105,6 +106,7 @@ CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
 | `ZE_KIMI_TOKEN` | 直接 token(`token` 的回退)。 |
 | `ZE_KIMI_CREDENTIALS` | 凭证文件路径(`credentials` 的回退)。 |
 | `ZE_BASE_URL` | 端点 URL(`baseUrl` 的回退)。 |
+| `ZE_API` | 线协议 `openai`/`anthropic`(`api` 的回退;无法识别的值按 `anthropic` 处理)。 |
 | `ZE_MODEL` | 默认模型 id(`model` 的回退)。 |
 | `SPIKE_*` | 上述四个的旧别名,仍然生效。 |
 
@@ -158,7 +160,7 @@ npx tsx src/cli.ts --category web --description "审计本地靶场" --target ht
 你依次看到:
 
 1. 澤agent banner(首次启动还会看到 `created default config: …`)。
-2. **collect**——依次询问:方向(`web/pwn/re/crypto/misc`)、题目描述(必填)、授权目标(可空)、附加 scope 与交战约束。任何问题时输 `q` 中止。
+2. **collect**——依次询问:方向(`web/pwn/re/crypto/misc/pentest`)、题目描述(必填)、授权目标(可空)、附加 scope 与交战约束。任何问题时输 `q` 中止。
 3. **confirm**——完整 scope 与预算渲染出来,只有明确输 `yes` 才开始;`no`/`edit` 回到收集。
 4. `run created: <worktree>/.ctf/<runID>/`——引擎接管:main agent 播种、树生长、进度行滚动。
 5. **终局**——自动 verify + writeup:`terminal verdict: …; writeup: …/writeup.md`。
@@ -188,6 +190,17 @@ Target 留空即可运行 RE、Crypto、Misc 等本地题。Main Agent 会先用
 `flagTemplate`(也可用 CLI `--flag-template <regex>` 或启动向导的输入框)
 是可选的 flag 格式:候选必须**全串匹配**该正则(自动加 `^(?:…)$` 锚定),
 否则确定性闸门直接拒绝。编译不通过的正则会在 intake 报错,并按不匹配处理。
+
+`flagCount`(也可用 CLI `--flag-count <n>` 或启动向导的输入框;整数
+1–32,默认 1)声明一个多 flag 题目:每棵树各自维护 `flag1..flagN` 槽位——agent
+提交候选时声明目标槽位,并附带软上下文(`target`/`port`/`service`/`vuln`,
+汇入"已认领攻击面"视图),每次确认只填候选所在树的一槽,全部树的槽位都经你
+确认后 run 才结束。确认只是里程碑不是终点:引擎会自动唤醒提交者继续深挖
+(提权、root flag、横向侦察)。启动向导里选 `pentest` 方向会预填 3 个槽位和
+森林级预算(maxTrees 6 / maxDepth 6 / 并发 4,均可改);pentest run 自带打法:
+Scout 按确认的服务端口一端口一种子,树 agent 遵循 pentest playbook(认领自己的
+host:port、whoami→提权→root flag、横向新目标由父 agent 分解子 agent 负责(留在本树,flag 进本树槽位)),
+且每个角色都看得到已认领攻击面,不会重走已拿下的地盘。
 
 ### 5.4 WebSocket 目标(`ws://` / `wss://`)——wsrx 隧道
 
@@ -225,8 +238,8 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 | 输入 | 效果 |
 | --- | --- |
 | `revive <recordID> <理由>` | 唯一复活通道:把死 idea 记录翻回 `alive`(绝不级联),并唤醒其属主。例:`revive t2/r7 编码绕过应该可行`。 |
-| `flag` | 列出 flag 确认队列:已确认的 flag、待确认候选(记录 ID、候选串、证明命令)、已拒绝的串。 |
-| `flag accept <recordID>` | 确认一个待确认候选:置位 flag、森林停摆、run 进入终局阶段。 |
+| `flag` | 列出 flag 确认队列:已确认的 flag、待确认候选(记录 ID、候选串、软上下文、证明命令)、已拒绝的串。多 flag run 会先按树列出 `flag1..flagN` 槽位占用(每棵树的已确认/空槽及上下文)。 |
+| `flag accept <recordID> [槽位]` | 确认一个待确认候选并填入其槽位:单 flag run 置位 flag、森林停摆、进入终局阶段;多 flag run 只填候选所在树的一槽、森林继续工作,直到全部树的槽位被确认(不带槽位的 accept 会被拒绝,并列出空槽)。 |
 | `flag reject <recordID> [理由]` | 作废该候选(同一字符串不再进入队列),并带你的理由唤醒提交者继续干活。 |
 | `quit` / `q` / `exit` / `abort` | 中止 run;所有会话和黑板保留在盘上。 |
 | `Ctrl+C` | 等同 `quit`(根 `AbortController`)。 |
@@ -235,6 +248,10 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 队列(web 控制台同步显示),森林继续工作——其他 agent 还能提交别的候选,
 被拒绝的候选串永久封禁。只要有候选待确认,run 就拒绝 finish,欠着你一个
 决定就不会自己结束。web 控制台有同样的确认/拒绝入口(面板按钮或输入行)。
+多 flag run(`flagCount` > 1)里一次确认只填候选所在树的 `flag1..flagN` 中的一槽,
+不会结束 run——全部树的槽位都被确认后 run 才结束;控制台的 flag 面板在待确认
+队列上方按树分组显示槽位网格(带各槽的 host:port/服务/漏洞上下文),候选未声明
+槽位时确认会询问你要填哪一槽。
 
 ### 5.6 Worktree——在项目文件夹里运行
 
@@ -308,9 +325,9 @@ ze-agent --serve
 | 页面 | 功能 |
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
-| **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
+| **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`api` 协议下拉、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
 | **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、Flag 模板(regex,可选)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
-| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、`flag accept/reject <recordID>`、或普通文本(回答待答问题)。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
+| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、`flag accept/reject <recordID> [槽位]`、或普通文本(回答待答问题)。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;候选未声明槽位时确认会弹出槽位输入),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
 | **接入确认** | 单 run 的 `--web-intake` 姿势下,在浏览器里回答 intake 问题。 |

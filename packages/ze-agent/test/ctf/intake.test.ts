@@ -272,6 +272,39 @@ describe("scope file parser", () => {
 		expect(empty.scope).toBeUndefined();
 		expect(empty.problems[0]).toContain('"flagTemplate" must be a non-empty regex string');
 	});
+
+	it("accepts the pentest category and a 1-32 integer flagCount (F13)", () => {
+		const ok = parseScopeFile(JSON.stringify({ category: "pentest", flagCount: 3 }), "f");
+		expect(ok.problems).toEqual([]);
+		expect(ok.scope?.category).toBe("pentest");
+		expect(ok.scope?.flagCount).toBe(3);
+
+		for (const bad of [0, 33, 1.5, "3", true]) {
+			const parsed = parseScopeFile(JSON.stringify({ flagCount: bad }), "f");
+			expect(parsed.scope).toBeUndefined();
+			expect(parsed.problems[0]).toContain('"flagCount" must be an integer between 1 and 32');
+		}
+	});
+
+	it("CLI --flag-count beats the scope file; the confirmed scope carries it (F13)", async () => {
+		const scopeFile = join(worktree, "scope.json");
+		await writeFile(
+			scopeFile,
+			JSON.stringify({ description: "from file", target: "https://t.htb", flagCount: 4 }),
+			"utf8",
+		);
+
+		const io = scriptedIo(["", "", "yes"]);
+		const result = await runIntake(io, baseOptions({ scopeFile, flagCount: 2 }));
+		expect(result.outcome).toBe("run");
+		expect(result.scope?.flagCount).toBe(2);
+
+		const io2 = scriptedIo(["", "", "yes"]);
+		const result2 = await runIntake(io2, baseOptions({ scopeFile, random: () => "ef01" }));
+		expect(result2.scope?.flagCount).toBe(4);
+		// the confirm summary shows the slot count
+		expect(io2.output).toContain("flag slots:  4");
+	});
 });
 
 describe("generateRunID", () => {

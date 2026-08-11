@@ -29,7 +29,7 @@
 import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { safeArtifactPath } from "./tree/paths.ts";
-import { type Budgets, DEFAULT_BUDGETS, type Forest, type PendingFlag, type RejectedFlag, type SeedProposal, type Tree } from "./tree/types.ts";
+import { type Budgets, DEFAULT_BUDGETS, type FlagSlot, type Forest, type PendingFlag, type RejectedFlag, type SeedProposal, type Tree } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
 // On-disk shapes
@@ -50,6 +50,8 @@ export interface ForestManifest {
 	/** §14.9/F12: the operator flag queue survives restarts with the manifest. */
 	readonly pendingFlags?: readonly PendingFlag[];
 	readonly rejectedFlags?: readonly RejectedFlag[];
+	/** F13 multi-slot mode: operator-confirmed flag slots (flag1..flagN). */
+	readonly flagSlots?: readonly FlagSlot[];
 }
 
 /** A handle on `<worktree>/.ctf/<runID>/`. */
@@ -279,6 +281,7 @@ export class BlackboardStore {
 				...(manifest.leftoverSeeds !== undefined ? { leftoverSeeds: manifest.leftoverSeeds } : {}),
 				...(manifest.pendingFlags !== undefined ? { pendingFlags: manifest.pendingFlags } : {}),
 				...(manifest.rejectedFlags !== undefined ? { rejectedFlags: manifest.rejectedFlags } : {}),
+				...(manifest.flagSlots !== undefined ? { flagSlots: manifest.flagSlots } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
 			return forest;
@@ -293,6 +296,7 @@ export class BlackboardStore {
 				...(forest.leftoverSeeds !== undefined ? { leftoverSeeds: forest.leftoverSeeds } : {}),
 				...(forest.pendingFlags !== undefined ? { pendingFlags: forest.pendingFlags } : {}),
 				...(forest.rejectedFlags !== undefined ? { rejectedFlags: forest.rejectedFlags } : {}),
+				...(forest.flagSlots !== undefined ? { flagSlots: forest.flagSlots } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};
 			await writeJsonAtomic(this.forestPath, manifest);

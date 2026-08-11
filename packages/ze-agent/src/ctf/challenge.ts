@@ -1,4 +1,4 @@
-export const CHALLENGE_CATEGORIES = ["web", "pwn", "re", "crypto", "misc"] as const;
+export const CHALLENGE_CATEGORIES = ["web", "pwn", "re", "crypto", "misc", "pentest"] as const;
 
 export type ChallengeCategory = (typeof CHALLENGE_CATEGORIES)[number];
 

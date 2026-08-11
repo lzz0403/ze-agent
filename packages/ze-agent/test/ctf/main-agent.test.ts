@@ -222,6 +222,42 @@ describe("forestDigest (§7)", () => {
 		expect(digest).toContain("t1/a0 — ARCHIVED");
 		expect(digest).not.toContain("STALLED");
 	});
+
+	it("renders per-tree slot occupancy and the claimed attack surface (F14)", () => {
+		const forest: Forest = {
+			...makeForestFixture(),
+			flagSlots: [
+				{
+					slot: "flag1",
+					flag: "flag{a}",
+					tree: "t1/a0",
+					recordId: "t1/r9",
+					target: "https://target.htb",
+					port: "8080",
+					service: "http",
+					vuln: "sqli",
+					at: 2500,
+				},
+			],
+			pendingFlags: [
+				{
+					recordId: "t1/r10",
+					tree: "t1/a0",
+					candidateFlag: "flag{b}",
+					command: "curl proof",
+					slot: "flag2",
+					target: "10.0.0.2",
+					at: 2600,
+				},
+			],
+		};
+		const digest = forestDigest(forest, 3000 + 121 * 1000, 120, 2);
+		expect(digest).toContain("t1/a0: flag1: \"flag{a}\"; flag2: open");
+		expect(digest).toContain("claimed attack surface");
+		expect(digest).toContain('claimed: https://target.htb:8080 http sqli — flag "flag{a}" by t1/a0');
+		// missing context segments are omitted, not rendered as holes
+		expect(digest).toContain('claimed: 10.0.0.2 — pending "flag{b}" by t1/a0');
+	});
 });
 
 // ---------------------------------------------------------------------------

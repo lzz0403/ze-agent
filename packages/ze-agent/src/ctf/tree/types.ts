@@ -92,6 +92,12 @@ export interface FlagPayload {
 	readonly command: string; // the executed command
 	readonly candidateFlag: string;
 	readonly observation?: string; // nested flag evidence; must agree with candidateFlag
+	/** F13 multi-slot mode: the flag1..flagN slot this candidate claims. */
+	readonly slot?: string;
+	/** F14 soft context (never gate-checked): where/how the flag was earned. */
+	readonly port?: string;
+	readonly service?: string;
+	readonly vuln?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +159,13 @@ export interface PendingFlag {
 	readonly tree: string; // root agent ID of the tree carrying the record
 	readonly candidateFlag: string;
 	readonly command: string; // the claimed proof command, for the operator's re-check
+	/** F13 multi-slot mode: the flag1..flagN slot the candidate declares (if any). */
+	readonly slot?: string;
+	/** F14 soft context for the operator and the digest's claimed-surface list. */
+	readonly target?: string;
+	readonly port?: string;
+	readonly service?: string;
+	readonly vuln?: string;
 	readonly at: number;
 }
 
@@ -161,6 +174,26 @@ export interface RejectedFlag {
 	readonly recordId: string;
 	readonly candidateFlag: string;
 	readonly reason: string;
+	readonly at: number;
+}
+
+/**
+ * F13/F14 multi-slot mode: one operator-CONFIRMED slot. Slots live in a
+ * PER-TREE namespace (F14 方案 A): uniqueness is (tree, slot) — every tree
+ * fills its own flag1..flagN, one confirmation fills one slot in the
+ * candidate's tree and the run keeps going; only every tree complete (and
+ * the operator queue drained) halts the run.
+ */
+export interface FlagSlot {
+	readonly slot: string; // flag1..flagN within the tree's namespace
+	readonly flag: string;
+	readonly tree: string; // root agent ID of the tree that submitted the flag
+	readonly recordId: string; // the blackboard flag record that was confirmed
+	/** F14 soft context carried over from the candidate (for the digest/UI). */
+	readonly target?: string;
+	readonly port?: string;
+	readonly service?: string;
+	readonly vuln?: string;
 	readonly at: number;
 }
 
@@ -179,6 +212,8 @@ export interface Forest {
 	readonly pendingFlags?: readonly PendingFlag[];
 	/** §14.9/F12: operator-rejected candidates (rejection sticks to the string). */
 	readonly rejectedFlags?: readonly RejectedFlag[];
+	/** F13/F14 multi-slot mode: operator-confirmed flag slots (per-tree flag1..flagN). */
+	readonly flagSlots?: readonly FlagSlot[];
 }
 
 // ---------------------------------------------------------------------------

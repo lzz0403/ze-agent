@@ -364,13 +364,46 @@ function ageSec(now: number, ts: number): string {
 }
 
 /**
+ * F14: one "claimed attack surface" line — `claimed: <host>:<port> <service>
+ * <vuln> — <flag|pending> by <tree>`; missing context segments are omitted,
+ * and with no context at all the line reduces to the state and the tree.
+ */
+function claimedLine(
+	entry: { readonly tree: string; readonly target?: string; readonly port?: string; readonly service?: string; readonly vuln?: string },
+	flag: string,
+	state: "flag" | "pending",
+): string {
+	const where = [entry.target ?? "", entry.port !== undefined ? `:${entry.port}` : ""].join("");
+	const context = [where !== "" ? where : undefined, entry.service, entry.vuln]
+		.filter((part) => part !== undefined)
+		.join(" ");
+	return `claimed: ${context !== "" ? `${context} ` : ""}— ${state} "${flag}" by ${entry.tree}`;
+}
+
+/**
+ * F14: the forest's claimed attack surface — one line per confirmed slot and
+ * per pending candidate, in the `claimed:` format. Shared by the patrol
+ * digest, the tree-agent turn prompts, and the Scout turn so every role
+ * steers away from ground that is already earned (or awaiting the operator).
+ */
+export function claimedSurfaceLines(forest: Forest): string[] {
+	const lines: string[] = [];
+	for (const entry of forest.flagSlots ?? []) lines.push(claimedLine(entry, entry.flag, "flag"));
+	for (const entry of forest.pendingFlags ?? []) lines.push(claimedLine(entry, entry.candidateFlag, "pending"));
+	return lines;
+}
+
+/**
  * Render the compact forest digest the main agent decides over (§7): counts,
  * newest activity, dead-idea digest, budget usage, stalled trees with their
  * suggested wake targets, blocked (failed) agents highlighted, untried ideas,
  * the leftover seeds with their planting indices, and the §14.9/F12 operator
- * flag queue (pending/rejected candidates, informational only).
+ * flag queue (pending/rejected candidates, informational only). F13/F14: in
+ * multi-slot mode (flagCount > 1) the PER-TREE flag1..flagN slot occupancy
+ * leads, followed by the claimed attack surface (confirmed + pending flags
+ * with their soft context) so decisions steer away from earned ground.
  */
-export function forestDigest(forest: Forest, now: number, windowSec: number): string {
+export function forestDigest(forest: Forest, now: number, windowSec: number, flagCount = 1): string {
 	const lines: string[] = ["## Forest digest"];
 	const trees = Object.values(forest.trees);
 	const agentCount = trees.reduce((sum, tree) => sum + Object.keys(tree.agents).length, 0);
@@ -378,6 +411,33 @@ export function forestDigest(forest: Forest, now: number, windowSec: number): st
 		`budgets: trees ${trees.length}/${forest.budgets.maxTrees}, agents ${agentCount}/${forest.budgets.maxTotalNodes}` +
 			(forest.flag !== undefined ? `, flag: ${forest.flag}` : ""),
 	);
+
+	// F13/F14 multi-slot mode: per-tree slot occupancy — every tree fills its
+	// own flag1..flagN; the run ends when every tree is complete.
+	if (flagCount > 1) {
+		lines.push("flag slots (per-tree namespaces — the run ends when every tree's slots are operator-confirmed):");
+		for (const tree of trees) {
+			const filled = new Map(
+				(forest.flagSlots ?? []).filter((entry) => entry.tree === tree.root).map((entry) => [entry.slot, entry]),
+			);
+			const parts: string[] = [];
+			for (let index = 1; index <= flagCount; index++) {
+				const slot = `flag${index}`;
+				const entry = filled.get(slot);
+				parts.push(entry === undefined ? `${slot}: open` : `${slot}: "${entry.flag}"`);
+			}
+			lines.push(`  ${tree.root}: ${parts.join("; ")}`);
+		}
+	}
+
+	// F14: claimed attack surface — confirmed slots and pending candidates
+	// with their soft context, so patrol decisions steer away from ground
+	// that is already earned (or about to be judged).
+	const claimed = claimedSurfaceLines(forest);
+	if (claimed.length > 0) {
+		lines.push("claimed attack surface (already earned or awaiting the operator — do not re-tread):");
+		for (const line of claimed) lines.push(`  ${line}`);
+	}
 
 	const leftovers = forest.leftoverSeeds ?? [];
 	if (leftovers.length > 0) {
@@ -397,7 +457,9 @@ export function forestDigest(forest: Forest, now: number, windowSec: number): st
 	if (pendingFlags.length > 0 || rejectedFlags.length > 0) {
 		lines.push("flag candidates (operator queue — the human operator accepts or rejects; never finish while pending):");
 		for (const entry of pendingFlags) {
-			lines.push(`  PENDING ${entry.recordId} [${entry.tree}]: "${entry.candidateFlag}" — proof command: ${entry.command}`);
+			lines.push(
+				`  PENDING ${entry.recordId} [${entry.tree}]${entry.slot !== undefined ? ` (slot ${entry.slot})` : ""}: "${entry.candidateFlag}" — proof command: ${entry.command}`,
+			);
 		}
 		for (const entry of rejectedFlags) {
 			lines.push(`  REJECTED "${entry.candidateFlag}" (${entry.recordId}) — ${entry.reason}; the string stays rejected`);
@@ -620,7 +682,7 @@ export class MainAgent {
 	 * (mainReconCommandTimeoutSec). Resolves with the submit_seeds details,
 	 * or undefined when the pass ended without a submission.
 	 */
-	private async runScout(handle: MainHandle, direction?: string): Promise<unknown | undefined> {
+	private async runScout(handle: MainHandle, options: { direction?: string; claimed?: readonly string[] }): Promise<unknown | undefined> {
 		const { budgets } = this.deps;
 		await this.enterPhase(
 			handle,
@@ -629,7 +691,7 @@ export class MainAgent {
 		);
 		return this.turn(
 			handle,
-			renderSeedScoutTurn(this.deps.scope, budgets, direction !== undefined ? { direction } : {}),
+			renderSeedScoutTurn(this.deps.scope, budgets, options),
 			"submit_seeds",
 			budgets.mainReconTimeoutSec,
 		);
@@ -665,10 +727,12 @@ export class MainAgent {
 	 * persistent session, with Router as the fallback. Returns the validated
 	 * proposals, or undefined when the attempt itself failed.
 	 */
-	async generateSeeds(options: { strict?: boolean; direction?: string } = {}): Promise<NormalizedSeeds | undefined> {
+	async generateSeeds(
+		options: { strict?: boolean; direction?: string; claimed?: readonly string[] } = {},
+	): Promise<NormalizedSeeds | undefined> {
 		const handle = await this.harness();
 		if (options.direction !== undefined || options.strict !== true) {
-			const scouted = await this.runScout(handle, options.direction);
+			const scouted = await this.runScout(handle, options);
 			if (scouted !== undefined) return normalizeSeeds(scouted);
 		}
 		const routed = await this.runRouter(handle, options);
