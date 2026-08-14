@@ -31,6 +31,18 @@ describe("global structured facts and asset graph", () => {
 		expect(
 			validateRecord(tree, fact("t1/r12", { factType: "service", subject: "svc:web", service: "http" })),
 		).toContain("asset");
+		expect(
+			validateRecord(
+				tree,
+				fact("t1/r13", {
+					factType: "asset",
+					subject: "asset:10.0.0.5",
+					address: "10.0.0.5",
+					assetType: "host",
+					reasoning: "must not cross trees",
+				}),
+			),
+		).toContain("unsupported fields");
 	});
 
 	it("promotes only merged facts and shares them without tree reasoning", () => {

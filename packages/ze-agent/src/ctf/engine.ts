@@ -131,6 +131,7 @@ export class Engine {
 	private halted = false;
 	private paused = false;
 	private finished = false;
+	private endReason?: RunEnd;
 	private applyChain: Promise<unknown> = Promise.resolve();
 	private quiescenceWaiters: (() => void)[] = [];
 	private pokeWaiter: (() => void) | undefined;
@@ -156,6 +157,7 @@ export class Engine {
 	}
 
 	async enterTerminalPhase(reason = "forest execution ended"): Promise<void> {
+		if (this.forest.campaign?.phase === "aborted") return;
 		await this.setCampaignPhase("terminal", reason);
 	}
 
@@ -398,11 +400,12 @@ export class Engine {
 				await this.patrolSleep(tickDelayMs, signal);
 			}
 			end =
-				this.forest.flag !== undefined || this.allTreesSlotsComplete()
+				this.endReason ??
+				(this.forest.flag !== undefined || this.allTreesSlotsComplete()
 					? "flag"
 					: signal?.aborted
 						? "aborted"
-						: "finished";
+						: "finished");
 			return { ...this.result(), end };
 		} finally {
 			await this.markFinished(); // every end — flag, finished, aborted, no-seeds
@@ -478,9 +481,10 @@ export class Engine {
 		});
 		if (this.halted || this.forest.flag !== undefined) return;
 		if (Object.keys(this.forest.trees).length === 0) return;
-		const wall = detectHardWall(this.forest, this.now());
-		const knownWall = wall && (this.forest.hardWalls ?? []).find((entry) => entry.signature === wall.signature);
-		if (wall !== undefined && knownWall === undefined) {
+		if ((this.forest.hardWalls ?? []).some((entry) => entry.status === "active")) return;
+		const knownWallSignatures = new Set((this.forest.hardWalls ?? []).map((entry) => entry.signature));
+		const wall = detectHardWall(this.forest, this.now(), knownWallSignatures);
+		if (wall !== undefined) {
 			await this.apply(async () => {
 				this.paused = true;
 				this.forest = {
@@ -505,7 +509,6 @@ export class Engine {
 			}
 			return;
 		}
-		if ((this.forest.hardWalls ?? []).some((entry) => entry.status === "active")) return;
 
 		const digest = forestDigest(this.forest, this.now(), this.budgets.patrolIntervalSec, this.flagCount());
 		const parsed = await mainAgent.patrolDecision(digest);
@@ -572,7 +575,11 @@ export class Engine {
 				}
 				const root = await this.plantSeed(seed);
 				if (root === undefined) {
-					this.emit("plant", `leftover [${plant.index}] "${seed.title}" refused (live-tree budget or duplicate)`);
+					await this.removeLeftoverSeed(plant.index);
+					this.emit(
+						"plant",
+						`leftover [${plant.index}] "${seed.title}" discarded after permanent admission refusal (node budget or duplicate)`,
+					);
 					continue;
 				}
 				await this.removeLeftoverSeed(plant.index);
@@ -706,8 +713,9 @@ export class Engine {
 		if (direction === "") return { ok: false, error: "direction must be non-empty" };
 		if (tree !== undefined && this.forest.trees[tree] === undefined)
 			return { ok: false, error: `unknown tree "${tree}"` };
-		const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
+		let id = "";
 		await this.apply(async () => {
+			id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
 			this.forest = {
 				...this.forest,
 				directions: [
@@ -758,6 +766,7 @@ export class Engine {
 			await this.deps.store.saveForest(this.forest);
 		});
 		if (action === "abort") {
+			this.endReason = "aborted";
 			this.finished = true;
 			this.emit("finish", `operator aborted at hard wall ${active.signature}`);
 		} else {

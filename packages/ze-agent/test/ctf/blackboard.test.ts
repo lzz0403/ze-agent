@@ -112,6 +112,29 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		expect(loaded.sessions?.[0].sessionType).toBe("ssh");
 	});
 
+	it("migrates legacy verified flag records to candidate on load", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-legacy-flag");
+		const tree = makeTree();
+		const legacy: Tree = {
+			...tree,
+			records: {
+				...tree.records,
+				"t1/r4": {
+					id: "t1/r4",
+					tree: tree.root,
+					lineage: [tree.root],
+					author: tree.root,
+					kind: "flag",
+					ts: 1,
+					refs: ["t1/r2"],
+					payload: { status: "verified", source: "remote", candidateFlag: "flag{legacy}" },
+				},
+			},
+		};
+		await store.saveTree(legacy);
+		expect((await store.loadTree(tree.root))?.records["t1/r4"].payload.status).toBe("candidate");
+	});
+
 	it("rejects runIDs that would escape or nest (§17)", async () => {
 		for (const bad of ["../escape", "a/b", "..", ".", "has space", ""]) {
 			await expect(BlackboardStore.createRun(worktree, bad)).rejects.toThrow();

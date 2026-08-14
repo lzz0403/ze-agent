@@ -1488,10 +1488,10 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
     in a container (§17).
 25. **Hard-wall escalation.** A pure function over the forest (same family
     as `stalledTrees`) computes the wall signature: all live trees' newest
-    verified observations share one environmental blocker class —
-    `unreachable` (connect/TLS failures on baseline probes), `uniform-error`
+    independently evidenced facts share one environmental blocker class —
+    `target-unreachable` (connect/TLS failures on baseline probes), `uniform-error`
     (byte-identical or size-identical 5xx across ≥ N distinct paths and
-    methods), or `upstream-intercept` (WAF/IDC pages on Host variations).
+    methods), or `global-waf` (WAF/IDC pages on Host variations).
     When the signal trips, the engine pauses the scheduler (in-flight turns
     finish; nothing new is dispatched) and asks the user via the run's
     `askUser` channel: `continue` (snooze this signature for the run),
@@ -1842,7 +1842,7 @@ now", and the operator had no channel to feed context mid-run other than
 reviving dead records.
 
 Scope: (a) the §14.25 hard-wall detector — a pure forest-level function
-that trips on `unreachable` / `uniform-error` / `upstream-intercept`
+that trips on `target-unreachable` / `uniform-error` / `global-waf`
 signatures and escalates through `askUser` (continue / steer / abort),
 once per signature per run; (b) §14.26 free-text steering — non-command
 console and web-console input becomes a steering submission instead of an
@@ -2700,10 +2700,10 @@ are the two live-run autopsies (§16 F8): a dead-end target must surface to
 the operator early, and the operator must be able to feed context mid-run
 without reviving records by hand.
 
-1. `src/ctf/tree/wall.ts` (new) — `hardWallSignal(forest) -> WallSignature
-   | undefined`, a pure function next to `stalledTrees`: per class
-   (`unreachable`, `uniform-error`, `upstream-intercept`), require that
-   every live tree's newest verified observations match the class, with
+1. `src/ctf/hard-wall.ts` — `detectHardWall(forest) -> HardWallState |
+   undefined`, a pure function next to `stalledTrees`: per class
+   (`target-unreachable`, `uniform-error`, `global-waf`), require that
+   every live tree independently attests the same confirmed structured fact, with
    `uniform-error` additionally requiring ≥ N (default 6) distinct
    path/method probes with identical status+size. No LLM anywhere in this
    file.

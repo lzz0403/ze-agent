@@ -274,6 +274,72 @@ describe("patrol: planting, archiving, finish (§3.1, §5.4, §14.11)", () => {
 		expect(kinds.indexOf("archive")).toBeLessThan(kinds.indexOf("plant"));
 		expect(kinds.indexOf("plant")).toBeLessThan(kinds.lastIndexOf("finish"));
 	});
+
+	it("discards a permanently refused leftover before deterministic finish", async () => {
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed A", 9], ["seed B", 8]), "submit_seeds"),
+					...Array.from({ length: 50 }, () => submit({}, "patrol_decision")),
+				],
+				"t1/a0": [exhausted],
+			},
+			{ maxTrees: 1, maxTotalNodes: 1 },
+		);
+		const result = await rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		expect(result.end).toBe("finished");
+		expect(rig.engine.state.leftoverSeeds).toEqual([]);
+		expect(rig.events.some((event) => event.type === "plant" && event.message.includes("discarded"))).toBe(true);
+	});
+});
+
+describe("hard-wall termination", () => {
+	it("preserves operator abort as the run end and campaign phase", async () => {
+		const wallRoot = (seed: string): ScriptStep =>
+			submit({
+				action: "decomposed",
+				observations: [{ summary: "every route returned the same 500 response", source: "remote" }],
+				ideas: [{ title: "confirm campaign blocker", prompt: "publish the blocker", parentStep: seed }],
+			});
+		const wallFact = (tree: string): ScriptStep =>
+			submit({
+				action: "executed",
+				facts: [
+					{
+						factType: "finding",
+						subject: "environmental blocker",
+						asset: "target.htb",
+						title: "uniform 500 response",
+						category: "uniform-error",
+						status: "confirmed",
+						evidence: [`${tree}/r2`],
+					},
+				],
+			});
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed A", 9], ["seed B", 8]), "submit_seeds"),
+					...Array.from({ length: 50 }, () => submit({}, "patrol_decision")),
+				],
+				"t1/a0": [wallRoot("seed A")],
+				"t1/a1": [wallFact("t1")],
+				"t2/a0": [wallRoot("seed B")],
+				"t2/a1": [wallFact("t2")],
+			},
+			{ maxTrees: 2 },
+		);
+		const result = await rig.engine.runForest({
+			mainAgent: rig.mainAgent,
+			signal: rig.ctl.signal,
+			tickDelayMs: 15,
+			askUser: async () => "abort",
+		});
+		expect(result.end).toBe("aborted");
+		expect(rig.engine.state.campaign?.phase).toBe("aborted");
+		await rig.engine.enterTerminalPhase();
+		expect(rig.engine.state.campaign?.phase).toBe("aborted");
+	});
 });
 
 // ---------------------------------------------------------------------------

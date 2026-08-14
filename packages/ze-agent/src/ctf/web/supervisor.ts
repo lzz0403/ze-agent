@@ -449,6 +449,12 @@ export class RunManager implements SupervisorApi {
 		if (managed === undefined) return { ok: false, error: "run is not active" };
 		const text = line.trim();
 		if (text === "") return { ok: false, error: "empty line" };
+		if (managed.pendingQuestion !== undefined) {
+			const waiter = managed.waiters.shift();
+			if (waiter !== undefined) waiter(text);
+			else managed.lines.push(text);
+			return { ok: true };
+		}
 		// `wake <agent>` and `kill <agent>` go straight to the engine (the
 		// console input layer only understands revive/quit); the registry entry
 		// appears once the run's engine stack is up.
@@ -491,6 +497,19 @@ export class RunManager implements SupervisorApi {
 				"wake",
 				result.ok
 					? `operator steering applied: ${steer[2]}`
+					: `operator steering rejected: ${result.error ?? "unknown"}`,
+			);
+			return result;
+		}
+		if (!/^(?:revive|flag|wake|kill|quit|exit|abort|q)(?:\s|$)/i.test(text)) {
+			const active = this.plane?.getRun(runID);
+			if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
+			const result = await active.engine.steer(text);
+			this.publish(
+				runID,
+				"wake",
+				result.ok
+					? `operator steering applied: ${text}`
 					: `operator steering rejected: ${result.error ?? "unknown"}`,
 			);
 			return result;

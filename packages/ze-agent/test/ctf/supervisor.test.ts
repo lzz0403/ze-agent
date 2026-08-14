@@ -516,7 +516,7 @@ describe("supervisor launches (§13.9)", () => {
 			});
 
 			const answer = await post(plane, `/api/runs/${runID}/console/input`, {
-				line: "probe the backup-file surface",
+				line: "steer probe the backup-file surface",
 			});
 			expect(((await answer.json()) as { ok: boolean }).ok).toBe(true);
 

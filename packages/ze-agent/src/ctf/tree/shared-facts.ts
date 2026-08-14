@@ -1,11 +1,44 @@
 import { normalizeIdeaKey } from "./fingerprint.ts";
-import type { BlackboardRecord, Forest, SharedFactPayload, Tree } from "./types.ts";
+import type { BlackboardRecord, Forest, SharedFact, SharedFactPayload, SharedFactSource, Tree } from "./types.ts";
+
+export const SHARED_FACT_PAYLOAD_FIELDS = [
+	"factType",
+	"subject",
+	"asset",
+	"address",
+	"assetType",
+	"port",
+	"protocol",
+	"service",
+	"version",
+	"title",
+	"category",
+	"status",
+	"severity",
+	"level",
+	"method",
+	"from",
+	"to",
+	"relation",
+	"principal",
+	"secretType",
+	"secretRef",
+	"credentialStatus",
+	"sessionType",
+	"endpoint",
+	"credentialId",
+	"sessionStatus",
+] as const;
+
+const SHARED_FACT_PAYLOAD_FIELD_SET = new Set<string>(SHARED_FACT_PAYLOAD_FIELDS);
 
 function text(value: unknown): value is string {
 	return typeof value === "string" && value.trim() !== "";
 }
 
 export function sharedFactProblem(payload: Record<string, unknown>, refs: readonly string[]): string | undefined {
+	const unsupported = Object.keys(payload).filter((key) => !SHARED_FACT_PAYLOAD_FIELD_SET.has(key));
+	if (unsupported.length > 0) return `structured fact contains unsupported fields: ${unsupported.sort().join(", ")}`;
 	if (
 		!text(payload.factType) ||
 		!["asset", "service", "finding", "access", "route", "credential", "session"].includes(payload.factType)
@@ -95,13 +128,35 @@ export function sharedFactKey(payload: SharedFactPayload): string {
 	return normalizeIdeaKey(JSON.stringify(payload, Object.keys(payload).sort()));
 }
 
+export function sharedFactSources(fact: SharedFact): readonly SharedFactSource[] {
+	return (
+		fact.sources ?? [
+			{
+				tree: fact.tree,
+				recordId: fact.recordId,
+				lineage: fact.lineage,
+				ts: fact.ts,
+				...(fact.refs !== undefined ? { refs: fact.refs } : {}),
+			},
+		]
+	);
+}
+
 export function promoteSharedFacts(forest: Forest, tree: Tree, records: readonly BlackboardRecord[]): Forest {
 	const existing = new Map((forest.sharedFacts ?? []).map((fact) => [fact.key, fact]));
 	for (const record of records) {
 		if (record.kind !== "fact" || tree.records[record.id] === undefined) continue;
 		const payload = record.payload as unknown as SharedFactPayload;
 		const key = sharedFactKey(payload);
-		if (!existing.has(key))
+		const source: SharedFactSource = {
+			tree: tree.root,
+			recordId: record.id,
+			lineage: record.lineage,
+			ts: record.ts,
+			refs: record.refs,
+		};
+		const current = existing.get(key);
+		if (current === undefined) {
 			existing.set(key, {
 				key,
 				tree: tree.root,
@@ -110,7 +165,14 @@ export function promoteSharedFacts(forest: Forest, tree: Tree, records: readonly
 				ts: record.ts,
 				refs: record.refs,
 				payload,
+				sources: [source],
 			});
+			continue;
+		}
+		const sources = sharedFactSources(current);
+		if (!sources.some((entry) => entry.tree === source.tree && entry.recordId === source.recordId)) {
+			existing.set(key, { ...current, sources: [...sources, source].sort((a, b) => a.ts - b.ts) });
+		}
 	}
 	const sharedFacts = [...existing.values()].sort((a, b) => a.ts - b.ts);
 	const credentials = sharedFacts

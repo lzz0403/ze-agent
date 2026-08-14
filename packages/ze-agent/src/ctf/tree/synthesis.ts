@@ -16,7 +16,6 @@ export function synthesisEvidence(tree: Tree, agentID: string): BlackboardRecord
 			(record) =>
 				subtree.has(record.author) &&
 				(record.kind === "observation" ||
-					record.kind === "tool-evidence" ||
 					record.kind === "exhaustion" ||
 					(record.kind === "claim" &&
 						["supported", "verified", "refuted"].includes(String(record.payload.status)))),

@@ -100,10 +100,12 @@ terminal `writeup.md` below `.ctf/<runID>/`.
 Pentest runs keep the recursive execution trees isolated: agents do not receive
 another tree's observations, claims, plans, or free-form reasoning. Cross-tree
 collaboration happens only through evidence-backed structured facts (`asset`,
-`service`, `finding`, `access`, `route`). The orchestrator promotes validated
-fact records into the run manifest, injects the bounded global fact registry
-into later turns, and projects the same registry as an asset attack graph. The
-web Graph page therefore shows two separate models: the asset graph for shared
+`service`, `finding`, `access`, `route`, `credential`, `session`). Unknown
+payload fields are rejected, so notes, plans, and reasoning cannot be smuggled
+through facts. Content-identical facts remain deduplicated while retaining each
+tree's independent evidence source. The orchestrator injects the bounded global
+fact registry into later turns and projects it as an asset attack graph. The web
+Graph page therefore shows two separate models: the asset graph for shared
 campaign knowledge and the forest graph for agent execution lineage.
 
 ## Pentest Container Boundary

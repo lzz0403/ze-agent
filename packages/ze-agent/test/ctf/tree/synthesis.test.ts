@@ -44,15 +44,49 @@ describe("cross-chain synthesis evidence", () => {
 			refs: [],
 			payload: { statement: "guess", status: "proposed" },
 		};
+		const toolEvidence: BlackboardRecord = {
+			id: "t1/r9",
+			tree: "t1/a0",
+			lineage: ["t1/a0", "t1/a1", "t1/a3"],
+			author: "t1/a3",
+			kind: "tool-evidence",
+			ts: 1004,
+			refs: [],
+			payload: { tool: "bash", outputPreview: "500", outputSha256: "abc", isError: false },
+		};
 		const tree = {
 			...base,
-			records: { ...base.records, "t1/r5": descendant, "t1/r6": sibling, "t1/r7": own, "t1/r8": proposed },
+			records: {
+				...base.records,
+				"t1/r5": descendant,
+				"t1/r6": sibling,
+				"t1/r7": own,
+				"t1/r8": proposed,
+				"t1/r9": toolEvidence,
+			},
 		};
 
 		expect(agentSubtreeIDs(tree, "t1/a1")).toEqual(new Set(["t1/a1", "t1/a3"]));
 		expect(synthesisEvidence(tree, "t1/a1").map((record) => record.id)).toEqual(["t1/r5"]);
 		expect(synthesisViable(tree, "t1/r2")).toBe(true);
 		expect(synthesisViable(makeTree(), "t1/r2")).toBe(false);
+	});
+
+	it("does not treat automatically captured tool output as a viable synthesis barrier", () => {
+		const base = treeWithGrandchild();
+		const toolEvidence: BlackboardRecord = {
+			id: "t1/r5",
+			tree: "t1/a0",
+			lineage: ["t1/a0", "t1/a1", "t1/a3"],
+			author: "t1/a3",
+			kind: "tool-evidence",
+			ts: 1000,
+			refs: [],
+			payload: { tool: "bash", outputPreview: "failed", outputSha256: "abc", isError: true },
+		};
+		const tree = { ...base, records: { ...base.records, [toolEvidence.id]: toolEvidence } };
+		expect(synthesisEvidence(tree, "t1/a1")).toEqual([]);
+		expect(synthesisViable(tree, "t1/r2")).toBe(false);
 	});
 
 	it("accepts cited descendant evidence and rejects sibling evidence", () => {

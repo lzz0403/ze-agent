@@ -82,6 +82,7 @@ export function parseKillCommand(line: string): string | "invalid" | undefined {
 /** The revival entry the input layer dispatches to (satisfied by Engine). */
 export interface ReviveTarget {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+	steer(text: string, tree?: string): Promise<{ ok: boolean; error?: string; directionId?: string }>;
 	/** F15: operator shutdown — kill one agent and its whole descendant subtree. */
 	killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }>;
 	/** §14.9/F12 operator queue entries (same implementations as the web API). */
@@ -343,10 +344,13 @@ export class InteractiveConsole {
 					this.ctl.abort();
 					return;
 				}
+				const explicitSteer = /^steer(?:\s+(t\d+\/a0))?\s+(.+)$/i.exec(line.trim());
+				const direction = explicitSteer?.[2] ?? line.trim();
+				const result = await this.engine.steer(direction, explicitSteer?.[1]);
 				this.print(
-					'unrecognized input. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
-						'(naming an open slot is required when the declared one is taken), "flag reject <recordID> [reason]", "kill <agentID>", "quit". ' +
-						"Tree agents take no direct prompts.",
+					result.ok
+						? `steering applied as ${result.directionId ?? "a new direction"}: ${direction}`
+						: `steering rejected: ${result.error ?? "unknown error"}`,
 				);
 			}
 		} finally {
@@ -630,7 +634,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	const startedAt = engine.state.startedAt ?? Date.now();
 	print(`run started: ${new Date(startedAt).toLocaleString()}`);
 	print(
-		'the forest is running. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
+		'the forest is running. Enter free text to steer globally, or "steer [tN/a0] <direction>". Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
 			'(declared slot taken? name an open one), "flag reject <recordID> [reason]", "kill <agentID>", "quit". Ctrl+C aborts.',
 	);
 	const consoleDone = inputConsole.run();

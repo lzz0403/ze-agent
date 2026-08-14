@@ -12,7 +12,7 @@ import { sectionTitle } from "../../components/kit.js";
 import { toast } from "../../components/toast.js";
 
 const INPUT_HINT =
-	'revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit —— 与 CLI 行语义一致；若有挂起问题，该行将作为回答。';
+	'直接输入自由文本可全局引导；steer [tN/a0] <方向> 可定向树 · revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit —— 若有挂起问题，该行优先作为回答。';
 
 export async function mount(el, ctx) {
 	const { runID, stream } = ctx;
@@ -25,7 +25,7 @@ export async function mount(el, ctx) {
 	// --- persistent form regions (never re-created after mount) ------------
 	const input = h("input", {
 		name: "line",
-		placeholder: "revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit",
+		placeholder: "输入方向，或 steer t1/a0 <方向> · revive/wake/kill/flag/quit",
 		autocomplete: "off",
 		required: true,
 	});

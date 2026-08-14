@@ -151,6 +151,14 @@ export interface SharedFactPayload {
 	readonly sessionStatus?: "active" | "expired" | "closed";
 }
 
+export interface SharedFactSource {
+	readonly tree: string;
+	readonly recordId: string;
+	readonly lineage: Lineage;
+	readonly ts: number;
+	readonly refs?: readonly string[];
+}
+
 export interface SharedFact {
 	readonly key: string;
 	readonly tree: string;
@@ -159,6 +167,8 @@ export interface SharedFact {
 	readonly ts: number;
 	readonly refs?: readonly string[];
 	readonly payload: SharedFactPayload;
+	/** Independent tree attestations for this content-deduplicated fact. */
+	readonly sources?: readonly SharedFactSource[];
 }
 
 export interface AssetGraphNode {

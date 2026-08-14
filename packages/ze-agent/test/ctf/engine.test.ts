@@ -279,6 +279,22 @@ describe("live operator steering", () => {
 		expect(await engine.steer("   ")).toMatchObject({ ok: false });
 		expect(await engine.steer("pivot", "t9/a0")).toMatchObject({ ok: false });
 	});
+
+	it("allocates unique direction IDs under concurrent steering", async () => {
+		const { engine } = await makeEngine({
+			"t1/a0": [
+				submit({ action: "executed", observations: [{ summary: "initial", source: "remote" }] }),
+				submit({ action: "executed", observations: [{ summary: "first steer", source: "remote" }] }),
+				submit({ action: "executed", observations: [{ summary: "second steer", source: "remote" }] }),
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		const results = await Promise.all([engine.steer("first direction"), engine.steer("second direction")]);
+		expect(results.map((result) => result.directionId).sort()).toEqual(["direction-1", "direction-2"]);
+		expect(engine.state.directions?.map((direction) => direction.id)).toEqual(["direction-1", "direction-2"]);
+		await engine.runUntilQuiescent();
+	});
 });
 
 describe("operator shutdown (F15)", () => {

@@ -14,6 +14,7 @@
 
 import { categoryProtocol } from "./category-protocol.ts";
 import type { ConfirmedScope } from "./intake.ts";
+import { sharedFactSources } from "./tree/shared-facts.ts";
 import type { IdeaPayload, Projection, TreeAgent } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -128,7 +129,8 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 - Report only what you actually observed: quote command and raw output.
 - An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
 - Publish cross-tree collaboration only through facts. A fact must use a fixed factType (asset/service/finding/access/route), a stable subject ID, and evidence record IDs already present in your projection. Never put hypotheses, plans, or free-form reasoning in facts.
-- Never claim success without matching evidence: remote for a targeted challenge, local command output for an offline challenge. Placeholder flags do not count.
+- When your own tree confirms an environment-level blocker, publish a finding fact with status "confirmed", a canonical asset, and exactly one blocker category: "target-unreachable" when every route your tree can test to the authorized target fails, "uniform-error" when your independent probes receive the same environment-level error, or "global-waf" when a WAF blocks every route your tree can test. The orchestrator escalates only after every live tree independently attests the same category and asset. Do not use these categories for a single payload or service-specific failure.
+- Never claim success without matching evidence from the category protocol's expected proof source below. Placeholder flags do not count.
 - Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
 - A submitted flag passes a deterministic gate and then waits for OPERATOR confirmation — the run keeps going; a rejected candidate bounces back to you with the operator's reason.${slotNote}
 - A tool or network failure is not a failure of the idea — say which.
@@ -200,7 +202,7 @@ ${renderSkillIndex(skills)}`;
 }
 
 export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string): string {
-	const source = scope.target === undefined ? "local" : "remote";
+	const source = categoryProtocol(scope).proofSource;
 	const verdict = source === "remote" ? "remote-verified" : "local-verified";
 	// F13: multi-slot runs additionally report one slotResults entry per slot.
 	const slotNote =
@@ -216,7 +218,7 @@ export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string): str
 - Re-run the flag record's proof command yourself (bash) and confirm your own fresh output contains the exact candidate flag verbatim. When the record cites artifacts (proof script, captured output), check they exist (read) and re-execute the script rather than trusting the capture.
 - verdict "${verdict}" ONLY when your own re-run reproduced output containing the candidate flag.
 - verdict "unresolved" in every other case — the proof artifacts are missing, the command cannot be run, or your re-run's output does not contain the candidate flag. Name exactly what is missing or what your re-run produced in reason.
-- A record that is merely self-consistent (status "verified", well-formed fields, quoted evidence) is NOT proof: never accept on record shape alone. No reproduction, no acceptance.
+- A record that is merely self-consistent (status "candidate", well-formed fields, quoted evidence) is NOT proof: never accept on record shape alone. No reproduction, no acceptance.
 - The ${source}-proof standard also requires: source "${source}"${source === "remote" ? ", the authorized target," : ""} a non-placeholder candidate, and the executed command. A mismatched source or a placeholder is "unresolved" with a concrete reason.
 End the turn with exactly one submit_verification call:
 - verdict: exactly "${verdict}" when your reproduction succeeded, otherwise "unresolved".
@@ -281,9 +283,12 @@ export function renderProjection(projection: Projection): string {
 	if (sharedFacts.length > 0) {
 		sections.push(
 			"### Global structured facts (cross-tree; evidence-backed facts only)",
-			...sharedFacts.map(
-				(fact) => `- ${fact.key} from ${fact.tree}/${fact.recordId}: ${JSON.stringify(fact.payload)}`,
-			),
+			...sharedFacts.map((fact) => {
+				const sources = sharedFactSources(fact)
+					.map((source) => `${source.tree}/${source.recordId}`)
+					.join(", ");
+				return `- ${fact.key} from ${sources}: ${JSON.stringify(fact.payload)}`;
+			}),
 		);
 	}
 
@@ -345,7 +350,10 @@ export function renderProjection(projection: Projection): string {
 				if (record.kind === "claim") {
 					return `- ${record.id} ${String(record.payload.status ?? "claim")} claim by ${record.author}: ${String(record.payload.statement ?? "")}`;
 				}
-				return `- ${record.id} exhaustion by ${record.author}: blockedAt=${String(record.payload.blockedAt ?? "")} | missing=${String(record.payload.missing ?? "")}`;
+				if (record.kind === "exhaustion") {
+					return `- ${record.id} exhaustion by ${record.author}: blockedAt=${String(record.payload.blockedAt ?? "")} | missing=${String(record.payload.missing ?? "")}`;
+				}
+				return `- ${record.id} ${record.kind} by ${record.author}: not eligible as standalone synthesis evidence`;
 			}),
 		);
 	}

@@ -38,6 +38,26 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 			}),
 		);
 	});
+
+	it("rejects structured facts that attempt to smuggle free-form fields", () => {
+		const raw = {
+			action: "executed",
+			facts: [
+				{
+					factType: "asset",
+					subject: "asset:target",
+					address: "10.0.0.5",
+					assetType: "host",
+					evidence: ["t1/r1"],
+					reasoning: "hidden chain of thought",
+				},
+			],
+		};
+		const result = normalizeTurnOutput(raw, ctx());
+		expect(result.records).toHaveLength(0);
+		expect(result.rejected[0]?.reason).toContain("reasoning");
+		expect(isSchemaValid(raw)).toBe(false);
+	});
 	it("rejects malformed entries without dropping valid ones", () => {
 		const result = normalizeTurnOutput(
 			{

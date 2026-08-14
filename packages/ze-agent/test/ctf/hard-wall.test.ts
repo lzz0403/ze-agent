@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { detectHardWall } from "../../src/ctf/hard-wall.ts";
-import type { Forest, SharedFact } from "../../src/ctf/tree/types.ts";
+import { promoteSharedFacts } from "../../src/ctf/tree/shared-facts.ts";
+import type { BlackboardRecord, Forest, SharedFact, Tree } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import { makeSecondTree, makeTree } from "./tree/helpers.ts";
 
@@ -14,6 +15,27 @@ function wallFact(tree: string, recordId: string, category: string, asset = "tar
 		refs: [`${tree.split("/")[0]}/r90`],
 		payload: { factType: "finding", subject: "environmental blocker", category, asset, status: "confirmed" },
 	};
+}
+
+function mergedWallTree(tree: Tree, recordId: string): { tree: Tree; record: BlackboardRecord } {
+	const record: BlackboardRecord = {
+		id: recordId,
+		tree: tree.root,
+		lineage: [tree.root],
+		author: tree.root,
+		kind: "fact",
+		ts: 1,
+		refs: [`${tree.root.split("/")[0]}/r1`],
+		payload: {
+			factType: "finding",
+			subject: "environmental blocker",
+			category: "uniform-error",
+			asset: "target.htb",
+			status: "confirmed",
+			title: "all routes return 500",
+		},
+	};
+	return { tree: { ...tree, records: { ...tree.records, [record.id]: record } }, record };
 }
 
 describe("deterministic hard-wall detection", () => {
@@ -59,5 +81,40 @@ describe("deterministic hard-wall detection", () => {
 				1,
 			),
 		).toBeUndefined();
+	});
+
+	it("preserves independent tree attestations after content deduplication", () => {
+		const first = mergedWallTree(makeTree(), "t1/r90");
+		const second = mergedWallTree(makeSecondTree(), "t2/r90");
+		let forest: Forest = {
+			runID: "run",
+			trees: { [first.tree.root]: first.tree, [second.tree.root]: second.tree },
+			budgets: DEFAULT_BUDGETS,
+		};
+		forest = promoteSharedFacts(forest, first.tree, [first.record]);
+		forest = promoteSharedFacts(forest, second.tree, [second.record]);
+		expect(forest.sharedFacts).toHaveLength(1);
+		expect(forest.sharedFacts?.[0].sources?.map((source) => source.tree)).toEqual(["t1/a0", "t2/a0"]);
+		expect(detectHardWall(forest, 5000)?.signature).toBe("uniform-error:target.htb");
+	});
+
+	it("skips handled signatures so later walls are not starved", () => {
+		const first = makeTree();
+		const second = makeSecondTree();
+		const forest: Forest = {
+			runID: "run",
+			trees: { [first.root]: first, [second.root]: second },
+			budgets: DEFAULT_BUDGETS,
+			sharedFacts: [
+				wallFact(first.root, "t1/r90", "global-waf", "a.target"),
+				wallFact(second.root, "t2/r90", "global-waf", "a.target"),
+				wallFact(first.root, "t1/r91", "target-unreachable", "b.target"),
+				wallFact(second.root, "t2/r91", "target-unreachable", "b.target"),
+			],
+		};
+		expect(detectHardWall(forest, 1)?.signature).toBe("global-waf:a.target");
+		expect(detectHardWall(forest, 2, new Set(["global-waf:a.target"]))?.signature).toBe(
+			"target-unreachable:b.target",
+		);
 	});
 });

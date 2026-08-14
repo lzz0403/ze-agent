@@ -107,6 +107,14 @@ function withLoadDefaults(tree: Tree): Tree {
 				{ ...agent, consecutiveFailures: agent.consecutiveFailures ?? 0 },
 			]),
 		),
+		records: Object.fromEntries(
+			Object.entries(tree.records).map(([recordID, record]) => [
+				recordID,
+				record.kind === "flag" && record.payload.status === "verified"
+					? { ...record, payload: { ...record.payload, status: "candidate" } }
+					: record,
+			]),
+		),
 	};
 }
 

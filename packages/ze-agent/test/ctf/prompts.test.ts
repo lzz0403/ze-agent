@@ -56,6 +56,11 @@ describe("treeAgentSystemPrompt (§13.5 layer 1)", () => {
 		expect(prompt).toContain("Plan-only turns");
 		expect(prompt).toContain("Out-of-scope targets");
 		expect(prompt).toContain("(no skills in the library)");
+		expect(prompt).toContain('"target-unreachable"');
+		expect(prompt).toContain('"uniform-error"');
+		expect(prompt).toContain('"global-waf"');
+		expect(prompt).toContain('status "confirmed"');
+		expect(prompt).toContain("every live tree independently attests");
 	});
 
 	it("pushes decompose-early and forbids exhausted+idea self-contradiction (F-autopsy guidance)", () => {
@@ -63,6 +68,21 @@ describe("treeAgentSystemPrompt (§13.5 layer 1)", () => {
 		expect(prompt).toContain("Decompose EARLY");
 		expect(prompt).toContain("Never file exhaustion in the same turn you propose ideas");
 		expect(prompt).toContain("Solo-grinding");
+	});
+});
+
+describe("verifySystemPrompt proof-source policy", () => {
+	it("uses the category protocol for analysis categories even when a target is present", () => {
+		const prompt = verifySystemPrompt({
+			category: "re",
+			description: "analyze the supplied binary",
+			target: "artifact.bin",
+			allowed: [],
+			constraints: [],
+		});
+		expect(prompt).toContain('verdict "local-verified"');
+		expect(prompt).toContain('source "local"');
+		expect(prompt).not.toContain('verdict "remote-verified"');
 	});
 });
 

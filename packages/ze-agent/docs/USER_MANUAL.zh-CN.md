@@ -241,6 +241,7 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 
 | 输入 | 效果 |
 | --- | --- |
+| 自由文本 / `steer [tN/a0] <方向>` | 自由文本作为全局引导；提供树根时只引导该执行树。若引擎有待答问题，该行始终优先作为回答。 |
 | `revive <recordID> <理由>` | 唯一复活通道:把死 idea 记录翻回 `alive`(绝不级联),并唤醒其属主。例:`revive t2/r7 编码绕过应该可行`。 |
 | `flag` | 列出 flag 确认队列:已确认的 flag、待确认候选(记录 ID、候选串、软上下文、证明命令)、已拒绝的串。多 flag run 会先按树列出 `flag1..flagN` 槽位占用(每棵树的已确认/空槽及上下文)。 |
 | `flag accept <recordID> [槽位]` | 确认一个待确认候选并填入其槽位:单 flag run 置位 flag、森林停摆、进入终局阶段;多 flag run 只填候选所在树的一槽、森林继续工作,直到全部树的槽位被确认(不带槽位的 accept 会被拒绝,并列出空槽——声明槽被占时必须指定一个空槽;与已拿下或已排队候选同值的串不会进入队列)。 |
@@ -330,14 +331,14 @@ ze-agent --serve
 
 ## 8. Web 界面逐页说明
 
-图谱页同时展示两种互不混淆的模型：资产攻击图由带证据引用的结构化事实生成，执行森林图保留 agent 的父子关系、状态与死亡回溯。树之间不会共享 observation、claim 或自由文本推理；只有 `asset`、`service`、`finding`、`access`、`route` 五类事实进入全局注册表。事实必须引用本树已有的 observation/claim 记录，因此横向协作不会破坏每棵树的思维隔离和证据来源。
+图谱页同时展示两种互不混淆的模型：资产攻击图由带证据引用的结构化事实生成，执行森林图保留 agent 的父子关系、状态与死亡回溯。树之间不会共享 observation、claim 或自由文本推理；只有 `asset`、`service`、`finding`、`access`、`route`、`credential`、`session` 七类白名单事实进入全局注册表，未知 payload 字段会被拒绝。同内容事实只保留一份，但每棵树的独立证据来源都会保留，因此横向协作不会破坏思维隔离或来源追踪。
 
 | 页面 | 功能 |
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
 | **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`api` 协议下拉、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
 | **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、Flag 模板(regex,可选)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
-| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、`kill <agentID>`、`flag accept/reject <recordID> [槽位]`、或普通文本(回答待答问题)。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
+| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:自由文本用于全局引导，`steer tN/a0 <方向>` 定向一棵树，另支持 `revive`、`wake`、`kill`、`flag accept/reject`、`quit`。若有待答问题，下一行始终优先作为回答，不会被 steer 命令截走。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
 | **接入确认** | 单 run 的 `--web-intake` 姿势下,在浏览器里回答 intake 问题。 |

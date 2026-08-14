@@ -1,3 +1,4 @@
+import { sharedFactSources } from "./tree/shared-facts.ts";
 import type { Forest, HardWallKind, HardWallState, SharedFact } from "./tree/types.ts";
 
 const HARD_WALL_KINDS = new Set<HardWallKind>(["target-unreachable", "uniform-error", "global-waf"]);
@@ -13,7 +14,11 @@ function wallAsset(fact: SharedFact): string {
 	return fact.payload.asset ?? fact.payload.address ?? fact.payload.subject;
 }
 
-export function detectHardWall(forest: Forest, now: number): HardWallState | undefined {
+export function detectHardWall(
+	forest: Forest,
+	now: number,
+	ignoredSignatures: ReadonlySet<string> = new Set<string>(),
+): HardWallState | undefined {
 	const liveTrees = Object.values(forest.trees)
 		.filter((tree) => !tree.dead)
 		.map((tree) => tree.root)
@@ -28,8 +33,11 @@ export function detectHardWall(forest: Forest, now: number): HardWallState | und
 		const asset = wallAsset(fact).trim().toLowerCase();
 		if (asset === "") continue;
 		const signature = `${kind}:${asset}`;
+		if (ignoredSignatures.has(signature)) continue;
 		const group = groups.get(signature) ?? { kind, asset, trees: new Set<string>() };
-		group.trees.add(fact.tree);
+		for (const source of sharedFactSources(fact)) {
+			if (live.has(source.tree)) group.trees.add(source.tree);
+		}
 		groups.set(signature, group);
 	}
 	for (const [signature, group] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {

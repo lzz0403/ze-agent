@@ -23,6 +23,7 @@
 import { type Static, Type, Value } from "./pi.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { parseRecordId, recordId } from "./tree/ids.ts";
+import { SHARED_FACT_PAYLOAD_FIELDS } from "./tree/shared-facts.ts";
 import type { BlackboardRecord, Tree } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -94,35 +95,38 @@ export const SubmitTurnResultSchema = Type.Object({
 	solutionProof: Type.Optional(SolutionProofInputSchema),
 	facts: Type.Optional(
 		Type.Array(
-			Type.Object({
-				factType: Type.String(),
-				subject: Type.String(),
-				evidence: Type.Array(Type.String()),
-				asset: Type.Optional(Type.String()),
-				address: Type.Optional(Type.String()),
-				assetType: Type.Optional(Type.String()),
-				port: Type.Optional(Type.Number()),
-				protocol: Type.Optional(Type.String()),
-				service: Type.Optional(Type.String()),
-				version: Type.Optional(Type.String()),
-				title: Type.Optional(Type.String()),
-				category: Type.Optional(Type.String()),
-				status: Type.Optional(Type.String()),
-				severity: Type.Optional(Type.String()),
-				level: Type.Optional(Type.String()),
-				method: Type.Optional(Type.String()),
-				from: Type.Optional(Type.String()),
-				to: Type.Optional(Type.String()),
-				relation: Type.Optional(Type.String()),
-				principal: Type.Optional(Type.String()),
-				secretType: Type.Optional(Type.String()),
-				secretRef: Type.Optional(Type.String()),
-				credentialStatus: Type.Optional(Type.String()),
-				sessionType: Type.Optional(Type.String()),
-				endpoint: Type.Optional(Type.String()),
-				credentialId: Type.Optional(Type.String()),
-				sessionStatus: Type.Optional(Type.String()),
-			}),
+			Type.Object(
+				{
+					factType: Type.String(),
+					subject: Type.String(),
+					evidence: Type.Array(Type.String()),
+					asset: Type.Optional(Type.String()),
+					address: Type.Optional(Type.String()),
+					assetType: Type.Optional(Type.String()),
+					port: Type.Optional(Type.Number()),
+					protocol: Type.Optional(Type.String()),
+					service: Type.Optional(Type.String()),
+					version: Type.Optional(Type.String()),
+					title: Type.Optional(Type.String()),
+					category: Type.Optional(Type.String()),
+					status: Type.Optional(Type.String()),
+					severity: Type.Optional(Type.String()),
+					level: Type.Optional(Type.String()),
+					method: Type.Optional(Type.String()),
+					from: Type.Optional(Type.String()),
+					to: Type.Optional(Type.String()),
+					relation: Type.Optional(Type.String()),
+					principal: Type.Optional(Type.String()),
+					secretType: Type.Optional(Type.String()),
+					secretRef: Type.Optional(Type.String()),
+					credentialStatus: Type.Optional(Type.String()),
+					sessionType: Type.Optional(Type.String()),
+					endpoint: Type.Optional(Type.String()),
+					credentialId: Type.Optional(Type.String()),
+					sessionStatus: Type.Optional(Type.String()),
+				},
+				{ additionalProperties: false },
+			),
 		),
 	),
 });
@@ -377,8 +381,21 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 					rejected.push({ collection: "facts", index, reason: "fact requires evidence record IDs" });
 					return;
 				}
-				const { evidence, ...payload } = fact;
-				records.push(makeRecord("fact", payload, evidence));
+				const allowed = new Set<string>(["evidence", ...SHARED_FACT_PAYLOAD_FIELDS]);
+				const unsupported = Object.keys(fact).filter((key) => !allowed.has(key));
+				if (unsupported.length > 0) {
+					rejected.push({
+						collection: "facts",
+						index,
+						reason: `fact contains unsupported fields: ${unsupported.sort().join(", ")}`,
+					});
+					return;
+				}
+				const payload: Record<string, unknown> = {};
+				for (const key of SHARED_FACT_PAYLOAD_FIELDS) {
+					if (fact[key] !== undefined) payload[key] = fact[key];
+				}
+				records.push(makeRecord("fact", payload, fact.evidence));
 			});
 		}
 	}

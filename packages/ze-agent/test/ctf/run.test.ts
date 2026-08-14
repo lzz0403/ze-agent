@@ -68,6 +68,7 @@ function makeConsole(
 	const reviveCalls: [string, string][] = [];
 	const flagCalls: [string, string, string?][] = [];
 	const killCalls: string[] = [];
+	const steerCalls: [string, string?][] = [];
 	let pending: PendingFlag[] = [];
 	const rejected: RejectedFlag[] = [];
 	const queueFlagCount = queueOptions.flagCount ?? 1;
@@ -81,6 +82,10 @@ function makeConsole(
 		killAgent: async (agentID) => {
 			killCalls.push(agentID);
 			return killResult.ok ? { ...killResult, killed: killResult.killed ?? [agentID] } : killResult;
+		},
+		steer: async (text, tree) => {
+			steerCalls.push(tree === undefined ? [text] : [text, tree]);
+			return { ok: true, directionId: `direction-${steerCalls.length}` };
 		},
 		confirmFlag: async (recordId, slot) => {
 			flagCalls.push(slot === undefined ? ["accept", recordId] : ["accept", recordId, slot]);
@@ -111,6 +116,7 @@ function makeConsole(
 		reviveCalls,
 		flagCalls,
 		killCalls,
+		steerCalls,
 		ctl,
 		seedPending: (entry: PendingFlag) => pending.push(entry),
 	};
@@ -137,11 +143,15 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 		expect(prints.some((p) => p.includes("usage: revive"))).toBe(true);
 	});
 
-	it("unrecognized input gets a hint; tree agents take no direct prompts", async () => {
-		const { console_, prints, reviveCalls } = makeConsole(["please tell agent t1/a0 to try harder"]);
+	it("routes free text and explicit tree-targeted input to steering", async () => {
+		const { console_, prints, reviveCalls, steerCalls } = makeConsole([
+			"please try the backup virtual host",
+			"steer t1/a0 prioritize the alternate port",
+		]);
 		await console_.run();
 		expect(reviveCalls).toHaveLength(0);
-		expect(prints.some((p) => p.includes("revive <recordID> <reason>"))).toBe(true);
+		expect(steerCalls).toEqual([["please try the backup virtual host"], ["prioritize the alternate port", "t1/a0"]]);
+		expect(prints.filter((p) => p.includes("steering applied"))).toHaveLength(2);
 	});
 
 	it("quit aborts the run through the root AbortController", async () => {
@@ -191,6 +201,7 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 			() => new Promise<string | undefined>(() => undefined), // never resolves
 			{
 				revive: async () => ({ ok: true }),
+				steer: async () => ({ ok: true }),
 				killAgent: async () => ({ ok: true, killed: [] }),
 				confirmFlag: async () => ({ ok: true }),
 				rejectFlag: async () => ({ ok: true }),
