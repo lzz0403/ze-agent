@@ -6,6 +6,7 @@ import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
 import { progressSnapshot } from "../progress.ts";
+import { buildAssetGraph } from "../tree/asset-graph.ts";
 import type { Budgets, FlagSlot, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
 import type { WebEventBus } from "./events.ts";
 
@@ -25,6 +26,13 @@ export interface EngineControls {
 	readonly state: Forest;
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 	wake(agentID: string): Promise<{ ok: boolean; error?: string }>;
+	steer(text: string, tree?: string): Promise<{ ok: boolean; error?: string; directionId?: string }>;
+	resolveHardWall(
+		action: "continue" | "steer" | "abort",
+		direction?: string,
+	): Promise<{ ok: boolean; error?: string }>;
+	/** F15: operator shutdown — kill one agent and its whole descendant subtree. */
+	killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }>;
 	updateBudgets(budgets: Partial<Budgets>): Promise<{ ok: boolean; error?: string }>;
 	/** §14.9/F12 operator flag queue. */
 	confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }>;
@@ -222,6 +230,8 @@ function forestView(forest: Forest, flagCount = 1): Record<string, unknown> {
 		finishedAt: forest.finishedAt,
 		leftoverSeeds: forest.leftoverSeeds ?? [],
 		flagCount,
+		sharedFacts: forest.sharedFacts ?? [],
+		assetGraph: buildAssetGraph(forest.sharedFacts ?? []),
 		...(forest.flagSlots !== undefined ? { flagSlots: forest.flagSlots } : {}),
 		snapshot: progressSnapshot(forest),
 		trees: Object.values(forest.trees).map((tree) => ({
@@ -499,6 +509,28 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const result = await controls.engine.wake(body.agentID);
 		return result.ok ? json(result) : error(result.error ?? "wake rejected", 409);
 	}
+	if (rest.length === 1 && rest[0] === "steer") {
+		const body = await readBody(request);
+		if (typeof body.text !== "string" || body.text.trim() === "") return error("text is required");
+		const tree = typeof body.tree === "string" && body.tree.trim() !== "" ? body.tree.trim() : undefined;
+		const result = await controls.engine.steer(body.text.trim(), tree);
+		return result.ok ? json(result) : error(result.error ?? "steering rejected", 409);
+	}
+	if (rest.length === 1 && rest[0] === "hard-wall") {
+		const body = await readBody(request);
+		if (body.action !== "continue" && body.action !== "steer" && body.action !== "abort") {
+			return error("action must be continue, steer, or abort");
+		}
+		const direction = typeof body.direction === "string" ? body.direction.trim() : undefined;
+		const result = await controls.engine.resolveHardWall(body.action, direction);
+		return result.ok ? json(result) : error(result.error ?? "hard-wall resolution rejected", 409);
+	}
+	if (rest.length === 1 && rest[0] === "kill") {
+		const body = await readBody(request);
+		if (typeof body.agentID !== "string") return error("agentID is required");
+		const result = await controls.engine.killAgent(body.agentID);
+		return result.ok ? json(result) : error(result.error ?? "shutdown rejected", 409);
+	}
 	// §14.9/F12: the operator's accept/reject land on the live engine only.
 	// F13: an optional slot assigns the candidate to that flag1..flagN slot.
 	if (rest.length === 2 && rest[0] === "flags" && rest[1] === "accept") {
@@ -507,17 +539,23 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const recordId = body.recordId.trim();
 		const slot = typeof body.slot === "string" && body.slot.trim() !== "" ? body.slot.trim() : undefined;
 		const result = await controls.engine.confirmFlag(recordId, slot);
-		if (result.ok) context.events.publish({ type: "flag", message: `operator confirmed flag candidate ${recordId}`, runID });
+		if (result.ok)
+			context.events.publish({ type: "flag", message: `operator confirmed flag candidate ${recordId}`, runID });
 		return result.ok ? json(result) : error(result.error ?? "flag accept rejected", 409);
 	}
 	if (rest.length === 2 && rest[0] === "flags" && rest[1] === "reject") {
 		const body = await readBody(request);
 		if (typeof body.recordId !== "string" || body.recordId.trim() === "") return error("recordId is required");
 		const recordId = body.recordId.trim();
-		const reason = typeof body.reason === "string" && body.reason.trim() !== "" ? body.reason.trim() : "no reason given";
+		const reason =
+			typeof body.reason === "string" && body.reason.trim() !== "" ? body.reason.trim() : "no reason given";
 		const result = await controls.engine.rejectFlag(recordId, reason);
 		if (result.ok)
-			context.events.publish({ type: "flag", message: `operator rejected flag candidate ${recordId}: ${reason}`, runID });
+			context.events.publish({
+				type: "flag",
+				message: `operator rejected flag candidate ${recordId}: ${reason}`,
+				runID,
+			});
 		return result.ok ? json(result) : error(result.error ?? "flag reject rejected", 409);
 	}
 	if (rest.length === 1 && rest[0] === "budgets") {

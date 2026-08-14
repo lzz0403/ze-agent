@@ -241,7 +241,12 @@ editable), and pentest runs steer themselves: the Scout seeds one tree per
 confirmed service port, tree agents follow a pentest playbook (own your
 host:port, whoami → privesc → root flag, lateral targets spawn child agents in-tree),
 and every role sees the claimed attack surface so earned ground is never
-re-trodden.
+re-trodden. Duplicate flag VALUES never queue twice: a candidate matching
+an already-confirmed (any tree, any slot) or already-queued string is
+auto-passed at the gate. A candidate declaring an already-confirmed slot
+still queues — you pick the open slot at confirm time (the console's
+accept dialog always lists the tree's open slots; the CLI requires
+`flag accept <recordID> <slot>` when the declared slot is taken).
 
 ### 5.4 WebSocket targets (`ws://` / `wss://`) — the wsrx tunnel
 
@@ -282,8 +287,9 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 | --- | --- |
 | `revive <recordID> <reason>` | The only revival channel: flips a dead idea record back to `alive` (never cascades) and wakes its owner. Example: `revive t2/r7 a WAF bypass exists via encoding`. |
 | `flag` | Lists the operator flag queue: accepted flag, pending candidates (record ID, candidate, soft context, proof command), rejected strings. Multi-flag runs additionally lead with the per-tree `flag1..flagN` slot occupancy (each tree's confirmed/open slots with their context). |
-| `flag accept <recordID> [slot]` | Confirms a pending candidate into its slot: in a single-flag run the flag is set, the forest halts, and the run enters the terminal phase; in a multi-flag run one slot fills in the candidate's tree and the forest keeps working until every tree's slots are confirmed (a slot-less accept is refused with the open slots named). |
+| `flag accept <recordID> [slot]` | Confirms a pending candidate into its slot: in a single-flag run the flag is set, the forest halts, and the run enters the terminal phase; in a multi-flag run one slot fills in the candidate's tree and the forest keeps working until every tree's slots are confirmed (a slot-less accept is refused with the open slots named — name an open slot when the declared one is taken; duplicate values of already-earned or queued flags never reach the queue). |
 | `flag reject <recordID> [reason]` | Voids the candidate (the same string never pends again) and wakes its author with your reason so the chain keeps working. |
+| `kill <agentID>` | Operator shutdown: kills the agent and its whole descendant subtree — in-flight turns are aborted, queued turns dropped, the ideas flip dead leaf-first (killing a root kills its tree). Nothing is deleted: `revive <recordID> <reason>` brings any killed record back individually. |
 | `quit` / `q` / `exit` / `abort` | Aborts the run; every session and blackboard stays on disk. |
 | `Ctrl+C` | Same as `quit` (root `AbortController`). |
 
@@ -298,8 +304,9 @@ confirmation fills one slot in the candidate's tree instead of ending the
 run — a tree completes only when all of its `flag1..flagN` slots are
 confirmed, and the run ends when every tree is complete; the console's flag
 panel groups the slot grid by tree above the pending queue (with each
-slot's host:port/service/vuln context) and asks which slot to fill when a
-candidate does not declare one.
+slot's host:port/service/vuln context) and always offers the slot choice
+on accept (the tree's open slots listed, defaulting to the declared one
+when still open).
 
 ### 5.6 The worktree — running inside a project folder
 
@@ -329,6 +336,10 @@ Notes: add `.ctf/` to the project's `.gitignore`; agents may **read and
 write** the project (only `.ctf/` paths are hook-denied) — intended for
 source-audit challenges, so do not point it at production trees; the web UI
 lists runs per worktree, so runs from different project folders stay separate.
+Every agent keeps its scratch files out of your project root: agent `t1/a0`
+works in `.ctf/<runID>/work/t1-a0/`, the Scout in `work/scout/`, the verify
+role in `work/verify/` (created automatically; proof artifacts still land
+under the run directory via save_artifact).
 
 ### 5.7 What you get
 
@@ -388,7 +399,7 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
 | **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `api` protocol dropdown, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. The user skill library is listed on the side. |
 | **Launch** | The wizard: required direction and description, optional Target, scope / constraints, an optional flag template (regex), budget overrides, and role-model overrides. Refusals (cap, missing model) include the full reason list. |
-| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, `flag accept/reject <recordID> [slot]`, or plain text (answers an open question). The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept prompts for the slot when the candidate does not declare one), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
+| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, `kill <agentID>`, `flag accept/reject <recordID> [slot]`, or plain text (answers an open question). The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept always offers the slot choice — the tree's open slots listed, defaulting to the declared one when still open), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
 | **Intake** | Answers intake questions in the browser (single-run `--web-intake` posture). |
@@ -415,9 +426,10 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `GET /api/runs/:id/artifacts/<path>` | Download one artifact (symlink-escape checked). |
 | `GET /api/runs/:id/events` | SSE live feed (`Last-Event-ID` replay, heartbeat). |
 | `GET /api/runs/:id/console` | Console view: active?, pendingQuestion?, result?. |
-| `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, or an answer). |
+| `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, `kill <agent>`, or an answer). |
 | `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea` (unknown/alive → `409`). |
 | `POST /api/runs/:id/wake` | `{ agentID }` → the §7 wake path (running/dead → `409`). |
+| `POST /api/runs/:id/kill` | `{ agentID }` → F15 operator shutdown, cascading the subtree (unknown/already-dead → `409`). |
 | `GET /api/runs/:id/flags` | The operator flag queue: `{ flag?, pending, rejected }` (reads work for ended runs too). |
 | `POST /api/runs/:id/flags/accept` | `{ recordId }` → confirm a pending candidate: sets the flag and halts the run (`409` when unknown). |
 | `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → void the candidate (default reason `no reason given`) and wake its author. |
@@ -539,6 +551,11 @@ credentials file is not expired.
 **A run sits idle with no new records** — a stalled chain is woken by the
 patrol automatically (up to ~`patrolIntervalSec`). You can also wake a
 specific agent manually: Console input `wake t1/a2`, or the wake form.
+
+**A branch is burning budget on a dead end** — shut it down: CLI or Console
+input `kill t1/a2`, or the shutdown form beside the wake form on the forest
+page (asks for confirmation). The kill cascades through the whole subtree and
+aborts in-flight turns; `revive` brings any killed record back individually.
 
 **`parse failure` / salvage retries in the log** — a turn that ends without
 `submit_turn_result` receives one same-session nudge. Timeout/provider

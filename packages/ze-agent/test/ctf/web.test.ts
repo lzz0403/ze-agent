@@ -84,13 +84,18 @@ describe("F6 web control plane", () => {
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
 		const revive = vi.fn(async () => ({ ok: true }));
 		const wake = vi.fn(async () => ({ ok: true }));
+		const killAgent = vi.fn(async (agentID: string) =>
+			agentID === "t1/a9" ? { ok: false, error: `unknown agent "${agentID}"` } : { ok: true, killed: [agentID] },
+		);
 		const updateBudgets = vi.fn(async (budgets: Partial<Budgets>) => {
 			fixture.forest = { ...fixture.forest, budgets: { ...fixture.forest.budgets, ...budgets } };
 			return { ok: true };
 		});
 		const confirmFlag = vi.fn(async () => ({ ok: true }));
 		const rejectFlag = vi.fn(async () => ({ ok: true }));
-		const flagQueue = () => ({ pending: [], rejected: [] });
+		const steer = vi.fn(async () => ({ ok: true, directionId: "direction-1" }));
+		const resolveHardWall = vi.fn(async () => ({ ok: true }));
+		const flagQueue = () => ({ pending: [], rejected: [], flagCount: 1, slots: [], trees: ["t1/a0"] });
 		const abort = new AbortController();
 		controlPlane.registerRun({
 			run: fixture.store.run,
@@ -108,9 +113,12 @@ describe("F6 web control plane", () => {
 				},
 				revive,
 				wake,
+				killAgent,
 				updateBudgets,
 				confirmFlag,
 				rejectFlag,
+				steer,
+				resolveHardWall,
 				flagQueue,
 			},
 			abort,
@@ -126,10 +134,16 @@ describe("F6 web control plane", () => {
 			(await post(`/api/runs/${fixture.runID}/revive`, { recordID: "t1/r2", reason: "new evidence" })).status,
 		).toBe(200);
 		expect((await post(`/api/runs/${fixture.runID}/wake`, { agentID: "t1/a1" })).status).toBe(200);
+		expect((await post(`/api/runs/${fixture.runID}/kill`, { agentID: "t1/a1" })).status).toBe(200);
 		expect((await post(`/api/runs/${fixture.runID}/budgets`, { maxTrees: 6 })).status).toBe(200);
 		expect((await post(`/api/runs/${fixture.runID}/abort`)).status).toBe(200);
 		expect(revive).toHaveBeenCalledWith("t1/r2", "new evidence");
 		expect(wake).toHaveBeenCalledWith("t1/a1");
+		expect(killAgent).toHaveBeenCalledWith("t1/a1");
+		// a rejected shutdown surfaces as 409 with the engine's reason
+		const killRejected = await post(`/api/runs/${fixture.runID}/kill`, { agentID: "t1/a9" });
+		expect(killRejected.status).toBe(409);
+		expect(((await killRejected.json()) as { error: string }).error).toContain("unknown agent");
 		expect(updateBudgets).toHaveBeenCalledWith({ maxTrees: 6 });
 		expect(abort.signal.aborted).toBe(true);
 
@@ -149,7 +163,9 @@ describe("F6 web control plane", () => {
 			at: 1,
 		};
 		const confirmFlag = vi.fn(async (recordId: string) =>
-			recordId === "t1/r5" ? { ok: true } : { ok: false, error: `no pending flag candidate for record "${recordId}"` },
+			recordId === "t1/r5"
+				? { ok: true }
+				: { ok: false, error: `no pending flag candidate for record "${recordId}"` },
 		);
 		const rejectFlag = vi.fn(async () => ({ ok: true }));
 		controlPlane.registerRun({
@@ -165,7 +181,10 @@ describe("F6 web control plane", () => {
 				updateBudgets: async () => ({ ok: true }),
 				confirmFlag,
 				rejectFlag,
-				flagQueue: () => ({ pending: [pendingEntry], rejected: [] }),
+				steer: async () => ({ ok: true, directionId: "direction-1" }),
+				resolveHardWall: async () => ({ ok: true }),
+				killAgent: async () => ({ ok: true, killed: [] }),
+				flagQueue: () => ({ pending: [pendingEntry], rejected: [], flagCount: 1, slots: [], trees: ["t1/a0"] }),
 			},
 			abort: new AbortController(),
 		});
@@ -191,14 +210,16 @@ describe("F6 web control plane", () => {
 		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5" })).status).toBe(200);
 		expect(confirmFlag).toHaveBeenCalledWith("t1/r5", undefined);
 		// F13: an optional slot in the body is forwarded to the engine
-		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5", slot: "flag2" })).status).toBe(200);
+		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5", slot: "flag2" })).status).toBe(
+			200,
+		);
 		expect(confirmFlag).toHaveBeenCalledWith("t1/r5", "flag2");
 		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r9" })).status).toBe(409);
 		expect((await post(`/api/runs/${fixture.runID}/flags/reject`, { recordId: "t1/r5" })).status).toBe(200);
 		expect(rejectFlag).toHaveBeenCalledWith("t1/r5", "no reason given");
-		expect((await post(`/api/runs/${fixture.runID}/flags/reject`, { recordId: "t1/r5", reason: "fabricated" })).status).toBe(
-			200,
-		);
+		expect(
+			(await post(`/api/runs/${fixture.runID}/flags/reject`, { recordId: "t1/r5", reason: "fabricated" })).status,
+		).toBe(200);
 		expect(rejectFlag).toHaveBeenCalledWith("t1/r5", "fabricated");
 		expect((await post(`/api/runs/${fixture.runID}/flags/accept`, {})).status).toBe(400);
 	});

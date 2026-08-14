@@ -1,9 +1,11 @@
 # CTF Recursive Tree-GoT Architecture (Pi Edition)
 
-> Status: implemented baseline (v1) — P0–F7 and F9–F10 complete; F11 Slice B
-> (bounded Main Scout/Router) complete; F8 and F11 Slice A (observability)
-> planned. Phase status markers live in §16 and §19; live-smoke outcomes
-> and pending acceptance criteria are recorded there.
+> Status: pentest architecture upgrade implemented — structured fact sharing,
+> asset graph + execution forest, evidence-scored synthesis, deterministic
+> campaign control, live steering, hard-wall escalation, tool evidence,
+> separated flag states, category protocols, expanded skills, campaign state,
+> Credential/Session entities, and a fail-closed pentest container boundary.
+> F11 Slice A observability remains a separate UI/runtime telemetry track.
 >
 > Base: a fork of **pi** (`pi-main`), rebuilt into a **dedicated CTF agent** —
 > the binary boots straight into the CTF engine. It is not a pi feature,
@@ -149,6 +151,19 @@ lineage: the exact chain from the root to itself. It must not treat another
 chain's intermediate conclusions as its own premises, and it must not propose
 an idea whose fingerprint already exists on its tree's blackboard — alive or
 dead.
+
+### 2.9 Structured cross-tree facts and the asset graph
+
+Pentest collaboration uses a dual model. The recursive trees remain the
+execution model and keep observations, claims, plans, and free-form reasoning
+isolated per tree. A tree may explicitly publish only an evidence-backed
+structured `fact` record (`asset`, `service`, `finding`, `access`, or `route`)
+with references to observation/claim records already on that tree. The
+orchestrator validates and deduplicates those records into
+`Forest.sharedFacts`; later tree projections and the Main digest receive a
+bounded view of that registry. The asset attack graph is a pure projection of
+the registry, while the forest remains the execution-lineage graph. This gives
+horizontal collaboration without cross-tree thought leakage.
 
 ## 3. Roles
 
@@ -329,26 +344,29 @@ and addressed to its parent. A valid exhaustion report doubles as a "no new
 idea" refill answer: if all child ideas of the reporter's own idea are dead,
 the orchestrator flips the reporter's idea immediately (5.2 step 3).
 
-### 5.2 Idea invalidation with the refill question
+### 5.2 Idea invalidation with evidence-scored synthesis
 
 When every child idea spawned from idea I (owned by agent X) has status
 `dead`:
 
-1. If X has been asked the refill question for I fewer than
-   `maxRefillsPerIdea` times (default 2), the orchestrator wakes X with the
-   explicit question: "All follow-up ideas of your step are dead. Reading
-   your children's exhaustion reports — especially their `missing` fields —
-   do you have a genuinely new next-step idea that is not on the blackboard?"
-2. If X produces an idea, it is merged and a new child is spawned — I lives
-   on; the AND is always evaluated over the current child set.
-3. If X confirms it has none (with the four-field exhaustion payload), or
-   the refill cap is already reached, the orchestrator flips I's `status` to
+1. A pure `synthesisViable(tree, ideaID)` pre-filter checks whether X's
+	 descendant subtree contains usable observation, exhaustion, or adjudicated
+	 claim evidence. A zero-evidence barrier skips the model turn.
+2. While X has used fewer than `maxRefillsPerIdea` synthesis attempts
+	 (default 2), the orchestrator wakes X with a bounded descendant-evidence
+	 projection. X may return at most one executable, forward-only idea whose
+	 `evidence` field cites records in that descendant subtree.
+3. If X produces a valid cited idea, it is merged and one child is spawned —
+	 I lives on; the AND is always evaluated over the current child set.
+4. If X confirms it has none (with the four-field exhaustion payload), the
+	 subtree has no usable evidence, or
+	 the refill cap is already reached, the orchestrator flips I's `status` to
    `dead` and fills `death` with the reason and references to the child idea
    records and exhaustion reports.
 
-(A structured **synthesis** variant of this turn — scoring and merging
-child outcomes into one aggregated continuation instead of an open question
-— is deferred as v2 candidate §20.1. v1 keeps the open refill question.)
+The topology remains a single-parent execution tree. Aggregation is an
+evidence-citing operation, not a DAG edge, and cross-tree inputs remain limited
+to structured global facts.
 
 ### 5.3 Upward reporting
 
@@ -1373,7 +1391,15 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
    and pending candidates with their soft context
    (`target`/`port`/`service`/`vuln`) — renders into the patrol digest, the
    multi-slot tree-agent task/wake turns, and the Scout prompt, so no role
-   re-treads earned ground.
+   re-treads earned ground. F16 deduplicates by VALUE: a candidate whose
+   string is already confirmed (any tree, any slot) or already queued is
+   auto-passed at the gate (no queue entry, no gate failure, no rejection,
+   no continuation wake — single-slot mode dedups too), and a declaration
+   landing on an already-confirmed slot no longer fails the gate — the
+   candidate queues with its declaration and the operator picks an open
+   slot at confirm time (`confirmFlag` unchanged: argument ?? declared
+   slot; an occupied target errors with the tree's open slots named); only
+   an illegal slot name still fails the gate.
 10. **Crash recovery.** `forest.json` plus per-tree `blackboard.json` plus
     per-agent JSONL sessions are sufficient to rebuild state — agent
     sessions being durable is strictly better than the original spec's
@@ -1607,6 +1633,19 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
     counters, because a prompt-only "stop investigating" rule did not stop
     the observed 600-second serial-solving run. Tree agents retain the full
     turn budget and tools.
+38. **Operator shutdown command path (F15, implemented).** `kill <agentID>`
+    — CLI input line, web console input, `POST /api/runs/:id/kill`, or the
+    forest-page shutdown form — kills one agent and its whole descendant
+    subtree: in-flight turns are aborted (`AgentRunner.shutdown`) and queued
+    turns dropped, then the ideas flip dead leaf-first through `killIdea`
+    (reason "operator shutdown"), which flips every subtree agent's state
+    and, at the root, the tree with its seed idea (§5.4). The childrenDead
+    guard makes post-order the only legal flip order. Two landing guards
+    keep a turn settling after the kill from undoing it: the failure paths
+    land the agent `dead` instead of flipping it back to `failed`, and a
+    post-kill decompose spawns nothing (the ideas stay on the blackboard
+    untried). Revival (§5.6, §14.19) remains the per-record way back — the
+    cascade never deletes anything.
 
 ## 15. Design Decisions Resolved
 
@@ -2023,6 +2062,83 @@ list; pending candidates show their context on both.
 Exit: covered by focused tests (per-tree confirm/supersede, continuation
 wake, context plumbing, playbook/Scout/claimed prompts, console and API
 rendering) plus the full suite (362 tests) and tsgo.
+
+### F15: Operator shutdown — targeted agent kill with subtree cascade
+
+**Status: implemented.** The operator could revive dead ground (§5.6) but
+could not stop a live branch: a tree agent grinding a dead end kept its
+budget until exhaustion or a global abort. F15 adds the targeted kill
+(§14.38).
+
+Engine: `killAgent(agentID)` collects the agent's subtree pre-order, aborts
+in-flight turns (`AgentRunner.shutdown`, the single-agent variant of the
+§14.16 shutdown-all) and drops queued turns, then flips the ideas dead
+leaf-first through `killIdea` (reason "operator shutdown") — the
+childrenDead guard makes post-order the only legal order, and killing the
+root kills the seed idea and the tree with it (§5.4). Two landing guards
+keep a turn settling after the kill from resurrecting the branch: the
+failure paths land `dead` instead of `failed`, and a post-kill decompose
+spawns no children (the proposed ideas stay on the blackboard untried
+instead of growing agents under a dead branch).
+
+Surface: CLI `kill <agentID>` beside revive/flag; web console input line and
+`POST /api/runs/:id/kill`; a shutdown form with a confirmation dialog beside
+the forest-page wake form; a `kill` event on the bus (event feed meta, SSE
+vocabulary, tree-page refresh all wired). Revival (§5.6) brings any killed
+record back individually — the cascade never deletes.
+
+Exit: covered by focused tests (mid-tree cascade, root kill, queued-turn
+drop, running-abort landing, spawn guard, error surface, revive-after-kill,
+CLI parse/dispatch, API route, supervisor console drive) plus the full suite
+(382 tests) and tsgo.
+
+### F16: Flag value dedup + operator slot choice
+
+**Status: implemented.** A live pentest run showed five trees all landing
+the same Shiro flag value — the value filled five trees' `flag1` slots and
+the queue saw the same string again and again. F16 deduplicates by VALUE
+and frees the slot declaration from gate duty.
+
+Gate: a candidate whose string matches any confirmed slot (any tree, any
+slot) or any queued candidate is auto-passed — no queue entry, no gate
+failure, no rejection, no continuation wake (single-slot mode dedups
+against the queue too); a declaration landing on an already-confirmed slot
+no longer fails the gate — the candidate queues with its declaration;
+only an illegal slot name (outside `flag1..flagN`) still fails.
+`confirmFlag` is unchanged (target = argument ?? declared slot; an
+occupied target errors with the tree's open slots named), so the operator
+picks the slot at confirm time: the console's accept dialog now always
+offers the choice in multi-slot mode (the tree's open slots listed,
+default = declared slot when open else the first open one), and the CLI
+help notes that an occupied declaration requires naming an open slot.
+
+### F17: Forest layout hygiene — exclusive seeds, replant checks, scratch dirs
+
+**Status: implemented.** The same run scattered 50+ unowned scratch files
+across the workspace root and planted five trees onto one port. F17
+governs the forest's layout, on both axes.
+
+Seed exclusivity: the Scout turn and the main-agent system prompt now
+require pairwise mutually exclusive seeds (one per host:port; a second on
+the same port only for a genuinely different vulnerability class or path
+family), one seed for a single-service target (alternative angles fold
+into its prompt/rationale), and priority ordered strictly by dependency
+(connectivity > service enumeration > exploitation > post-exploitation).
+The patrol decision prompt adds the replant constraint: a leftover seed is
+checked against the claimed attack surface and the live trees' territory
+before planting — overlapping ground is never planted.
+
+Scratch directories: every agent/role gets `<runDir>/work/<id>` (`t1/a0` →
+`work/t1-a0`; the Scout `work/scout`, verify `work/verify`), created
+idempotently at harness creation and re-ensured by the engine every turn;
+the tree-agent, Scout and verify system prompts name the directory and
+forbid loose files in the workspace root (proof artifacts still go through
+save_artifact).
+
+Exit: covered by focused tests (value dedup vs pending/confirmed, both
+modes, occupied-slot queueing + operator reassignment, exclusivity/replant
+prompt text, workDir prompt lines + directory creation) plus the full
+suite (369 tests) and tsgo.
 
 ## 17. Safety Constraints
 
@@ -2949,16 +3065,19 @@ Rough solo total: **4–6 weeks** at the estimates above, dominated by F3
 | Router/patrol regains recon tools | `setActiveTools` at every phase boundary; active-name tests on retries |
 | Persisted state looks live after a crash | active-run flag + last-observed timestamp; never infer liveness from history |
 
-## 20. V2 Candidates
+## 20. Follow-ups and Adopted Designs
 
 Accepted-in-principle directions that are deliberately **not** in v1. Each
 entry records the design as agreed, so adoption later is an implementation
 task, not a redesign.
 
+Section 20.1 is now adopted; the remaining entries are follow-ups.
+
 ### 20.1 Level-synchronized bottom-up synthesis (聚合轮)
 
-**Status:** v2 candidate. Replaces the open refill question (§5.2) with a
-structured synthesis turn; nothing else in the protocol changes.
+**Status:** implemented. The open refill question (§5.2) is now a bounded,
+evidence-scored synthesis turn; the scheduler kind remains `refill` for runtime
+compatibility.
 
 **Background.** v1 implements GoT-style generation (decompose), refinement
 (re-think / refill), and evaluation-driven search (death percolation), but
@@ -3003,15 +3122,10 @@ auditability intact; cross-tree isolation (§2.7) untouched. Supersedes the
 earlier multi-parent "synthesis node" (DAG-edge) idea, which was rejected
 in favor of this form.
 
-**Implementation surface when adopted:** tree module gains
-`synthesisViable` + subtree-`refs` validation (F1-sized change); worker
-prompt contract gains the synthesis-turn renderer (F3-sized); test matrix
-gains synthesis accept/reject/scope/cap cases (§18).
-
-**Why deferred:** v1 must prove the core loop first; synthesis adds an LLM
-turn at every death barrier, and its scoring prompt needs real-run data to
-tune. **Adoption trigger:** post-mortems of real runs showing losses where
-two chains' partial results were never combined.
+**Implementation:** `tree/synthesis.ts` supplies subtree discovery, evidence
+selection, scope checks, and the zero-evidence pre-filter; `merge.ts` validates
+idea evidence; the turn renderer requires one cited continuation or exhaustion;
+the engine re-enforces the rule after the submit retry cap before merging.
 
 ### 20.2 Prompt diet: schema-as-docs and a field-ops skill
 
@@ -3061,3 +3175,46 @@ Already deferred in-place; listed here for completeness:
 - Per-chain budget grants (§9) — if trees prove lopsided.
 - Text-parse fallback for turn output (§14.23) — only if live runs show
   models struggling with `submit_turn_result`.
+
+## 21. Pentest Architecture Upgrade Matrix
+
+The following capabilities are current implementation, in the requested
+sequence:
+
+1. **Structured global fact sharing:** only evidence-backed `fact` records
+   cross tree boundaries; observations, claims, plans, and free reasoning stay
+   isolated.
+2. **Asset graph + execution tree:** `buildAssetGraph` projects shared facts;
+   the recursive forest remains the single-parent execution model.
+3. **Cross-chain synthesis:** death barriers expose bounded descendant evidence
+   and accept at most one cited continuation.
+4. **Deterministic campaign control:** `controlCampaign` owns stalled wakes,
+   backlog planting, capacity, and exhaustion closure; Main is advisory.
+5. **Live steering:** global or tree-targeted operator directions persist in
+   `Forest.directions`, enter projections, and wake the target chain.
+6. **Hard-wall detection:** confirmed structured blocker facts must converge
+   across every live tree before scheduling pauses for operator resolution.
+7. **Tool evidence:** tool results are captured by the orchestrator as bounded,
+   redacted, SHA-256-addressed `tool-evidence` records.
+8. **Flag state separation:** blackboard records are candidates; deterministic
+   gate results live in `flagVerifications`; pending/rejected/confirmed states
+   are operator-layer entities. Terminal verification fails closed and all
+   confirmed multi-slots must reproduce.
+9. **Category protocols:** web, pwn, RE, crypto, misc, and pentest receive
+   category doctrine, recommended skills, and proof-source rules.
+10. **Skill expansion:** bundled network, web, pwn, RE, crypto, forensics,
+    privilege-escalation, and lateral-movement playbooks ship in the binary.
+11. **Campaign state machine:** `seeding`, `running`, `paused-hard-wall`,
+    `awaiting-operator`, `terminal`, `finished`, and `aborted` persist in the
+    manifest.
+12. **Credential/Session entities:** secret-safe credential references and
+    session lifecycle entities project into the asset graph; raw secrets are
+    rejected from shared facts.
+13. **Container boundary:** host-launched pentest command execution defaults to
+    required Docker isolation using the existing `ze-agent-attack:latest`
+    runtime with an overridden `/bin/bash` entrypoint, read-only workspace,
+    isolated writable scratch, dropped capabilities, pentest-only `NET_RAW` /
+    `NET_ADMIN`, no-new-privileges, PID/CPU/memory limits, tmpfs, and non-host
+    networking. The Compose deployment sets `ZE_CONTAINER_MODE=off` because
+    ze-agent already runs inside the attack-runtime boundary; this avoids a
+    host Docker socket and invalid nested bind-mount paths.

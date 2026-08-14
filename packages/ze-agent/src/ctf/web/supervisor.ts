@@ -27,7 +27,13 @@ import {
 	type RoleModelNames,
 } from "../run.ts";
 import type { Budgets } from "../tree/types.ts";
-import { parseRunIDTimestamp, type RunConsoleResult, type RunConsoleView, type SupervisorApi, type SupervisorLaunchOutcome } from "./api.ts";
+import {
+	parseRunIDTimestamp,
+	type RunConsoleResult,
+	type RunConsoleView,
+	type SupervisorApi,
+	type SupervisorLaunchOutcome,
+} from "./api.ts";
 import type { WebControlPlane } from "./server.ts";
 
 // ---------------------------------------------------------------------------
@@ -119,7 +125,12 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 
 	let flagCount: number | undefined;
 	if (doc.flagCount !== undefined) {
-		if (typeof doc.flagCount !== "number" || !Number.isInteger(doc.flagCount) || doc.flagCount < 1 || doc.flagCount > 32) {
+		if (
+			typeof doc.flagCount !== "number" ||
+			!Number.isInteger(doc.flagCount) ||
+			doc.flagCount < 1 ||
+			doc.flagCount > 32
+		) {
 			problems.push(`"flagCount" must be an integer between 1 and 32 when provided`);
 		} else {
 			flagCount = doc.flagCount;
@@ -438,9 +449,9 @@ export class RunManager implements SupervisorApi {
 		if (managed === undefined) return { ok: false, error: "run is not active" };
 		const text = line.trim();
 		if (text === "") return { ok: false, error: "empty line" };
-		// `wake <agent>` goes straight to the engine (the console input layer
-		// only understands revive/quit); the registry entry appears once the
-		// run's engine stack is up.
+		// `wake <agent>` and `kill <agent>` go straight to the engine (the
+		// console input layer only understands revive/quit); the registry entry
+		// appears once the run's engine stack is up.
 		const wake = /^wake\s+(\S+)\s*$/i.exec(text);
 		if (wake !== null) {
 			const active = this.plane?.getRun(runID);
@@ -452,6 +463,35 @@ export class RunManager implements SupervisorApi {
 				result.ok
 					? `manual wake: ${wake[1]} (console input)`
 					: `manual wake rejected: ${result.error ?? "unknown"}`,
+			);
+			return result;
+		}
+		const kill = /^kill\s+(\S+)\s*$/i.exec(text);
+		if (kill !== null) {
+			const active = this.plane?.getRun(runID);
+			if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
+			const result = await active.engine.killAgent(kill[1]);
+			const descendants = (result.killed?.length ?? 1) - 1;
+			this.publish(
+				runID,
+				"kill",
+				result.ok
+					? `manual kill: ${kill[1]}${descendants > 0 ? ` (+${descendants} descendants)` : ""} (console input)`
+					: `manual kill rejected: ${result.error ?? "unknown"}`,
+			);
+			return result;
+		}
+		const steer = /^steer(?:\s+(t\d+\/a0))?\s+(.+)$/i.exec(text);
+		if (steer !== null) {
+			const active = this.plane?.getRun(runID);
+			if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
+			const result = await active.engine.steer(steer[2], steer[1]);
+			this.publish(
+				runID,
+				"wake",
+				result.ok
+					? `operator steering applied: ${steer[2]}`
+					: `operator steering rejected: ${result.error ?? "unknown"}`,
 			);
 			return result;
 		}

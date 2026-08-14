@@ -5,6 +5,8 @@
 import { describe, expect, it } from "vitest";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import {
+	mainAgentSystemPrompt,
+	renderPatrolTurn,
 	renderProjection,
 	renderRefillTurn,
 	renderRevivalResumeTurn,
@@ -13,6 +15,7 @@ import {
 	renderTaskTurn,
 	renderWakeTurn,
 	treeAgentSystemPrompt,
+	verifySystemPrompt,
 } from "../../src/ctf/prompts.ts";
 import { projectionFor } from "../../src/ctf/tree/projection.ts";
 import { makeExhaustion, makeTree } from "./tree/helpers.ts";
@@ -84,7 +87,7 @@ describe("turn templates (§13.5 layer 2)", () => {
 		expect(text).toContain("submit_turn_result");
 	});
 
-	it("renderRefillTurn asks the §5.2 question with the children's missing fields", () => {
+	it("renderRefillTurn asks for evidence-scored synthesis with the children's missing fields", () => {
 		const tree = makeTree();
 		const agent = tree.agents["t1/a0"];
 		const exhaustion = makeExhaustion("t1/r9", "t1/a1", ["t1/a0", "t1/a1"]);
@@ -103,11 +106,11 @@ describe("turn templates (§13.5 layer 2)", () => {
 			},
 			1,
 		);
-		expect(text).toContain("Refill question");
+		expect(text).toContain("Evidence-scored synthesis");
 		expect(text).toContain("All follow-up ideas of your step are dead");
 		expect(text).toContain("missing=a transport-level evasion");
-		expect(text).toContain("at most ONE idea");
-		expect(text).toContain("Refill questions left for this idea after this one: 1");
+		expect(text).toContain("exactly ONE forward-only idea");
+		expect(text).toContain("Synthesis attempts left for this idea after this one: 1");
 	});
 
 	it("every turn template carries the verbatim parentStep and self-healing contract (F10)", () => {
@@ -214,7 +217,6 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	});
 });
 
-
 describe("F14 pentest playbook + claimed attack surface", () => {
 	const PENTEST_SCOPE: ConfirmedScope = {
 		category: "pentest",
@@ -262,7 +264,9 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 	it("the Scout turn renders the claimed attack surface only when there is one", () => {
 		const claimed = ['claimed: 10.0.0.1:80 http sqli — flag "flag{a}" by t1/a0'];
 		const withClaimed = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS, { claimed });
-		expect(withClaimed).toContain("## Claimed attack surface (already earned or awaiting the operator — do not seed these again)");
+		expect(withClaimed).toContain(
+			"## Claimed attack surface (already earned or awaiting the operator — do not seed these again)",
+		);
 		expect(withClaimed).toContain(`- ${claimed[0]}`);
 
 		// empty early-run forests drop the section entirely (no token waste)
@@ -283,11 +287,76 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 			claimed: ['claimed: 10.0.0.1:22 ssh weak-creds — pending "flag{x}" by t2/a0'],
 		};
 		for (const text of [renderTaskTurn(ctx), renderWakeTurn(ctx, "stalled")]) {
-			expect(text).toContain("## Claimed attack surface (already earned or awaiting the operator — do NOT re-tread)");
+			expect(text).toContain(
+				"## Claimed attack surface (already earned or awaiting the operator — do NOT re-tread)",
+			);
 			expect(text).toContain('- claimed: 10.0.0.1:22 ssh weak-creds — pending "flag{x}" by t2/a0');
 		}
-		const bare = { agent, stepTitle: "probe", stepPrompt: "probe", projection: ctx.projection, depthLeft: 5, ideasPerTurn: 3 };
+		const bare = {
+			agent,
+			stepTitle: "probe",
+			stepPrompt: "probe",
+			projection: ctx.projection,
+			depthLeft: 5,
+			ideasPerTurn: 3,
+		};
 		expect(renderTaskTurn(bare)).not.toContain("Claimed attack surface");
 		expect(renderTaskTurn({ ...bare, claimed: [] })).not.toContain("Claimed attack surface");
+	});
+});
+
+describe("F17 forest hygiene + scratch directories", () => {
+	const SCOUT_BUDGETS = {
+		maxTrees: 6,
+		mainReconTimeoutSec: 180,
+		mainReconMaxToolCalls: 12,
+		mainReconCommandTimeoutSec: 90,
+	};
+
+	it("the Scout turn and the main-agent system prompt carry the seed-exclusivity doctrine", () => {
+		const scout = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS);
+		expect(scout).toContain("## Seed exclusivity (forest hygiene)");
+		expect(scout).toContain("MUTUALLY EXCLUSIVE by attack surface");
+		expect(scout).toContain("vulnerability classes or path families");
+		expect(scout).toContain("propose ONE seed for it");
+		expect(scout).toContain(
+			"connectivity first, then service enumeration, then exploitation, then post-exploitation",
+		);
+
+		const system = mainAgentSystemPrompt(SCOPE, []);
+		expect(system).toContain("MUTUALLY EXCLUSIVE by attack surface");
+		expect(system).toContain("A single-service target gets ONE seed");
+		expect(system).toContain("no prerequisites come first");
+	});
+
+	it("the patrol decision prompt constrains replanting to unclaimed ground", () => {
+		const text = renderPatrolTurn("## Forest digest\n…");
+		expect(text).toContain("claimed attack surface");
+		expect(text).toContain("overlapping ground is never planted");
+	});
+
+	it("tree/Scout/verify system prompts carry their scratch directory when given one", () => {
+		const tree = treeAgentSystemPrompt({
+			agentID: "t1/a0",
+			lineage: ["t1/a0"],
+			scope: SCOPE,
+			skills: [],
+			workDir: "/wt/.ctf/run-1/work/t1-a0",
+		});
+		expect(tree).toContain(
+			"- Your scratch directory is /wt/.ctf/run-1/work/t1-a0 — put ALL scripts, binaries, logs and temp files there (mkdir -p first); never write into the workspace root; proof artifacts still go through save_artifact.",
+		);
+		// no workDir given → the line drops out (older prompts stay byte-identical)
+		expect(treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: SCOPE, skills: [] })).not.toContain(
+			"scratch directory",
+		);
+
+		const scout = mainAgentSystemPrompt(SCOPE, [], "/wt/.ctf/run-1/work/scout");
+		expect(scout).toContain("- Your scratch directory is /wt/.ctf/run-1/work/scout");
+		expect(mainAgentSystemPrompt(SCOPE, [])).not.toContain("scratch directory");
+
+		const verify = verifySystemPrompt(SCOPE, "/wt/.ctf/run-1/work/verify");
+		expect(verify).toContain("Your scratch directory is /wt/.ctf/run-1/work/verify");
+		expect(verifySystemPrompt(SCOPE)).not.toContain("scratch directory");
 	});
 });

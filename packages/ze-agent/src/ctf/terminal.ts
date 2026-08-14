@@ -1,13 +1,15 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createPolicyHook, type RunnerToolContext } from "./agent-runner.ts";
+import { agentWorkDir } from "./blackboard.ts";
+import { categoryProtocol } from "./category-protocol.ts";
+import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
 	type Api,
-	createBashTool,
 	createJsonlSessionStore,
 	createReadTool,
 	createSessionRepository,
@@ -102,6 +104,7 @@ export function normalizeVerification(
 	raw: unknown,
 	candidate: string | undefined,
 	expectedVerdict: "local-verified" | "remote-verified",
+	requiredSlots: readonly string[] = [],
 ): VerificationResult | undefined {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
 	const value = raw as Record<string, unknown>;
@@ -115,17 +118,28 @@ export function normalizeVerification(
 	if (verdict !== expectedVerdict && verdict !== "unresolved") return undefined;
 	if (reason === "") return undefined;
 	if (verdict === expectedVerdict) {
+		if (requiredSlots.length > 0) {
+			if (slotResults === undefined) return undefined;
+			const bySlot = new Map(slotResults.map((entry) => [entry.slot, entry]));
+			if (bySlot.size !== slotResults.length) return undefined;
+			if (!requiredSlots.every((slot) => bySlot.get(slot)?.verdict === expectedVerdict)) return undefined;
+			return { verdict: expectedVerdict, reason, evidence, slotResults };
+		}
 		const acceptedFlag = typeof value.acceptedFlag === "string" ? value.acceptedFlag.trim() : "";
 		if (candidate === undefined || acceptedFlag !== candidate) return undefined;
-		return { verdict: expectedVerdict, acceptedFlag, reason, evidence, ...(slotResults !== undefined ? { slotResults } : {}) };
+		return {
+			verdict: expectedVerdict,
+			acceptedFlag,
+			reason,
+			evidence,
+			...(slotResults !== undefined ? { slotResults } : {}),
+		};
 	}
 	return { verdict: "unresolved", reason, evidence, ...(slotResults !== undefined ? { slotResults } : {}) };
 }
 
 /** F13: well-formed per-slot verdict entries only; anything else is dropped. */
-function parseSlotResults(
-	raw: unknown,
-): readonly { slot: string; verdict: string; reason: string }[] | undefined {
+function parseSlotResults(raw: unknown): readonly { slot: string; verdict: string; reason: string }[] | undefined {
 	if (!Array.isArray(raw)) return undefined;
 	const entries = raw.flatMap((entry) => {
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
@@ -143,12 +157,14 @@ export function resolveVerification(
 	forest: Forest,
 	scope: ConfirmedScope,
 ): VerificationResult {
-	const expectedSource = scope.target === undefined ? "local" : "remote";
+	const expectedSource = categoryProtocol(scope).proofSource;
 	const expectedVerdict = expectedSource === "local" ? "local-verified" : "remote-verified";
 	const candidate = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const candidateFlag = candidate === undefined ? undefined : String(candidate.record.payload.candidateFlag);
+	const requiredSlots =
+		(scope.flagCount ?? 1) > 1 ? (forest.flagSlots ?? []).map((entry) => `${entry.tree}:${entry.slot}`) : [];
 	if (raw !== undefined) {
-		const normalized = normalizeVerification(raw, candidateFlag, expectedVerdict);
+		const normalized = normalizeVerification(raw, candidateFlag, expectedVerdict, requiredSlots);
 		if (normalized !== undefined) return normalized;
 		return {
 			verdict: "unresolved",
@@ -157,12 +173,11 @@ export function resolveVerification(
 		};
 	}
 	return {
-		verdict: candidateFlag === undefined ? "unresolved" : expectedVerdict,
-		...(candidateFlag === undefined ? {} : { acceptedFlag: candidateFlag }),
+		verdict: "unresolved",
 		reason:
 			candidateFlag === undefined
-				? "No blackboard flag record satisfied the remote proof standard."
-				: "The deterministic flag gate accepted the candidate; the verify session failed before returning a result.",
+				? `No blackboard flag record satisfied the ${expectedSource} proof standard.`
+				: "The deterministic flag gate accepted a candidate, but the independent verify session failed; fail-closed leaves it unresolved.",
 		evidence: candidate === undefined ? [] : [candidate.record.id, candidate.observation.id],
 	};
 }
@@ -180,7 +195,7 @@ function ideaTitle(tree: Tree, ideaID: string): string {
 }
 
 export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, verification: VerificationResult): string {
-	const expectedSource = scope.target === undefined ? "local" : "remote";
+	const expectedSource = categoryProtocol(scope).proofSource;
 	const winning = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const lines = [
 		"# CTF Run Report",
@@ -282,7 +297,7 @@ function slotProofs(
 	return (forest.flagSlots ?? []).map((entry) => {
 		const record = forest.trees[entry.tree]?.records[entry.recordId];
 		return {
-			slot: entry.slot,
+			slot: `${entry.tree}:${entry.slot}`,
 			candidateFlag: entry.flag,
 			command: String(record?.payload.command ?? ""),
 			recordId: entry.recordId,
@@ -309,7 +324,8 @@ async function terminalTurn(
 	const tools: AgentHarnessTool<RunnerToolContext>[] = [createCaptureTool(toolName)];
 	// F12: verify re-RUNS the proof command — bash joins read, gated by the
 	// same §13.6 scope policy hook every tree agent's bash passes through.
-	if (role === "verify") tools.unshift(createBashTool(), createReadTool());
+	if (role === "verify")
+		tools.unshift(createIsolatedBashTool(deps.scope, deps.runDir, agentWorkDir(deps.runDir, role)), createReadTool());
 	const toolContext: RunnerToolContext = {
 		env,
 		agentID: role,
@@ -351,7 +367,7 @@ async function terminalTurn(
 }
 
 export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: Forest }): Promise<TerminalResult> {
-	const expectedSource = deps.scope.target === undefined ? "local" : "remote";
+	const expectedSource = categoryProtocol(deps.scope).proofSource;
 	const candidate = candidateRecord(deps.forest, expectedSource, deps.scope.flagTemplate);
 	// F13 multi-slot mode: verify reproduces every confirmed slot's proof.
 	const proofs = (deps.scope.flagCount ?? 1) > 1 ? slotProofs(deps.forest) : [];
@@ -361,7 +377,15 @@ export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: F
 			: candidate === undefined
 				? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
 				: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
-	const rawVerification = await terminalTurn(deps, "verify", verifySystemPrompt(deps.scope), verifyInput);
+	// F17: the verify role gets its own scratch directory, created idempotently.
+	const verifyWorkDir = agentWorkDir(deps.runDir, "verify");
+	await mkdir(verifyWorkDir, { recursive: true });
+	const rawVerification = await terminalTurn(
+		deps,
+		"verify",
+		verifySystemPrompt(deps.scope, executionWorkDir(deps.scope, verifyWorkDir)),
+		verifyInput,
+	);
 	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);
 	const rawWriteup = await terminalTurn(

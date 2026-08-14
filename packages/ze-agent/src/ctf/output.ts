@@ -58,6 +58,7 @@ export const IdeaInputSchema = Type.Object({
 	title: Type.String(),
 	prompt: Type.String(),
 	parentStep: Type.String(),
+	evidence: Type.Optional(Type.Array(Type.String({ description: "Record IDs supporting a synthesized next step" }))),
 });
 
 export const ExhaustionInputSchema = Type.Object({
@@ -91,6 +92,39 @@ export const SubmitTurnResultSchema = Type.Object({
 	ideas: Type.Optional(Type.Array(IdeaInputSchema)),
 	exhaustion: Type.Optional(ExhaustionInputSchema),
 	solutionProof: Type.Optional(SolutionProofInputSchema),
+	facts: Type.Optional(
+		Type.Array(
+			Type.Object({
+				factType: Type.String(),
+				subject: Type.String(),
+				evidence: Type.Array(Type.String()),
+				asset: Type.Optional(Type.String()),
+				address: Type.Optional(Type.String()),
+				assetType: Type.Optional(Type.String()),
+				port: Type.Optional(Type.Number()),
+				protocol: Type.Optional(Type.String()),
+				service: Type.Optional(Type.String()),
+				version: Type.Optional(Type.String()),
+				title: Type.Optional(Type.String()),
+				category: Type.Optional(Type.String()),
+				status: Type.Optional(Type.String()),
+				severity: Type.Optional(Type.String()),
+				level: Type.Optional(Type.String()),
+				method: Type.Optional(Type.String()),
+				from: Type.Optional(Type.String()),
+				to: Type.Optional(Type.String()),
+				relation: Type.Optional(Type.String()),
+				principal: Type.Optional(Type.String()),
+				secretType: Type.Optional(Type.String()),
+				secretRef: Type.Optional(Type.String()),
+				credentialStatus: Type.Optional(Type.String()),
+				sessionType: Type.Optional(Type.String()),
+				endpoint: Type.Optional(Type.String()),
+				credentialId: Type.Optional(Type.String()),
+				sessionStatus: Type.Optional(Type.String()),
+			}),
+		),
+	),
 });
 
 export type TurnAction = Static<typeof TurnActionSchema>;
@@ -101,7 +135,7 @@ export type SubmitTurnResultInput = Static<typeof SubmitTurnResultSchema>;
 // ---------------------------------------------------------------------------
 
 export interface RejectedEntry {
-	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "solutionProof";
+	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "solutionProof" | "facts";
 	readonly index: number;
 	readonly reason: string;
 }
@@ -272,15 +306,23 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 					});
 					return;
 				}
+				if (idea.evidence !== undefined && !stringArray(idea.evidence)) {
+					rejected.push({ collection: "ideas", index, reason: "idea evidence must be a string array" });
+					return;
+				}
 				validIdeaCount.count++;
 				records.push(
-					makeRecord("idea", {
-						title: idea.title,
-						prompt: idea.prompt,
-						parentStep: idea.parentStep,
-						fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
-						status: "alive",
-					}),
+					makeRecord(
+						"idea",
+						{
+							title: idea.title,
+							prompt: idea.prompt,
+							parentStep: idea.parentStep,
+							fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
+							status: "alive",
+						},
+						(idea.evidence as string[] | undefined) ?? [],
+					),
 				);
 			});
 		}
@@ -320,6 +362,27 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 		}
 	}
 
+	// -- globally shareable structured facts ----------------------------------
+	if (input.facts !== undefined) {
+		if (!Array.isArray(input.facts)) {
+			rejected.push({ collection: "facts", index: -1, reason: "facts is not an array" });
+		} else {
+			input.facts.forEach((entry, index) => {
+				if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+					rejected.push({ collection: "facts", index, reason: "fact is not an object" });
+					return;
+				}
+				const fact = entry as Record<string, unknown>;
+				if (!stringArray(fact.evidence) || fact.evidence.length === 0) {
+					rejected.push({ collection: "facts", index, reason: "fact requires evidence record IDs" });
+					return;
+				}
+				const { evidence, ...payload } = fact;
+				records.push(makeRecord("fact", payload, evidence));
+			});
+		}
+	}
+
 	// -- solutionProof (§6) ----------------------------------------------------
 	let proofValid = false;
 	if (input.solutionProof !== undefined) {
@@ -347,7 +410,7 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 				makeRecord(
 					"flag",
 					{
-						status: "verified",
+						status: "candidate",
 						source: proof.source,
 						...(nonEmpty(proof.target) ? { target: proof.target } : {}),
 						command: proof.command,

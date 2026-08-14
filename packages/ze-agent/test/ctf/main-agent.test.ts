@@ -252,7 +252,7 @@ describe("forestDigest (§7)", () => {
 			],
 		};
 		const digest = forestDigest(forest, 3000 + 121 * 1000, 120, 2);
-		expect(digest).toContain("t1/a0: flag1: \"flag{a}\"; flag2: open");
+		expect(digest).toContain('t1/a0: flag1: "flag{a}"; flag2: open');
 		expect(digest).toContain("claimed attack surface");
 		expect(digest).toContain('claimed: https://target.htb:8080 http sqli — flag "flag{a}" by t1/a0');
 		// missing context segments are omitted, not rendered as holes

@@ -374,7 +374,13 @@ describe("supervisor launches (§13.9)", () => {
 				state: { runID: "", trees: {}, budgets: DEFAULT_BUDGETS },
 				revive: vi.fn(async () => ({ ok: true })),
 				wake: vi.fn(async () => ({ ok: true })),
+				steer: vi.fn(async () => ({ ok: true, directionId: "direction-1" })),
+				resolveHardWall: vi.fn(async () => ({ ok: true })),
+				killAgent: vi.fn(async () => ({ ok: true, killed: [] })),
 				updateBudgets: vi.fn(async () => ({ ok: true })),
+				confirmFlag: vi.fn(async () => ({ ok: true })),
+				rejectFlag: vi.fn(async () => ({ ok: true })),
+				flagQueue: () => ({ pending: [], rejected: [], flagCount: 1, slots: [], trees: [] }),
 			});
 			const engineA = mkEngine();
 			const engineB = mkEngine();
@@ -414,7 +420,7 @@ describe("supervisor launches (§13.9)", () => {
 		}
 	});
 
-	it("drives wake and revive from the console input line (§13.9, §14.19)", async () => {
+	it("drives wake, kill (F15), and revive from the console input line (§13.9, §14.19)", async () => {
 		const scripts: Record<string, ScriptStep[]> = {
 			main: [
 				submit(seedProposalsPayload(["seed A", 9], ["seed B", 8]), "submit_seeds"),
@@ -471,6 +477,18 @@ describe("supervisor launches (§13.9)", () => {
 				};
 				return tree.tree.records["t1/r1"]?.payload?.status === "alive";
 			}, 30_000);
+
+			// F15: kill t2's root via the console input line — the seed idea dies
+			// and the tree with it (t1 is alive again, so the run stays active).
+			const kill = await post(plane, `/api/runs/${runID}/console/input`, { line: "kill t2/a0" });
+			expect(kill.status).toBe(200);
+			expect(((await kill.json()) as { ok: boolean }).ok).toBe(true);
+			await waitFor(async () => {
+				const forest = (await getJSON(plane, `/api/runs/${runID}/forest`)) as {
+					trees: { root: string; dead: boolean }[];
+				};
+				return forest.trees.find((tree) => tree.root === "t2/a0")?.dead === true;
+			});
 		} finally {
 			await manager.shutdown();
 			await plane.close();

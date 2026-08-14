@@ -65,7 +65,7 @@ export function flagProofProblem(
 	expectedSource: "local" | "remote",
 	flagTemplate?: string,
 ): string | undefined {
-	if (payload.status !== "verified") return 'status is not "verified"';
+	if (payload.status !== "candidate") return 'status is not "candidate"';
 	if (payload.source !== expectedSource) return `proof source is not "${expectedSource}"`;
 	const candidate = payload.candidateFlag;
 	if (!isNonEmptyString(candidate)) return "candidateFlag is empty";

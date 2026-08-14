@@ -31,6 +31,7 @@
  * clamp logic and are unit-tested without a harness.
  */
 
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	createLoadSkillTool,
@@ -38,12 +39,13 @@ import {
 	createSaveArtifactTool,
 	type RunnerToolContext,
 } from "./agent-runner.ts";
+import { agentWorkDir } from "./blackboard.ts";
+import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
-	createBashTool,
 	createEditTool,
 	createJsonlSessionStore,
 	createReadTool,
@@ -164,8 +166,8 @@ export function clampScoutBashTimeout(
 function createMainBashTool(
 	getPhase: () => MainPhase | undefined,
 	commandCapSec: number,
+	inner: AgentHarnessTool<any, any, any>,
 ): AgentHarnessTool<any, any, any> {
-	const inner = createBashTool();
 	return {
 		...inner,
 		execute: (toolCallId, params, signal, onUpdate, context) => {
@@ -369,7 +371,13 @@ function ageSec(now: number, ts: number): string {
  * and with no context at all the line reduces to the state and the tree.
  */
 function claimedLine(
-	entry: { readonly tree: string; readonly target?: string; readonly port?: string; readonly service?: string; readonly vuln?: string },
+	entry: {
+		readonly tree: string;
+		readonly target?: string;
+		readonly port?: string;
+		readonly service?: string;
+		readonly vuln?: string;
+	},
 	flag: string,
 	state: "flag" | "pending",
 ): string {
@@ -439,6 +447,13 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 		for (const line of claimed) lines.push(`  ${line}`);
 	}
 
+	if ((forest.sharedFacts ?? []).length > 0) {
+		lines.push("global structured facts (evidence-backed cross-tree collaboration; do not duplicate this ground):");
+		for (const fact of [...(forest.sharedFacts ?? [])].sort((a, b) => b.ts - a.ts).slice(0, 32)) {
+			lines.push(`  ${fact.key} from ${fact.tree}/${fact.recordId}: ${JSON.stringify(fact.payload)}`);
+		}
+	}
+
 	const leftovers = forest.leftoverSeeds ?? [];
 	if (leftovers.length > 0) {
 		lines.push("leftover seeds (plant by index):");
@@ -455,14 +470,18 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 	const pendingFlags = forest.pendingFlags ?? [];
 	const rejectedFlags = forest.rejectedFlags ?? [];
 	if (pendingFlags.length > 0 || rejectedFlags.length > 0) {
-		lines.push("flag candidates (operator queue — the human operator accepts or rejects; never finish while pending):");
+		lines.push(
+			"flag candidates (operator queue — the human operator accepts or rejects; never finish while pending):",
+		);
 		for (const entry of pendingFlags) {
 			lines.push(
 				`  PENDING ${entry.recordId} [${entry.tree}]${entry.slot !== undefined ? ` (slot ${entry.slot})` : ""}: "${entry.candidateFlag}" — proof command: ${entry.command}`,
 			);
 		}
 		for (const entry of rejectedFlags) {
-			lines.push(`  REJECTED "${entry.candidateFlag}" (${entry.recordId}) — ${entry.reason}; the string stays rejected`);
+			lines.push(
+				`  REJECTED "${entry.candidateFlag}" (${entry.recordId}) — ${entry.reason}; the string stays rejected`,
+			);
 		}
 	}
 
@@ -555,6 +574,9 @@ export class MainAgent {
 		const { deps } = this;
 		const env = new NodeExecutionEnv({ cwd: deps.worktree });
 		const sessionsRoot = join(deps.runDir, "main", "sessions");
+		// F17: the Scout's scratch directory, created idempotently.
+		const workDir = agentWorkDir(deps.runDir, "scout");
+		await mkdir(workDir, { recursive: true });
 		const store = createJsonlSessionStore({ fs: env, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: "main",
@@ -574,7 +596,11 @@ export class MainAgent {
 		// All tools are installed once; the phase controller only changes the
 		// active allowlist (§13.10.5). The bash tool carries the Scout clamp.
 		const tools: AgentHarnessTool<any, any, any>[] = [
-			createMainBashTool(() => this.handle?.phase, deps.budgets.mainReconCommandTimeoutSec),
+			createMainBashTool(
+				() => this.handle?.phase,
+				deps.budgets.mainReconCommandTimeoutSec,
+				createIsolatedBashTool(deps.scope, deps.worktree, workDir),
+			),
 			createReadTool(),
 			createWriteTool(),
 			createEditTool(),
@@ -597,6 +623,7 @@ export class MainAgent {
 				systemPrompt: mainAgentSystemPrompt(
 					deps.scope,
 					deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
+					executionWorkDir(deps.scope, workDir),
 				),
 				streamOptions,
 				activeToolNames: [
@@ -682,7 +709,10 @@ export class MainAgent {
 	 * (mainReconCommandTimeoutSec). Resolves with the submit_seeds details,
 	 * or undefined when the pass ended without a submission.
 	 */
-	private async runScout(handle: MainHandle, options: { direction?: string; claimed?: readonly string[] }): Promise<unknown | undefined> {
+	private async runScout(
+		handle: MainHandle,
+		options: { direction?: string; claimed?: readonly string[] },
+	): Promise<unknown | undefined> {
 		const { budgets } = this.deps;
 		await this.enterPhase(
 			handle,

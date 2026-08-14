@@ -12,6 +12,32 @@ function ctx(overrides: Partial<NormalizeContext> = {}): NormalizeContext {
 }
 
 describe("normalizeTurnOutput (§14.12, §17)", () => {
+	it("normalizes structured facts with explicit evidence references", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "executed",
+				facts: [
+					{
+						factType: "service",
+						subject: "service:target:443",
+						asset: "asset:target",
+						service: "https",
+						port: 443,
+						protocol: "tcp",
+						evidence: ["t1/r1"],
+					},
+				],
+			},
+			ctx(),
+		);
+		expect(result.records).toContainEqual(
+			expect.objectContaining({
+				kind: "fact",
+				refs: ["t1/r1"],
+				payload: expect.objectContaining({ subject: "service:target:443" }),
+			}),
+		);
+	});
 	it("rejects malformed entries without dropping valid ones", () => {
 		const result = normalizeTurnOutput(
 			{
@@ -110,7 +136,7 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		expect(observation.payload).toMatchObject({ source: "remote", summary: "server answered flag{real}" });
 		expect(flag.kind).toBe("flag");
 		expect(flag.refs).toEqual([observation.id]);
-		expect(flag.payload).toMatchObject({ status: "verified", source: "remote", candidateFlag: "flag{real}" });
+		expect(flag.payload).toMatchObject({ status: "candidate", source: "remote", candidateFlag: "flag{real}" });
 	});
 
 	it("accepts a local solution proof without a target", () => {

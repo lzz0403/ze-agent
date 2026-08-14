@@ -12,7 +12,7 @@ import { sectionTitle } from "../../components/kit.js";
 import { toast } from "../../components/toast.js";
 
 const INPUT_HINT =
-	'revive <recordID> <原因> · wake <agentID> · flag accept/reject <recordID> · quit —— 与 CLI 行语义一致；若有挂起问题，该行将作为回答。';
+	'revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit —— 与 CLI 行语义一致；若有挂起问题，该行将作为回答。';
 
 export async function mount(el, ctx) {
 	const { runID, stream } = ctx;
@@ -25,7 +25,7 @@ export async function mount(el, ctx) {
 	// --- persistent form regions (never re-created after mount) ------------
 	const input = h("input", {
 		name: "line",
-		placeholder: "revive <recordID> <原因> · wake <agentID> · flag accept/reject <recordID> · quit",
+		placeholder: "revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit",
 		autocomplete: "off",
 		required: true,
 	});
@@ -82,19 +82,25 @@ export async function mount(el, ctx) {
 	// --- §14.9/F12 operator flag queue -------------------------------------
 	const flagsUrl = `/api/runs/${encodeURIComponent(runID)}/flags`;
 
-	async function decideFlag(entry, action, flagCount) {
+	async function decideFlag(entry, action, flagCount, slots) {
 		try {
 			if (action === "accept") {
-				// F13 multi-slot: let the operator assign/override the slot;
-				// empty keeps the candidate's declared slot.
 				let slot;
 				if (flagCount > 1) {
+					// F16: always offer the slot choice — the candidate's tree
+					// open slots are listed; the default is the declared slot
+					// when it is still open, else the first open one (an empty
+					// answer keeps the default).
+					const filled = new Set((slots ?? []).filter((filled_) => filled_.tree === entry.tree).map((filled_) => filled_.slot));
+					const open = Array.from({ length: flagCount }, (_, index) => `flag${index + 1}`).filter((name) => !filled.has(name));
+					const fallback = entry.slot && open.includes(entry.slot) ? entry.slot : open[0];
 					const answer = prompt(
-						`确认候选 ${entry.recordId} 到哪个槽位？（flag1..flag${flagCount}；留空 = 沿用候选声明${entry.slot ? ` ${entry.slot}` : "（未声明）"}；取消 = 不操作）:`,
-						entry.slot ?? "",
+						`确认候选 ${entry.recordId} 到哪个槽位？（${entry.tree} 空槽: ${open.length > 0 ? open.join(", ") : "无"}；候选声明${entry.slot ? ` ${entry.slot}` : "（未声明）"}；留空 = ${fallback ?? "沿用声明"}；取消 = 不操作）:`,
+						fallback ?? entry.slot ?? "",
 					);
 					if (answer === null) return;
-					if (answer.trim()) slot = answer.trim();
+					const chosen = answer.trim();
+					slot = chosen !== "" ? chosen : fallback;
 				}
 				await post(`${flagsUrl}/accept`, slot ? { recordId: entry.recordId, slot } : { recordId: entry.recordId });
 				toast(`已确认 flag：${entry.candidateFlag}`);
@@ -204,12 +210,12 @@ export async function mount(el, ctx) {
 							{ class: "row" },
 							h(
 								"button",
-								{ class: "btn primary small", type: "button", onclick: () => decideFlag(entry, "accept", flagCount) },
+								{ class: "btn primary small", type: "button", onclick: () => decideFlag(entry, "accept", flagCount, slots) },
 								"确认",
 							),
 							h(
 								"button",
-								{ class: "btn danger small", type: "button", onclick: () => decideFlag(entry, "reject", flagCount) },
+								{ class: "btn danger small", type: "button", onclick: () => decideFlag(entry, "reject", flagCount, slots) },
 								"拒绝",
 							),
 						),
@@ -299,7 +305,7 @@ export async function mount(el, ctx) {
 		sendBtn.disabled = closed;
 		input.placeholder = closed
 			? "运行已结束，控制台输入已关闭"
-			: "revive <recordID> <原因> · wake <agentID> · flag accept/reject <recordID> · quit";
+			: "revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit";
 	}
 
 	const offFeed = stream.on("*", (event) => feed.add(event));

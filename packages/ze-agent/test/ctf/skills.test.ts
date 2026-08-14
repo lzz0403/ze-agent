@@ -6,8 +6,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EMBEDDED_SKILLS } from "../../src/ctf/skills-embedded.ts";
 import { discoverSkills, getBundledSkillsDir, getUserSkillsDir } from "../../src/ctf/skills.ts";
+import { EMBEDDED_SKILLS } from "../../src/ctf/skills-embedded.ts";
 
 let skillsDir: string;
 let bundledDir: string;
@@ -27,7 +27,19 @@ async function dropSkill(dir: string, frontmatter: string, body = "skill body\n"
 	await writeFile(join(skillsDir, dir, "SKILL.md"), `---\n${frontmatter}\n---\n${body}`, "utf8");
 }
 
-const BUNDLED_NAMES = ["ctf-web", "re-unicorn-emulation"];
+const BUNDLED_NAMES = [
+	"binary-exploitation",
+	"cryptanalysis",
+	"ctf-web",
+	"forensics",
+	"lateral-movement",
+	"network-enumeration",
+	"privilege-escalation",
+	"re-unicorn-emulation",
+	"reverse-engineering",
+	"web-enumeration",
+	"web-exploitation",
+];
 
 describe("discoverSkills (§13.7)", () => {
 	it("discovers a skill dropped into the user library directory", async () => {

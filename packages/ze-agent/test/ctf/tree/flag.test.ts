@@ -6,7 +6,7 @@ const REAL_FLAG = "flag{a7b3c9d2e1f048aa95c1e77b04d2f981}";
 
 function remoteProof(overrides: Record<string, unknown> = {}) {
 	return {
-		status: "verified",
+		status: "candidate",
 		source: "remote",
 		target: "http://ctf.lab:8080/login",
 		command: "sqlmap -u 'http://ctf.lab:8080/login?id=1' --dump",

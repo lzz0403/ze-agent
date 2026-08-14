@@ -10,6 +10,7 @@ import {
 	createLiveModelsFromEnv,
 	InteractiveConsole,
 	parseFlagCommand,
+	parseKillCommand,
 	parseReviveCommand,
 	type ReviveTarget,
 } from "../../src/ctf/run.ts";
@@ -37,15 +38,36 @@ describe("parseReviveCommand (§14.19)", () => {
 	});
 });
 
+describe("parseKillCommand (F15)", () => {
+	it("parses `kill <agentID>`", () => {
+		expect(parseKillCommand("kill t2/a0")).toBe("t2/a0");
+		expect(parseKillCommand("  Kill   t1/a3  ")).toBe("t1/a3");
+	});
+
+	it("rejects malformed kill lines", () => {
+		expect(parseKillCommand("kill")).toBe("invalid");
+		expect(parseKillCommand("kill   ")).toBe("invalid");
+		expect(parseKillCommand("kill t1/a0 extra")).toBe("invalid");
+	});
+
+	it("ignores non-kill lines", () => {
+		expect(parseKillCommand("killer t1/a0")).toBeUndefined();
+		expect(parseKillCommand("hello")).toBeUndefined();
+		expect(parseKillCommand("")).toBeUndefined();
+	});
+});
+
 function makeConsole(
 	lines: string[],
 	reviveResult: { ok: boolean; error?: string } = { ok: true },
 	queueOptions: { flagCount?: number; slots?: FlagSlot[]; trees?: string[] } = {},
+	killResult: { ok: boolean; killed?: string[]; error?: string } = { ok: true },
 ) {
 	const queue = [...lines];
 	const prints: string[] = [];
 	const reviveCalls: [string, string][] = [];
 	const flagCalls: [string, string, string?][] = [];
+	const killCalls: string[] = [];
 	let pending: PendingFlag[] = [];
 	const rejected: RejectedFlag[] = [];
 	const queueFlagCount = queueOptions.flagCount ?? 1;
@@ -55,6 +77,10 @@ function makeConsole(
 		revive: async (recordID, reason) => {
 			reviveCalls.push([recordID, reason]);
 			return reviveResult;
+		},
+		killAgent: async (agentID) => {
+			killCalls.push(agentID);
+			return killResult.ok ? { ...killResult, killed: killResult.killed ?? [agentID] } : killResult;
 		},
 		confirmFlag: async (recordId, slot) => {
 			flagCalls.push(slot === undefined ? ["accept", recordId] : ["accept", recordId, slot]);
@@ -79,7 +105,15 @@ function makeConsole(
 		ctl,
 		(text) => prints.push(text),
 	);
-	return { console_, prints, reviveCalls, flagCalls, ctl, seedPending: (entry: PendingFlag) => pending.push(entry) };
+	return {
+		console_,
+		prints,
+		reviveCalls,
+		flagCalls,
+		killCalls,
+		ctl,
+		seedPending: (entry: PendingFlag) => pending.push(entry),
+	};
 }
 
 describe("InteractiveConsole (§14.19 input layer)", () => {
@@ -116,6 +150,30 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 		expect(ctl.signal.aborted).toBe(true);
 	});
 
+	it("intercepts kill before prompt dispatch and forwards it to the engine (F15)", async () => {
+		const { console_, prints, killCalls } = makeConsole(["kill t2/a0"], { ok: true }, {}, { ok: true });
+		await console_.run();
+		expect(killCalls).toEqual(["t2/a0"]);
+		expect(prints.some((p) => p.includes("shut down t2/a0"))).toBe(true);
+	});
+
+	it("kill prints the descendant count and the rejection reason", async () => {
+		const cascade = makeConsole(["kill t1/a0"], { ok: true }, {}, { ok: true, killed: ["t1/a0", "t1/a1", "t1/a2"] });
+		await cascade.console_.run();
+		expect(cascade.prints.some((p) => p.includes("shut down t1/a0 (+2 descendants)"))).toBe(true);
+
+		const rejected = makeConsole(["kill t1/a0"], { ok: true }, {}, { ok: false, error: "t1/a0 is already dead" });
+		await rejected.console_.run();
+		expect(rejected.prints.some((p) => p.includes("shutdown rejected") && p.includes("already dead"))).toBe(true);
+	});
+
+	it("a malformed kill line prints usage and never reaches the engine", async () => {
+		const { console_, prints, killCalls } = makeConsole(["kill"]);
+		await console_.run();
+		expect(killCalls).toHaveLength(0);
+		expect(prints.some((p) => p.includes("usage: kill"))).toBe(true);
+	});
+
 	it("a pending §14.17 question consumes the next line, even one shaped like a command", async () => {
 		const { console_, reviveCalls } = makeConsole(["revive t2/r7 not-a-command-the-answer"]);
 		const answer = console_.ask("describe a starting point:");
@@ -133,6 +191,7 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 			() => new Promise<string | undefined>(() => undefined), // never resolves
 			{
 				revive: async () => ({ ok: true }),
+				killAgent: async () => ({ ok: true, killed: [] }),
 				confirmFlag: async () => ({ ok: true }),
 				rejectFlag: async () => ({ ok: true }),
 				flagQueue: () => ({ pending: [], rejected: [], flagCount: 1, slots: [], trees: [] }),
@@ -151,7 +210,11 @@ describe("parseFlagCommand (§14.9/F12)", () => {
 		expect(parseFlagCommand("flag")).toEqual({ action: "list" });
 		expect(parseFlagCommand("  FLAG   ")).toEqual({ action: "list" });
 		expect(parseFlagCommand("flag accept t1/r5")).toEqual({ action: "accept", recordId: "t1/r5" });
-		expect(parseFlagCommand("flag accept t1/r5 flag2")).toEqual({ action: "accept", recordId: "t1/r5", slot: "flag2" });
+		expect(parseFlagCommand("flag accept t1/r5 flag2")).toEqual({
+			action: "accept",
+			recordId: "t1/r5",
+			slot: "flag2",
+		});
 		expect(parseFlagCommand("flag reject t1/r5")).toEqual({
 			action: "reject",
 			recordId: "t1/r5",
@@ -204,23 +267,27 @@ describe("InteractiveConsole flag commands (§14.9/F12)", () => {
 	});
 
 	it("`flag` renders per-tree slot occupancy above the pending queue (F13/F14)", async () => {
-		const { console_, prints, seedPending } = makeConsole(["flag"], { ok: true }, {
-			flagCount: 2,
-			trees: ["t1/a0", "t2/a0"],
-			slots: [
-				{
-					slot: "flag1",
-					flag: "flag{abc}",
-					tree: "t1/a0",
-					recordId: "t1/r3",
-					target: "https://target.htb",
-					port: "8080",
-					service: "http",
-					vuln: "sqli",
-					at: 1,
-				},
-			],
-		});
+		const { console_, prints, seedPending } = makeConsole(
+			["flag"],
+			{ ok: true },
+			{
+				flagCount: 2,
+				trees: ["t1/a0", "t2/a0"],
+				slots: [
+					{
+						slot: "flag1",
+						flag: "flag{abc}",
+						tree: "t1/a0",
+						recordId: "t1/r3",
+						target: "https://target.htb",
+						port: "8080",
+						service: "http",
+						vuln: "sqli",
+						at: 1,
+					},
+				],
+			},
+		);
 		seedPending({
 			recordId: "t2/r5",
 			tree: "t2/a0",
@@ -244,7 +311,10 @@ describe("InteractiveConsole flag commands (§14.9/F12)", () => {
 	});
 
 	it("`flag reject` forwards the default and the explicit reason", async () => {
-		const { console_, prints, flagCalls, seedPending } = makeConsole(["flag reject t1/r5", "flag reject t1/r6 made up"]);
+		const { console_, prints, flagCalls, seedPending } = makeConsole([
+			"flag reject t1/r5",
+			"flag reject t1/r6 made up",
+		]);
 		seedPending({ recordId: "t1/r5", tree: "t1/a0", candidateFlag: "flag{abc}", command: "cat /flag", at: 1 });
 		seedPending({ recordId: "t1/r6", tree: "t1/a0", candidateFlag: "flag{def}", command: "./solve", at: 2 });
 		await console_.run();

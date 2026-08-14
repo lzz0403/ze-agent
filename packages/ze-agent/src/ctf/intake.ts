@@ -189,7 +189,12 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 		}
 	}
 	if (doc.flagCount !== undefined) {
-		if (typeof doc.flagCount !== "number" || !Number.isInteger(doc.flagCount) || doc.flagCount < 1 || doc.flagCount > 32) {
+		if (
+			typeof doc.flagCount !== "number" ||
+			!Number.isInteger(doc.flagCount) ||
+			doc.flagCount < 1 ||
+			doc.flagCount > 32
+		) {
 			problems.push(`${origin}: "flagCount" must be an integer between 1 and 32`);
 		} else {
 			scope.flagCount = doc.flagCount;

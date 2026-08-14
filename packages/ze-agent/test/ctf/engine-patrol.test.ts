@@ -478,7 +478,9 @@ describe("flag end (§6, §14.9/F12)", () => {
 
 		// the main agent sees the queue in the digest and tries to finish — refused
 		await waitFor(() => (rig.engine.state.pendingFlags ?? []).length === 1);
-		await waitFor(() => rig.events.some((e) => e.type === "finish" && e.message.includes("awaits operator confirmation")));
+		await waitFor(() =>
+			rig.events.some((e) => e.type === "finish" && e.message.includes("awaits operator confirmation")),
+		);
 		expect(rig.engine.state.flag).toBeUndefined();
 
 		// only the operator's decision releases the run
@@ -522,8 +524,9 @@ describe("flag end (§6, §14.9/F12)", () => {
 		// partial confirmations fill per-tree slots — the run keeps going
 		await waitFor(() => (rig.engine.state.pendingFlags ?? []).length === 4);
 		const confirm = async (tree: string, slot: string) => {
-			const recordId = rig.engine.state.pendingFlags!.find((entry) => entry.tree === tree && entry.slot === slot)!
-				.recordId;
+			const recordId = rig.engine.state.pendingFlags!.find(
+				(entry) => entry.tree === tree && entry.slot === slot,
+			)!.recordId;
 			expect((await rig.engine.confirmFlag(recordId)).ok).toBe(true);
 		};
 		await confirm("t1/a0", "flag1");
@@ -582,9 +585,9 @@ describe("flag end (§6, §14.9/F12)", () => {
 
 		const result = await run;
 		expect(result.end).toBe("finished");
-		expect(
-			rig.events.some((e) => e.type === "finish" && e.message.includes("flag slots by tree: t1/a0 1/2")),
-		).toBe(true);
+		expect(rig.events.some((e) => e.type === "finish" && e.message.includes("flag slots by tree: t1/a0 1/2"))).toBe(
+			true,
+		);
 	});
 });
 

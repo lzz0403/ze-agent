@@ -19,6 +19,8 @@ export type RecordKind =
 	| "idea" // proposed next step: title, prompt, fingerprint, status
 	| "exhaustion" // agent -> parent: blockedAt, progress, missing, tried
 	| "flag" // candidate flag with remote proof fields
+	| "tool-evidence" // orchestrator-captured tool input/output digest
+	| "fact" // structured, evidence-backed fact promoted to the global registry
 	| "note"; // free-form, low-priority
 
 export interface BlackboardRecord {
@@ -86,7 +88,7 @@ export interface ObservationPayload {
 
 /** payload of a "flag" record — local or remote proof (§6). */
 export interface FlagPayload {
-	readonly status: string;
+	readonly status: "candidate";
 	readonly source: "local" | "remote";
 	readonly target?: string;
 	readonly command: string; // the executed command
@@ -98,6 +100,86 @@ export interface FlagPayload {
 	readonly port?: string;
 	readonly service?: string;
 	readonly vuln?: string;
+}
+
+export interface ToolEvidencePayload {
+	readonly tool: string;
+	readonly input: string;
+	readonly outputPreview: string;
+	readonly outputSha256: string;
+	readonly isError: boolean;
+	readonly fullOutputPath?: string;
+}
+
+export interface FlagVerification {
+	readonly recordId: string;
+	readonly tree: string;
+	readonly status: "passed" | "failed";
+	readonly reason?: string;
+	readonly at: number;
+}
+
+export type SharedFactType = "asset" | "service" | "finding" | "access" | "route" | "credential" | "session";
+
+export interface SharedFactPayload {
+	readonly factType: SharedFactType;
+	readonly subject: string;
+	readonly asset?: string;
+	readonly address?: string;
+	readonly assetType?: "host" | "domain" | "url" | "network" | "application";
+	readonly port?: number;
+	readonly protocol?: "tcp" | "udp" | "http" | "https" | "other";
+	readonly service?: string;
+	readonly version?: string;
+	readonly title?: string;
+	readonly category?: string;
+	readonly status?: "observed" | "suspected" | "confirmed" | "exploited";
+	readonly severity?: "info" | "low" | "medium" | "high" | "critical";
+	readonly level?: "user" | "admin" | "root" | "system";
+	readonly method?: string;
+	readonly from?: string;
+	readonly to?: string;
+	readonly relation?: "reachable" | "resolves-to" | "hosts" | "proxies-to" | "trusts";
+	readonly principal?: string;
+	readonly secretType?: "password" | "hash" | "token" | "key" | "certificate" | "other";
+	/** Artifact/vault reference only; raw secrets are forbidden in shared facts. */
+	readonly secretRef?: string;
+	readonly credentialStatus?: "unknown" | "valid" | "invalid" | "rotated";
+	readonly sessionType?: "shell" | "ssh" | "web" | "api" | "database" | "vpn" | "other";
+	readonly endpoint?: string;
+	readonly credentialId?: string;
+	readonly sessionStatus?: "active" | "expired" | "closed";
+}
+
+export interface SharedFact {
+	readonly key: string;
+	readonly tree: string;
+	readonly recordId: string;
+	readonly lineage: Lineage;
+	readonly ts: number;
+	readonly refs?: readonly string[];
+	readonly payload: SharedFactPayload;
+}
+
+export interface AssetGraphNode {
+	readonly id: string;
+	readonly kind: "asset" | "service" | "finding" | "access" | "credential" | "session";
+	readonly label: string;
+	readonly factKeys: readonly string[];
+	readonly data: Record<string, string | number>;
+}
+
+export interface AssetGraphEdge {
+	readonly id: string;
+	readonly from: string;
+	readonly to: string;
+	readonly relation: string;
+	readonly factKey: string;
+}
+
+export interface AssetGraph {
+	readonly nodes: readonly AssetGraphNode[];
+	readonly edges: readonly AssetGraphEdge[];
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +279,67 @@ export interface FlagSlot {
 	readonly at: number;
 }
 
+export interface OperatorDirection {
+	readonly id: string;
+	readonly text: string;
+	readonly tree?: string;
+	readonly at: number;
+}
+
+export type HardWallKind = "target-unreachable" | "uniform-error" | "global-waf";
+
+export interface HardWallState {
+	readonly signature: string;
+	readonly kind: HardWallKind;
+	readonly asset: string;
+	readonly trees: readonly string[];
+	readonly detectedAt: number;
+	readonly status: "active" | "continued" | "steered" | "aborted";
+	readonly direction?: string;
+}
+
+export interface CredentialEntity {
+	readonly id: string;
+	readonly tree: string;
+	readonly recordId: string;
+	readonly principal: string;
+	readonly asset?: string;
+	readonly secretType: NonNullable<SharedFactPayload["secretType"]>;
+	readonly secretRef: string;
+	readonly status: NonNullable<SharedFactPayload["credentialStatus"]>;
+	readonly refs: readonly string[];
+	readonly ts: number;
+}
+
+export interface SessionEntity {
+	readonly id: string;
+	readonly tree: string;
+	readonly recordId: string;
+	readonly asset: string;
+	readonly sessionType: NonNullable<SharedFactPayload["sessionType"]>;
+	readonly endpoint?: string;
+	readonly principal?: string;
+	readonly credentialId?: string;
+	readonly status: NonNullable<SharedFactPayload["sessionStatus"]>;
+	readonly refs: readonly string[];
+	readonly ts: number;
+}
+
+export type CampaignPhase =
+	| "seeding"
+	| "running"
+	| "paused-hard-wall"
+	| "awaiting-operator"
+	| "terminal"
+	| "finished"
+	| "aborted";
+
+export interface CampaignState {
+	readonly phase: CampaignPhase;
+	readonly changedAt: number;
+	readonly reason?: string;
+}
+
 export interface Forest {
 	readonly runID: string;
 	readonly trees: Record<string, Tree>;
@@ -214,6 +357,17 @@ export interface Forest {
 	readonly rejectedFlags?: readonly RejectedFlag[];
 	/** F13/F14 multi-slot mode: operator-confirmed flag slots (per-tree flag1..flagN). */
 	readonly flagSlots?: readonly FlagSlot[];
+	/** Evidence-backed cross-tree facts; free-form reasoning never enters this registry. */
+	readonly sharedFacts?: readonly SharedFact[];
+	/** Explicit operator steering; unlike model reasoning this is intentionally broadcast. */
+	readonly directions?: readonly OperatorDirection[];
+	/** Deterministic environmental blockers and their operator resolutions. */
+	readonly hardWalls?: readonly HardWallState[];
+	/** Deterministic proof-gate results, separate from candidates and operator decisions. */
+	readonly flagVerifications?: readonly FlagVerification[];
+	readonly credentials?: readonly CredentialEntity[];
+	readonly sessions?: readonly SessionEntity[];
+	readonly campaign?: CampaignState;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,12 +418,20 @@ export interface ProjectionCaps {
 	readonly observations: number; // tree-wide observations, newest first (§4.3: ≤16)
 	readonly claims: number; // verified/supported claims (§4.3: ≤12)
 	readonly deadIdeas: number; // dead idea records with death reasons (§4.3: ≤12)
+	readonly sharedFacts: number;
+	readonly synthesisEvidence: number;
+	readonly directions: number;
+	readonly toolEvidence: number;
 }
 
 export const DEFAULT_PROJECTION_CAPS: ProjectionCaps = {
 	observations: 16,
 	claims: 12,
 	deadIdeas: 12,
+	sharedFacts: 24,
+	synthesisEvidence: 32,
+	directions: 4,
+	toolEvidence: 16,
 };
 
 /**
@@ -286,4 +448,12 @@ export interface Projection {
 	readonly deadIdeas: readonly BlackboardRecord[];
 	/** exhaustion records authored by the agent's children (refill raw material, §4.3.4). */
 	readonly childExhaustions: readonly BlackboardRecord[];
+	/** Cross-tree collaboration surface: structured facts only. */
+	readonly sharedFacts?: readonly SharedFact[];
+	/** Evidence in this agent's descendant subtree, used only by synthesis/refill turns. */
+	readonly synthesisEvidence?: readonly BlackboardRecord[];
+	/** Global or tree-targeted operator steering, newest first. */
+	readonly directions?: readonly OperatorDirection[];
+	/** Orchestrator-captured tool executions, newest first. */
+	readonly toolEvidence?: readonly BlackboardRecord[];
 }

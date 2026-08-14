@@ -21,6 +21,8 @@
  */
 
 import { normalizeIdeaKey } from "./fingerprint.ts";
+import { sharedFactProblem } from "./shared-facts.ts";
+import { refInsideAgentSubtree } from "./synthesis.ts";
 import type { BlackboardRecord, ExhaustionPayload, IdeaPayload, Tree } from "./types.ts";
 
 /** Type-narrowing accessor for an idea record's payload. */
@@ -111,6 +113,14 @@ function validateIdea(
 		if (idea.parentStep !== step) {
 			return `forward-only violation: parentStep "${idea.parentStep}" is not the author's own step "${step}"`;
 		}
+		for (const ref of record.refs) {
+			const evidence = tree.records[ref];
+			if (evidence === undefined) return `idea evidence "${ref}" is not on this tree`;
+			if (!["observation", "claim", "exhaustion", "tool-evidence"].includes(evidence.kind))
+				return `idea evidence "${ref}" is not usable synthesis evidence`;
+			if (!refInsideAgentSubtree(tree, record.author, evidence))
+				return `idea evidence "${ref}" is outside the author's subtree`;
+		}
 	}
 	return undefined;
 }
@@ -158,9 +168,18 @@ export function validateRecord(
 			return validateIdea(tree, record, batchFingerprints);
 		case "exhaustion":
 			return validateExhaustion(tree, record);
+		case "fact":
+			for (const ref of record.refs) {
+				const evidence = tree.records[ref];
+				if (evidence === undefined) return `structured fact evidence "${ref}" is not on this tree`;
+				if (evidence.kind !== "observation" && evidence.kind !== "claim" && evidence.kind !== "tool-evidence")
+					return `structured fact evidence "${ref}" is not an observation/claim/tool-evidence record`;
+			}
+			return sharedFactProblem(record.payload, record.refs);
 		case "observation":
 		case "claim":
 		case "flag":
+		case "tool-evidence":
 		case "note":
 			return undefined;
 		default:

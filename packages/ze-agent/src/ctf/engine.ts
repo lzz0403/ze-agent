@@ -27,8 +27,12 @@
  * the user. `revive` is the §5.6 user-revival entry.
  */
 
+import { mkdir } from "node:fs/promises";
 import type { AgentRunner, TurnOutcome, ValidateSubmission } from "./agent-runner.ts";
-import type { BlackboardStore } from "./blackboard.ts";
+import { agentWorkDir, type BlackboardStore } from "./blackboard.ts";
+import { controlCampaign } from "./campaign-control.ts";
+import { categoryProtocol } from "./category-protocol.ts";
+import { detectHardWall } from "./hard-wall.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { claimedSurfaceLines, forestDigest, type MainAgent, type PatrolDecision, selectSeeds } from "./main-agent.ts";
 import { normalizeTurnOutput } from "./output.ts";
@@ -38,7 +42,9 @@ import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { flagProofProblem } from "./tree/flag.ts";
 import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
 import { mergeRecords, validateRecord } from "./tree/merge.ts";
-import { projectionFor } from "./tree/projection.ts";
+import { projectionFor, wakeTarget } from "./tree/projection.ts";
+import { promoteSharedFacts } from "./tree/shared-facts.ts";
+import { synthesisEvidence, synthesisViable } from "./tree/synthesis.ts";
 import type {
 	BlackboardRecord,
 	Budgets,
@@ -89,6 +95,7 @@ export interface EngineEvent {
 		| "plant"
 		| "archive"
 		| "wake"
+		| "kill"
 		| "patrol"
 		| "revive"
 		| "turn"
@@ -122,6 +129,7 @@ export class Engine {
 	private readonly queuedAgents = new Set<string>();
 	private seq = 0;
 	private halted = false;
+	private paused = false;
 	private finished = false;
 	private applyChain: Promise<unknown> = Promise.resolve();
 	private quiescenceWaiters: (() => void)[] = [];
@@ -147,8 +155,29 @@ export class Engine {
 		return this.forest;
 	}
 
+	async enterTerminalPhase(reason = "forest execution ended"): Promise<void> {
+		await this.setCampaignPhase("terminal", reason);
+	}
+
+	async completeCampaign(aborted = false): Promise<void> {
+		await this.setCampaignPhase(
+			aborted ? "aborted" : "finished",
+			aborted ? "operator aborted" : "terminal phase complete",
+		);
+	}
+
 	private emit(type: EngineEvent["type"], message: string): void {
 		this.deps.onEvent?.({ type, message });
+	}
+
+	private async setCampaignPhase(phase: NonNullable<Forest["campaign"]>["phase"], reason?: string): Promise<void> {
+		await this.apply(async () => {
+			this.forest = {
+				...this.forest,
+				campaign: { phase, changedAt: this.now(), ...(reason !== undefined ? { reason } : {}) },
+			};
+			await this.deps.store.saveForest(this.forest);
+		});
 	}
 
 	// -- seeds ------------------------------------------------------------------
@@ -246,7 +275,7 @@ export class Engine {
 	}
 
 	private pump(): void {
-		while (!this.halted && this.running.size < this.budgets.maxConcurrentAgents) {
+		while (!this.halted && !this.paused && this.running.size < this.budgets.maxConcurrentAgents) {
 			// First queued turn whose agent is free. A turn waiting on a running
 			// agent (e.g. a §7 wake queued mid-turn) must not block other agents'
 			// turns — the per-agent mutex still holds because each agent queues at
@@ -362,12 +391,18 @@ export class Engine {
 					return { ...this.result(), end: "no-seeds" };
 				}
 			}
+			await this.setCampaignPhase("running", "forest scheduler active");
 			while (!this.halted && !this.finished && !signal?.aborted) {
-				await this.patrolTick(mainAgent);
+				await this.patrolTick(mainAgent, askUser);
 				if (this.halted || this.finished || signal?.aborted) break;
 				await this.patrolSleep(tickDelayMs, signal);
 			}
-			end = this.forest.flag !== undefined || this.allTreesSlotsComplete() ? "flag" : signal?.aborted ? "aborted" : "finished";
+			end =
+				this.forest.flag !== undefined || this.allTreesSlotsComplete()
+					? "flag"
+					: signal?.aborted
+						? "aborted"
+						: "finished";
 			return { ...this.result(), end };
 		} finally {
 			await this.markFinished(); // every end — flag, finished, aborted, no-seeds
@@ -431,7 +466,7 @@ export class Engine {
 	 * digest to the main agent and apply its decision (wakes / plants /
 	 * finish). A failed main-agent turn is a no-op tick, never evidence.
 	 */
-	private async patrolTick(mainAgent: MainAgent): Promise<void> {
+	private async patrolTick(mainAgent: MainAgent, askUser?: (question: string) => Promise<string>): Promise<void> {
 		await this.apply(async () => {
 			for (const tree of Object.values(this.forest.trees)) {
 				if (!tree.dead || tree.archived === true) continue;
@@ -443,15 +478,45 @@ export class Engine {
 		});
 		if (this.halted || this.forest.flag !== undefined) return;
 		if (Object.keys(this.forest.trees).length === 0) return;
+		const wall = detectHardWall(this.forest, this.now());
+		const knownWall = wall && (this.forest.hardWalls ?? []).find((entry) => entry.signature === wall.signature);
+		if (wall !== undefined && knownWall === undefined) {
+			await this.apply(async () => {
+				this.paused = true;
+				this.forest = {
+					...this.forest,
+					hardWalls: [...(this.forest.hardWalls ?? []), wall],
+					campaign: { phase: "paused-hard-wall", changedAt: this.now(), reason: wall.signature },
+				};
+				await this.deps.store.saveForest(this.forest);
+			});
+			this.emit(
+				"patrol",
+				`hard wall ${wall.signature} detected across ${wall.trees.join(", ")} — scheduling paused`,
+			);
+			if (askUser !== undefined) {
+				const answer = await askUser(
+					`Hard wall detected (${wall.kind} on ${wall.asset}). Reply continue, abort, or provide a steering direction:`,
+				);
+				const normalized = answer.trim();
+				if (/^abort$/i.test(normalized)) await this.resolveHardWall("abort");
+				else if (/^continue$/i.test(normalized) || normalized === "") await this.resolveHardWall("continue");
+				else await this.resolveHardWall("steer", normalized.replace(/^steer\s+/i, ""));
+			}
+			return;
+		}
+		if ((this.forest.hardWalls ?? []).some((entry) => entry.status === "active")) return;
 
 		const digest = forestDigest(this.forest, this.now(), this.budgets.patrolIntervalSec, this.flagCount());
 		const parsed = await mainAgent.patrolDecision(digest);
-		if (parsed === undefined) {
-			this.emit("patrol", "main-agent patrol turn failed — tick skipped (§5.5: not evidence)");
-			return;
-		}
-		for (const note of parsed.rejected) this.emit("patrol", `patrol decision entry rejected: ${note}`);
-		await this.applyDecision(parsed.decision);
+		if (parsed === undefined) this.emit("patrol", "main-agent patrol turn failed — deterministic control continues");
+		for (const note of parsed?.rejected ?? []) this.emit("patrol", `patrol decision entry rejected: ${note}`);
+		const controlled = controlCampaign(this.forest, parsed?.decision, this.budgets, this.now(), {
+			queuedAgentIDs: new Set(this.queue.map((turn) => turn.agentID)),
+			runningAgentIDs: this.running,
+		});
+		for (const note of controlled.notes) this.emit("patrol", note);
+		await this.applyDecision(controlled.decision);
 	}
 
 	/** Every tree dead and no turn queued or running — the §14.11 end barrier. */
@@ -635,6 +700,128 @@ export class Engine {
 		return { ok: true };
 	}
 
+	async steer(text: string, tree?: string): Promise<{ ok: boolean; error?: string; directionId?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — steering is no longer possible" };
+		const direction = text.trim();
+		if (direction === "") return { ok: false, error: "direction must be non-empty" };
+		if (tree !== undefined && this.forest.trees[tree] === undefined)
+			return { ok: false, error: `unknown tree "${tree}"` };
+		const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
+		await this.apply(async () => {
+			this.forest = {
+				...this.forest,
+				directions: [
+					...(this.forest.directions ?? []),
+					{ id, text: direction, ...(tree ? { tree } : {}), at: this.now() },
+				],
+			};
+			await this.deps.store.saveForest(this.forest);
+		});
+		for (const targetTree of Object.values(this.forest.trees)) {
+			if (targetTree.dead || (tree !== undefined && targetTree.root !== tree)) continue;
+			const target = wakeTarget(targetTree, this.budgets.maxConsecutiveAgentFailures);
+			if (target !== undefined)
+				this.schedule(targetTree.root, target, "wake", `Operator direction ${id}: ${direction}`);
+		}
+		this.emit("wake", `${id} applied${tree ? ` to ${tree}` : " globally"}: ${direction}`);
+		this.poke();
+		return { ok: true, directionId: id };
+	}
+
+	async resolveHardWall(
+		action: "continue" | "steer" | "abort",
+		direction?: string,
+	): Promise<{ ok: boolean; error?: string }> {
+		const active = [...(this.forest.hardWalls ?? [])].reverse().find((entry) => entry.status === "active");
+		if (active === undefined) return { ok: false, error: "no active hard wall" };
+		if (action === "steer" && (direction === undefined || direction.trim() === "")) {
+			return { ok: false, error: "steer requires a non-empty direction" };
+		}
+		await this.apply(async () => {
+			this.forest = {
+				...this.forest,
+				hardWalls: (this.forest.hardWalls ?? []).map((entry) =>
+					entry.signature === active.signature
+						? {
+								...entry,
+								status: action === "continue" ? "continued" : action === "steer" ? "steered" : "aborted",
+								...(direction ? { direction: direction.trim() } : {}),
+							}
+						: entry,
+				),
+				campaign: {
+					phase: action === "abort" ? "aborted" : "running",
+					changedAt: this.now(),
+					reason: `hard wall ${active.signature}: ${action}`,
+				},
+			};
+			await this.deps.store.saveForest(this.forest);
+		});
+		if (action === "abort") {
+			this.finished = true;
+			this.emit("finish", `operator aborted at hard wall ${active.signature}`);
+		} else {
+			this.paused = false;
+			if (action === "steer") await this.steer(direction ?? "");
+			this.emit("patrol", `hard wall ${active.signature} resolved: ${action}`);
+			this.pump();
+		}
+		this.poke();
+		return { ok: true };
+	}
+
+	/**
+	 * F15: operator shutdown — kill one agent and its whole descendant
+	 * subtree. In-flight turns are aborted and queued turns dropped first,
+	 * then the ideas flip leaf-first (killIdea's childrenDead guard demands
+	 * post-order), which flips every subtree agent's state to dead. Killing
+	 * the root kills the seed idea and with it the tree (§5.4). A turn
+	 * landing after the shutdown can neither resurrect the agent (the
+	 * failure/waiting landing paths respect the dead idea) nor spawn children
+	 * from it. Every killed record can be brought back individually with
+	 * revive (§5.6) — the cascade never deletes anything.
+	 */
+	async killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }> {
+		if (this.halted) return { ok: false, error: "the run has ended — shutdown is no longer possible" };
+		const tree = Object.values(this.forest.trees).find((candidate) => candidate.agents[agentID] !== undefined);
+		const agent = tree?.agents[agentID];
+		if (!tree || !agent) return { ok: false, error: `unknown agent "${agentID}"` };
+		if (tree.dead || agent.state === "dead") return { ok: false, error: `${agentID} is already dead` };
+		const subtree: string[] = [];
+		const collect = (id: string): void => {
+			subtree.push(id);
+			for (const child of tree.agents[id]?.children ?? []) collect(child);
+		};
+		collect(agentID);
+		const doomed = new Set(subtree);
+		for (const id of subtree) this.deps.runner.shutdown(id);
+		for (let i = this.queue.length - 1; i >= 0; i--) {
+			const turn = this.queue[i];
+			if (doomed.has(turn.agentID)) {
+				this.queuedAgents.delete(turn.agentID);
+				this.queue.splice(i, 1);
+			}
+		}
+		this.checkQuiescence(); // the dropped turns may have been the last ones
+		await this.apply(async () => {
+			let current = this.forest.trees[tree.root] ?? tree;
+			for (const id of [...subtree].reverse()) {
+				const ideaID = current.agents[id]?.ideaRecord;
+				if (ideaID === undefined || ideaDead(current, ideaID)) continue;
+				current = killIdea(current, ideaID, { reason: "operator shutdown", evidence: [], at: this.now() });
+			}
+			this.forest = { ...this.forest, trees: { ...this.forest.trees, [current.root]: current } };
+			await this.persist(current);
+		});
+		const descendants = subtree.length - 1;
+		this.emit(
+			"kill",
+			`operator shut down ${agentID}${descendants > 0 ? ` (+${descendants} descendants)` : ""}: ${subtree.join(", ")}`,
+		);
+		this.poke();
+		return { ok: true, killed: subtree };
+	}
+
 	// -- the operator flag queue (§14.9/F12) --------------------------------------
 
 	/**
@@ -693,6 +880,17 @@ export class Engine {
 		return roots.length > 0 && roots.every((root) => this.treeSlotsComplete(root));
 	}
 
+	private recordFlagVerification(recordId: string, tree: string, status: "passed" | "failed", reason?: string): void {
+		if ((this.forest.flagVerifications ?? []).some((entry) => entry.recordId === recordId)) return;
+		this.forest = {
+			...this.forest,
+			flagVerifications: [
+				...(this.forest.flagVerifications ?? []),
+				{ recordId, tree, status, ...(reason !== undefined ? { reason } : {}), at: this.now() },
+			],
+		};
+	}
+
 	/** Read-only view of the §14.9/F12 operator queue for the input layer/API. */
 	flagQueue(): {
 		flag?: string;
@@ -736,6 +934,7 @@ export class Engine {
 					...this.forest,
 					flag: pending.candidateFlag,
 					pendingFlags: (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId),
+					campaign: { phase: "awaiting-operator", changedAt: this.now(), reason: `flag ${recordId} confirmed` },
 				};
 				await this.deps.store.saveForest(this.forest);
 			});
@@ -776,6 +975,9 @@ export class Engine {
 			(entry) => entry.recordId !== recordId && entry.tree === pending.tree && entry.slot === target,
 		);
 		await this.apply(async () => {
+			const pendingFlags = (this.forest.pendingFlags ?? []).filter(
+				(entry) => entry.recordId !== recordId && !(entry.tree === pending.tree && entry.slot === target),
+			);
 			this.forest = {
 				...this.forest,
 				flagSlots: [
@@ -792,9 +994,12 @@ export class Engine {
 						at: this.now(),
 					},
 				],
-				pendingFlags: (this.forest.pendingFlags ?? []).filter(
-					(entry) => entry.recordId !== recordId && !(entry.tree === pending.tree && entry.slot === target),
-				),
+				pendingFlags,
+				campaign: {
+					phase: pendingFlags.length > 0 ? "awaiting-operator" : "running",
+					changedAt: this.now(),
+					reason: `${pending.tree} ${target} confirmed`,
+				},
 			};
 			await this.deps.store.saveForest(this.forest);
 		});
@@ -839,13 +1044,19 @@ export class Engine {
 		}
 		const text = reason.trim() === "" ? "no reason given" : reason.trim();
 		await this.apply(async () => {
+			const pendingFlags = (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId);
 			this.forest = {
 				...this.forest,
-				pendingFlags: (this.forest.pendingFlags ?? []).filter((entry) => entry.recordId !== recordId),
+				pendingFlags,
 				rejectedFlags: [
 					...(this.forest.rejectedFlags ?? []),
 					{ recordId, candidateFlag: pending.candidateFlag, reason: text, at: this.now() },
 				],
+				campaign: {
+					phase: pendingFlags.length > 0 ? "awaiting-operator" : "running",
+					changedAt: this.now(),
+					reason: `flag ${recordId} rejected`,
+				},
 			};
 			await this.deps.store.saveForest(this.forest);
 		});
@@ -907,7 +1118,10 @@ export class Engine {
 		if (agent.state === "failed" && turn.kind !== "wake" && turn.kind !== "revive") return;
 
 		const step = ideaOf(tree.records[agent.ideaRecord]);
-		const projection = projectionFor(tree, agent.id, DEFAULT_PROJECTION_CAPS);
+		const projection = projectionFor(tree, agent.id, DEFAULT_PROJECTION_CAPS, this.forest);
+		// F17: re-ensure the agent's scratch directory every turn (idempotent;
+		// the harness creation point creates it first).
+		await mkdir(agentWorkDir(this.deps.store.run.runDir, agent.id), { recursive: true });
 		// F14: multi-slot turns carry the forest's claimed attack surface so
 		// agents steer away from earned ground; single-slot prompts stay
 		// byte-identical to the pre-F14 shape.
@@ -935,7 +1149,7 @@ export class Engine {
 		});
 		const validateSubmission: ValidateSubmission = (details) => {
 			const currentTree = this.forest.trees[turn.tree] ?? tree;
-			const expectedProofSource = this.deps.scope.target === undefined ? "local" : "remote";
+			const expectedProofSource = categoryProtocol(this.deps.scope).proofSource;
 			const normalized = normalizeTurnOutput(details, {
 				tree: currentTree,
 				author: agent.id,
@@ -944,6 +1158,13 @@ export class Engine {
 			});
 			const rejections = normalized.rejected.map((entry) => `${entry.collection}[${entry.index}]: ${entry.reason}`);
 			if (!normalized.ok) rejections.unshift(normalized.reason);
+			const synthesisRefs = new Set(
+				turn.kind === "refill" ? synthesisEvidence(currentTree, agent.id).map((record) => record.id) : [],
+			);
+			const submittedIdeas = normalized.records.filter((record) => record.kind === "idea");
+			if (turn.kind === "refill" && submittedIdeas.length > 1) {
+				rejections.push("synthesis turn may submit at most one idea");
+			}
 			const batchFingerprints = new Set<string>();
 			for (const record of normalized.records) {
 				if (record.kind === "exhaustion") continue;
@@ -957,6 +1178,14 @@ export class Engine {
 					continue;
 				}
 				if (record.kind === "idea") {
+					if (turn.kind === "refill" && record.refs.length === 0) {
+						rejections.push(`idea ${record.id}: synthesis idea must cite descendant-chain evidence`);
+						continue;
+					}
+					if (turn.kind === "refill" && record.refs.some((ref) => !synthesisRefs.has(ref))) {
+						rejections.push(`idea ${record.id}: synthesis evidence must come from the author's descendant chain`);
+						continue;
+					}
 					const fingerprint = String(record.payload.fingerprint ?? "");
 					if (fingerprint) batchFingerprints.add(fingerprint);
 				}
@@ -1014,10 +1243,11 @@ export class Engine {
 		if (outcome.type !== "records") {
 			// §14.14 final state: the idea stays alive but blocked; the agent is
 			// marked failed and surfaces in the patrol digest (F4). Failure is
-			// not exhaustion (§5.5) — no status flip.
+			// not exhaustion (§5.5) — no status flip. F15: a turn landing after
+			// an operator shutdown must not flip the dead agent back to failed.
 			const consecutiveFailures = agent.consecutiveFailures + 1;
 			await this.updateAgent(turn.tree, agentID, {
-				state: "failed",
+				state: ideaDead(tree, agent.ideaRecord) ? "dead" : "failed",
 				respawns: agent.respawns + respawns,
 				consecutiveFailures,
 				lastTurnAt: this.now(),
@@ -1040,7 +1270,7 @@ export class Engine {
 		if (!normalized.ok && normalized.records.length === 0) {
 			const consecutiveFailures = agent.consecutiveFailures + 1;
 			await this.updateAgent(turn.tree, agentID, {
-				state: "failed",
+				state: ideaDead(tree, agent.ideaRecord) ? "dead" : "failed", // F15: see above
 				respawns: agent.respawns + respawns,
 				consecutiveFailures,
 				lastTurnAt: this.now(),
@@ -1051,7 +1281,33 @@ export class Engine {
 			return;
 		}
 		const action = normalized.ok ? normalized.action : "executed";
-		const records = normalized.records;
+		let nextRecordSeq = [...Object.keys(tree.records), ...normalized.records.map((record) => record.id)].reduce(
+			(max, id) => Math.max(max, parseRecordId(id)?.recordSeq ?? 0),
+			0,
+		);
+		const capturedToolRecords: BlackboardRecord[] = outcome.toolEvidence.map((evidence) => ({
+			id: recordId(parseAgentId(tree.root)?.treeSeq ?? 0, ++nextRecordSeq),
+			tree: tree.root,
+			lineage: agent.lineage,
+			author: agentID,
+			kind: "tool-evidence",
+			ts: this.now(),
+			refs: [],
+			payload: { ...evidence },
+		}));
+		let records = [...normalized.records, ...capturedToolRecords];
+		if (turn.kind === "refill") {
+			const allowedRefs = new Set(synthesisEvidence(tree, agentID).map((record) => record.id));
+			let acceptedSynthesisIdea = false;
+			records = records.filter((record) => {
+				if (record.kind !== "idea") return true;
+				if (acceptedSynthesisIdea || record.refs.length === 0 || record.refs.some((ref) => !allowedRefs.has(ref))) {
+					return false;
+				}
+				acceptedSynthesisIdea = true;
+				return true;
+			});
+		}
 
 		let next = tree;
 		if (action === "exhausted") {
@@ -1077,16 +1333,22 @@ export class Engine {
 
 		const before = next;
 		next = mergeRecords(next, records);
+		this.forest = promoteSharedFacts(this.forest, next, records);
 
-		// spawn children for accepted new ideas (§14.7 admission control)
+		// spawn children for accepted new ideas (§14.7 admission control).
+		// F15: a turn landing after an operator shutdown must not spawn — the
+		// reporter's idea is dead, so its proposals stay on the blackboard
+		// untried instead of growing agents under a dead branch.
 		const spawned: string[] = [];
-		const acceptedIdeas = Object.values(next.records).filter(
-			(record) =>
-				record.kind === "idea" &&
-				record.author === agentID &&
-				before.records[record.id] === undefined &&
-				ideaOf(record)?.status === "alive",
-		);
+		const acceptedIdeas = ideaDead(next, agent.ideaRecord)
+			? []
+			: Object.values(next.records).filter(
+					(record) =>
+						record.kind === "idea" &&
+						record.author === agentID &&
+						before.records[record.id] === undefined &&
+						ideaOf(record)?.status === "alive",
+				);
 		for (const idea of acceptedIdeas.slice(0, this.budgets.maxIdeasPerTurn)) {
 			const childID = this.admitChild(next, agent, idea);
 			if (childID === undefined) continue; // refused: stays on the blackboard untried
@@ -1119,18 +1381,23 @@ export class Engine {
 		// forest KEEPS RUNNING — other agents may submit further candidates.
 		// Only the operator's confirmFlag sets the flag and halts the run.
 		// F13/F14 multi-slot mode: slots are a per-tree namespace; the gate
-		// stays open until every tree is complete, a declared slot must be one
-		// of flag1..flagN and not yet confirmed IN THIS TREE (a rejected
-		// filled-slot candidate re-submits to an open slot of its tree).
+		// stays open until every tree is complete, and a declared slot must be
+		// one of flag1..flagN. F16: a declaration landing on an already
+		// confirmed slot no longer fails the gate — the candidate queues with
+		// its declaration and the operator picks an open slot at confirm time;
+		// and a candidate VALUE already confirmed (any tree/slot) or already
+		// queued is auto-passed (no queue entry, no gate failure, no rejection,
+		// no continuation wake).
 		const multiSlot = this.flagCount() > 1;
 		if (multiSlot ? !this.allTreesSlotsComplete() : !this.forest.flag) {
-			const expectedSource = this.deps.scope.target === undefined ? "local" : "remote";
+			const expectedSource = categoryProtocol(this.deps.scope).proofSource;
 			const flagTemplate = this.flagTemplate();
 			for (const record of Object.values(next.records)) {
 				if (record.kind !== "flag" || before.records[record.id] !== undefined) continue;
 				const observation = next.records[record.refs[0] ?? ""];
 				const problem = flagProofProblem(record.payload, observation, expectedSource, flagTemplate);
 				if (problem !== undefined) {
+					this.recordFlagVerification(record.id, next.root, "failed", problem);
 					// previously silent: a gate failure is operator-visible now (F12)
 					this.emit("flag", `${record.id} failed the deterministic ${expectedSource} flag gate: ${problem}`);
 					continue;
@@ -1138,30 +1405,47 @@ export class Engine {
 				const declaredSlot = typeof record.payload.slot === "string" ? record.payload.slot.trim() : "";
 				if (multiSlot) {
 					if (this.treeSlotsComplete(next.root)) {
+						this.recordFlagVerification(
+							record.id,
+							next.root,
+							"failed",
+							`every slot of ${next.root} is already confirmed`,
+						);
 						this.emit(
 							"flag",
 							`${record.id} failed the deterministic flag gate: every slot of ${next.root} is already confirmed`,
 						);
 						continue;
 					}
-					if (declaredSlot !== "") {
-						if (!this.slotNames().includes(declaredSlot)) {
-							this.emit(
-								"flag",
-								`${record.id} failed the deterministic flag gate: slot "${declaredSlot}" is not one of ${this.slotNames().join(", ")}`,
-							);
-							continue;
-						}
-						if (this.filledSlotNames(next.root).includes(declaredSlot)) {
-							this.emit(
-								"flag",
-								`${record.id} failed the deterministic flag gate: slot "${declaredSlot}" is already confirmed in ${next.root} — open slots: ${this.openSlots(next.root).join(", ")}`,
-							);
-							continue;
-						}
+					// F16: only an ILLEGAL slot name fails the gate here — an
+					// occupied declaration queues and the operator reassigns.
+					if (declaredSlot !== "" && !this.slotNames().includes(declaredSlot)) {
+						this.recordFlagVerification(record.id, next.root, "failed", `illegal slot ${declaredSlot}`);
+						this.emit(
+							"flag",
+							`${record.id} failed the deterministic flag gate: slot "${declaredSlot}" is not one of ${this.slotNames().join(", ")}`,
+						);
+						continue;
 					}
 				}
 				const candidateFlag = String(record.payload.candidateFlag);
+				this.recordFlagVerification(record.id, next.root, "passed");
+				// F16 value dedup (both modes): the same string already
+				// confirmed anywhere in the forest, or already waiting in the
+				// operator queue, is auto-passed — never queued twice.
+				const confirmedDup = (this.forest.flagSlots ?? []).find((entry) => entry.flag === candidateFlag);
+				if (confirmedDup !== undefined) {
+					this.emit(
+						"flag",
+						`${record.id} auto-passed: duplicate of confirmed slot ${confirmedDup.slot} in ${confirmedDup.tree}`,
+					);
+					continue;
+				}
+				const pendingDup = (this.forest.pendingFlags ?? []).find((entry) => entry.candidateFlag === candidateFlag);
+				if (pendingDup !== undefined) {
+					this.emit("flag", `${record.id} auto-passed: duplicate of pending ${pendingDup.recordId}`);
+					continue;
+				}
 				if ((this.forest.pendingFlags ?? []).some((entry) => entry.recordId === record.id)) continue;
 				if ((this.forest.rejectedFlags ?? []).some((entry) => entry.candidateFlag === candidateFlag)) {
 					this.emit("flag", `${record.id} skipped: "${candidateFlag}" was already rejected by the operator`);
@@ -1185,7 +1469,11 @@ export class Engine {
 					...softContext("vuln"),
 					at: this.now(),
 				};
-				this.forest = { ...this.forest, pendingFlags: [...(this.forest.pendingFlags ?? []), pending] };
+				this.forest = {
+					...this.forest,
+					pendingFlags: [...(this.forest.pendingFlags ?? []), pending],
+					campaign: { phase: "awaiting-operator", changedAt: this.now(), reason: `flag candidate ${record.id}` },
+				};
 				this.emit(
 					"flag",
 					`${record.id} passed the deterministic ${expectedSource} flag gate — candidate "${candidateFlag}" pending operator confirmation`,
@@ -1224,8 +1512,8 @@ export class Engine {
 		if (ideaDead(next, agent.ideaRecord)) {
 			await this.driveDeath(next, this.parentIdeaOf(next, agent.ideaRecord));
 		} else if (turn.kind === "refill") {
-			// a refill turn that produced neither a new child nor a valid
-			// exhaustion consumed one refill — re-evaluate the barrier (§5.2)
+			// A synthesis turn that produced neither a cited new child nor valid
+			// exhaustion consumed one attempt — re-evaluate the barrier (§5.2).
 			await this.driveDeath(next, agent.ideaRecord);
 		}
 	}
@@ -1315,7 +1603,8 @@ export class Engine {
 	/**
 	 * The §5 death barrier for one idea, recursing upward: when every child
 	 * idea is dead — ask the capped refill question (§5.2 step 1), or flip the
-	 * idea (cap reached, §5.2 step 3 / §14.21) and drive the parent.
+	 * idea (cap reached, §5.2 step 3 / §14.21) and drive the parent. A
+	 * zero-evidence subtree skips the model turn and flips deterministically.
 	 */
 	private async driveDeath(tree: Tree, ideaID: string | undefined): Promise<void> {
 		let current = ideaID;
@@ -1323,20 +1612,22 @@ export class Engine {
 			if (ideaDead(tree, current) || !childrenDead(tree, current)) return;
 			const owner = ownerOfIdea(tree, current);
 			if (!owner || owner.state === "failed") return; // blocked ideas wait for the main agent (§14.14)
-			if (owner.refills < this.budgets.maxRefillsPerIdea) {
+			if (owner.refills < this.budgets.maxRefillsPerIdea && synthesisViable(tree, current)) {
 				const refilled: TreeAgent = { ...owner, refills: owner.refills + 1 };
 				tree = { ...tree, agents: { ...tree.agents, [owner.id]: refilled } };
 				this.forest = { ...this.forest, trees: { ...this.forest.trees, [tree.root]: tree } };
 				this.schedule(tree.root, owner.id, "refill");
 				this.emit(
 					"refill",
-					`${owner.id} asked refill ${refilled.refills}/${this.budgets.maxRefillsPerIdea} for ${current}`,
+					`${owner.id} requested synthesis ${refilled.refills}/${this.budgets.maxRefillsPerIdea} for ${current}`,
 				);
 				return;
 			}
 			const evidence = this.deathEvidence(tree, current);
 			tree = killIdea(tree, current, {
-				reason: `no new idea after ${this.budgets.maxRefillsPerIdea} refill questions (§14.21)`,
+				reason: synthesisViable(tree, current)
+					? `no cited new idea after ${this.budgets.maxRefillsPerIdea} synthesis attempts (§14.21)`
+					: "no descendant-chain evidence available for synthesis",
 				evidence,
 				at: this.now(),
 			});

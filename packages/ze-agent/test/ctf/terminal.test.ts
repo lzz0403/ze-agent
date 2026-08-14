@@ -156,7 +156,7 @@ function verifiedForest(): Forest {
 						ts: 3,
 						refs: ["t1/r2"],
 						payload: {
-							status: "verified",
+							status: "candidate",
 							source: "remote",
 							target: "http://lab.local/flag",
 							command: "curl http://lab.local/flag",
@@ -171,10 +171,10 @@ function verifiedForest(): Forest {
 }
 
 describe("terminal safety fallbacks", () => {
-	it("falls back to the deterministic gate when the verify session fails", () => {
+	it("fails closed when the verify session fails", () => {
 		expect(resolveVerification(undefined, verifiedForest(), REMOTE_SCOPE)).toMatchObject({
-			verdict: "remote-verified",
-			acceptedFlag: "CTF{remote-proof}",
+			verdict: "unresolved",
+			evidence: ["t1/r3", "t1/r2"],
 		});
 	});
 
@@ -205,7 +205,7 @@ describe("terminal safety fallbacks", () => {
 						"t1/r3": {
 							...tree.records["t1/r3"],
 							payload: {
-								status: "verified",
+								status: "candidate",
 								source: "local",
 								command: "python solve.py",
 								candidateFlag: "CTF{remote-proof}",
@@ -216,10 +216,7 @@ describe("terminal safety fallbacks", () => {
 				},
 			},
 		};
-		expect(resolveVerification(undefined, localForest, LOCAL_SCOPE)).toMatchObject({
-			verdict: "local-verified",
-			acceptedFlag: "CTF{remote-proof}",
-		});
+		expect(resolveVerification(undefined, localForest, LOCAL_SCOPE)).toMatchObject({ verdict: "unresolved" });
 	});
 
 	it("verifies the operator-confirmed candidate when several records pass the gate (F12)", () => {
@@ -245,7 +242,7 @@ describe("terminal safety fallbacks", () => {
 							id: "t1/r5",
 							refs: ["t1/r4"],
 							payload: {
-								status: "verified",
+								status: "candidate",
 								source: "remote",
 								target: "http://lab.local/flag",
 								command: "curl http://lab.local/real-flag",
@@ -258,8 +255,7 @@ describe("terminal safety fallbacks", () => {
 			},
 		};
 		expect(resolveVerification(undefined, withTwo, REMOTE_SCOPE)).toMatchObject({
-			verdict: "remote-verified",
-			acceptedFlag: "CTF{operator-confirmed}",
+			verdict: "unresolved",
 			evidence: ["t1/r5", "t1/r4"],
 		});
 	});
@@ -344,5 +340,31 @@ describe("multi-slot flags (F13)", () => {
 		);
 		expect(malformed?.verdict).toBe("unresolved");
 		expect(malformed).not.toHaveProperty("slotResults");
+	});
+
+	it("requires every confirmed slot to verify in multi-slot mode", () => {
+		const raw = {
+			verdict: "remote-verified",
+			reason: "checked all slots",
+			slotResults: [
+				{ slot: "t1/a0:flag1", verdict: "remote-verified", reason: "reproduced" },
+				{ slot: "t1/a0:flag2", verdict: "unresolved", reason: "failed" },
+			],
+		};
+		expect(normalizeVerification(raw, undefined, "remote-verified", ["t1/a0:flag1", "t1/a0:flag2"])).toBeUndefined();
+		expect(
+			normalizeVerification(
+				{
+					...raw,
+					slotResults: [
+						{ slot: "t1/a0:flag1", verdict: "remote-verified", reason: "reproduced" },
+						{ slot: "t1/a0:flag2", verdict: "remote-verified", reason: "reproduced" },
+					],
+				},
+				undefined,
+				"remote-verified",
+				["t1/a0:flag1", "t1/a0:flag2"],
+			),
+		).toMatchObject({ verdict: "remote-verified" });
 	});
 });

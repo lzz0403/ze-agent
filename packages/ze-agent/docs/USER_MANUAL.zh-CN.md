@@ -200,7 +200,11 @@ Target 留空即可运行 RE、Crypto、Misc 等本地题。Main Agent 会先用
 森林级预算(maxTrees 6 / maxDepth 6 / 并发 4,均可改);pentest run 自带打法:
 Scout 按确认的服务端口一端口一种子,树 agent 遵循 pentest playbook(认领自己的
 host:port、whoami→提权→root flag、横向新目标由父 agent 分解子 agent 负责(留在本树,flag 进本树槽位)),
-且每个角色都看得到已认领攻击面,不会重走已拿下的地盘。
+且每个角色都看得到已认领攻击面,不会重走已拿下的地盘。flag 值层面也
+去重:候选串与任何已确认(任何树任何槽)或已排队的串相同,闸门直接
+auto-pass 不再进队。声明已占槽的候选照常进队——确认时由你指定放进哪个
+空槽(控制台确认对话框总是列出该树空槽;CLI 在声明槽被占时必须用
+`flag accept <recordID> <槽位>` 指定空槽)。
 
 ### 5.4 WebSocket 目标(`ws://` / `wss://`)——wsrx 隧道
 
@@ -239,8 +243,9 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 | --- | --- |
 | `revive <recordID> <理由>` | 唯一复活通道:把死 idea 记录翻回 `alive`(绝不级联),并唤醒其属主。例:`revive t2/r7 编码绕过应该可行`。 |
 | `flag` | 列出 flag 确认队列:已确认的 flag、待确认候选(记录 ID、候选串、软上下文、证明命令)、已拒绝的串。多 flag run 会先按树列出 `flag1..flagN` 槽位占用(每棵树的已确认/空槽及上下文)。 |
-| `flag accept <recordID> [槽位]` | 确认一个待确认候选并填入其槽位:单 flag run 置位 flag、森林停摆、进入终局阶段;多 flag run 只填候选所在树的一槽、森林继续工作,直到全部树的槽位被确认(不带槽位的 accept 会被拒绝,并列出空槽)。 |
+| `flag accept <recordID> [槽位]` | 确认一个待确认候选并填入其槽位:单 flag run 置位 flag、森林停摆、进入终局阶段;多 flag run 只填候选所在树的一槽、森林继续工作,直到全部树的槽位被确认(不带槽位的 accept 会被拒绝,并列出空槽——声明槽被占时必须指定一个空槽;与已拿下或已排队候选同值的串不会进入队列)。 |
 | `flag reject <recordID> [理由]` | 作废该候选(同一字符串不再进入队列),并带你的理由唤醒提交者继续干活。 |
+| `kill <agentID>` | 定点关闭:杀掉该 agent 及其全部后代子树——运行中的回合被中止、排队回合被丢弃、idea 按叶先根后翻死(杀 root 即杀整棵树)。不删任何数据:`revive <recordID> <理由>` 可逐个救回。 |
 | `quit` / `q` / `exit` / `abort` | 中止 run;所有会话和黑板保留在盘上。 |
 | `Ctrl+C` | 等同 `quit`(根 `AbortController`)。 |
 
@@ -250,8 +255,8 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 决定就不会自己结束。web 控制台有同样的确认/拒绝入口(面板按钮或输入行)。
 多 flag run(`flagCount` > 1)里一次确认只填候选所在树的 `flag1..flagN` 中的一槽,
 不会结束 run——全部树的槽位都被确认后 run 才结束;控制台的 flag 面板在待确认
-队列上方按树分组显示槽位网格(带各槽的 host:port/服务/漏洞上下文),候选未声明
-槽位时确认会询问你要填哪一槽。
+队列上方按树分组显示槽位网格(带各槽的 host:port/服务/漏洞上下文),确认时总是
+列出该树空槽供你选择(声明槽仍空时默认沿用)。
 
 ### 5.6 Worktree——在项目文件夹里运行
 
@@ -278,7 +283,10 @@ ZE_WORKSPACE=/path/to/your-project docker compose up -d
 
 注意:把 `.ctf/` 加进项目的 `.gitignore`;agent 对项目**可读也可写**(只有
 `.ctf/` 路径被钩子拒绝)——这是为源码审计类挑战设计的,别指向生产代码库;web
-界面按 worktree 分列 run,不同项目文件夹的 run 互不相见。
+界面按 worktree 分列 run,不同项目文件夹的 run 互不相见。每个 agent 的临时文件
+也不会散落到项目根目录:agent `t1/a0` 的草稿目录是 `.ctf/<runID>/work/t1-a0/`,
+Scout 是 `work/scout/`,verify 是 `work/verify/`(自动创建;证明产物仍经
+save_artifact 落 run 目录)。
 
 ### 5.7 你会得到什么
 
@@ -322,12 +330,14 @@ ze-agent --serve
 
 ## 8. Web 界面逐页说明
 
+图谱页同时展示两种互不混淆的模型：资产攻击图由带证据引用的结构化事实生成，执行森林图保留 agent 的父子关系、状态与死亡回溯。树之间不会共享 observation、claim 或自由文本推理；只有 `asset`、`service`、`finding`、`access`、`route` 五类事实进入全局注册表。事实必须引用本树已有的 observation/claim 记录，因此横向协作不会破坏每棵树的思维隔离和证据来源。
+
 | 页面 | 功能 |
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
 | **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`api` 协议下拉、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
 | **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、Flag 模板(regex,可选)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
-| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、`flag accept/reject <recordID> [槽位]`、或普通文本(回答待答问题)。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;候选未声明槽位时确认会弹出槽位输入),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
+| **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:可输 `revive <recordID> <理由>`、`wake <agentID>`、`kill <agentID>`、`flag accept/reject <recordID> [槽位]`、或普通文本(回答待答问题)。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
 | **接入确认** | 单 run 的 `--web-intake` 姿势下,在浏览器里回答 intake 问题。 |
@@ -351,9 +361,10 @@ ze-agent --serve
 | `GET /api/runs/:id/artifacts/<path>` | 下载单个产物(防符号链接逃逸)。 |
 | `GET /api/runs/:id/events` | SSE 实时流(`Last-Event-ID` 重放、心跳)。 |
 | `GET /api/runs/:id/console` | 控制台视图:active?、pendingQuestion?、result?。 |
-| `POST /api/runs/:id/console/input` | 一行控制台输入(`revive…`、`wake <agent>`、或问题答案)。 |
+| `POST /api/runs/:id/console/input` | 一行控制台输入(`revive…`、`wake <agent>`、`kill <agent>`、或问题答案)。 |
 | `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea`(未知/存活 → `409`)。 |
 | `POST /api/runs/:id/wake` | `{ agentID }` → §7 唤醒路径(运行中/已死 → `409`)。 |
+| `POST /api/runs/:id/kill` | `{ agentID }` → F15 定点关闭,级联整个子树(未知/已死 → `409`)。 |
 | `GET /api/runs/:id/flags` | flag 确认队列:`{ flag?, pending, rejected }`(已结束的 run 也可读)。 |
 | `POST /api/runs/:id/flags/accept` | `{ recordId }` → 确认待确认候选:置位 flag 并停摆(未知记录 → `409`)。 |
 | `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → 作废候选(默认理由 `no reason given`)并唤醒提交者。 |
@@ -450,6 +461,8 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 **`no live model configured`** —— 没找到 token。在 `ze-agent.json` 配置 `credentials`/`token`(或 `ZE_KIMI_TOKEN`),检查 `baseUrl`,确认凭证文件未过期。
 
 **run 闲着没有新记录** —— 停滞的链会被巡逻自动唤醒(最多等一个 `patrolIntervalSec`)。也可以手动唤醒指定 agent:控制台输入 `wake t1/a2`,或用唤醒表单。
+
+**某条链在死胡同里烧预算** —— 定点关闭它:CLI 或控制台输入 `kill t1/a2`,或用森林页唤醒表单旁的关闭表单(需二次确认)。关闭会级联整个子树并中止运行中的回合;`revive` 可逐个救回被杀的记录。
 
 **日志里出现 `parse failure` / salvage retry** —— 某轮没有用 `submit_turn_result` 收尾时,引擎会先在同一会话追加一次提醒。超时/供应商错误会先尽力压缩上下文,再在同一 harness 中续跑(`maxAgentRespawns` 次),保留已做工作;只有最终失败后的下一轮才创建新会话。
 

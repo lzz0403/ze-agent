@@ -96,7 +96,10 @@ describe("runIntake state machine (§16/F2)", () => {
 		const scopeFile = join(worktree, "templated-scope.json");
 		await writeFile(scopeFile, JSON.stringify({ flagTemplate: "HTB\\{.+\\}" }), "utf8");
 		const io2 = scriptedIo(["", "", "yes"]);
-		const result2 = await runIntake(io2, baseOptions({ target: "https://target.htb", scopeFile, random: () => "ef01" }));
+		const result2 = await runIntake(
+			io2,
+			baseOptions({ target: "https://target.htb", scopeFile, random: () => "ef01" }),
+		);
 		expect(result2.scope?.flagTemplate).toBe("HTB\\{.+\\}");
 	});
 

@@ -36,11 +36,11 @@ import { MainAgent } from "./main-agent.ts";
 import {
 	type Api,
 	anthropicMessagesApi,
-	openAICompletionsApi,
 	createModels,
 	createProvider,
 	type Model,
 	type Models,
+	openAICompletionsApi,
 	type Skill,
 } from "./pi.ts";
 import { renderProgress } from "./progress.ts";
@@ -67,9 +67,23 @@ export function parseReviveCommand(line: string): ReviveCommand | "invalid" | un
 	return { recordID: match[1], reason: match[2].trim() };
 }
 
+/**
+ * F15: parse one input line. Returns the target agent ID, "invalid" for a
+ * malformed `kill` line, or undefined when the line is not a kill command.
+ */
+export function parseKillCommand(line: string): string | "invalid" | undefined {
+	const trimmed = line.trim();
+	if (!/^kill(?:\s|$)/i.test(trimmed)) return undefined;
+	const match = /^kill\s+(\S+)\s*$/i.exec(trimmed);
+	if (!match) return "invalid";
+	return match[1];
+}
+
 /** The revival entry the input layer dispatches to (satisfied by Engine). */
 export interface ReviveTarget {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
+	/** F15: operator shutdown — kill one agent and its whole descendant subtree. */
+	killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }>;
 	/** §14.9/F12 operator queue entries (same implementations as the web API). */
 	confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }>;
 	rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }>;
@@ -120,9 +134,7 @@ export function parseFlagCommand(line: string): FlagCommand | "invalid" | undefi
 /** F14: one soft-context summary (`host:port service vuln`); "" when nothing is known. */
 function flagContext(entry: { target?: string; port?: string; service?: string; vuln?: string }): string {
 	const where = `${entry.target ?? ""}${entry.port !== undefined ? `:${entry.port}` : ""}`;
-	return [where !== "" ? where : undefined, entry.service, entry.vuln]
-		.filter((part) => part !== undefined)
-		.join(" ");
+	return [where !== "" ? where : undefined, entry.service, entry.vuln].filter((part) => part !== undefined).join(" ");
 }
 
 /** The `flag` list view: accepted flag, per-tree slot occupancy (F13/F14), pending candidates, sticky rejections. */
@@ -174,7 +186,9 @@ export function renderFlagQueue(queue: {
 	if (queue.pending.length === 0) {
 		lines.push("pending candidates: (none)");
 	} else {
-		lines.push('pending candidates — decide with "flag accept <recordID> [slot]" / "flag reject <recordID> [reason]":');
+		lines.push(
+			'pending candidates — decide with "flag accept <recordID> [slot]" / "flag reject <recordID> [reason]":',
+		);
 		for (const entry of queue.pending) {
 			const context = flagContext(entry);
 			lines.push(
@@ -305,6 +319,23 @@ export class InteractiveConsole {
 					}
 					continue;
 				}
+				const killTarget = parseKillCommand(line);
+				if (killTarget === "invalid") {
+					this.print(
+						"usage: kill <agentID> — shuts the agent and its whole subtree down (revive brings records back)",
+					);
+					continue;
+				}
+				if (killTarget !== undefined) {
+					const result = await this.engine.killAgent(killTarget);
+					const descendants = (result.killed?.length ?? 1) - 1;
+					this.print(
+						result.ok
+							? `shut down ${killTarget}${descendants > 0 ? ` (+${descendants} descendants)` : ""} — revive the idea records to bring any of them back.`
+							: `shutdown rejected: ${result.error ?? "unknown error"}`,
+					);
+					continue;
+				}
 				const command = line.trim().toLowerCase();
 				if (command === "") continue;
 				if (command === "quit" || command === "exit" || command === "abort" || command === "q") {
@@ -313,8 +344,9 @@ export class InteractiveConsole {
 					return;
 				}
 				this.print(
-					'unrecognized input. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]", ' +
-						'"flag reject <recordID> [reason]", "quit". Tree agents take no direct prompts.',
+					'unrecognized input. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
+						'(naming an open slot is required when the declared one is taken), "flag reject <recordID> [reason]", "kill <agentID>", "quit". ' +
+						"Tree agents take no direct prompts.",
 				);
 			}
 		} finally {
@@ -598,8 +630,8 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	const startedAt = engine.state.startedAt ?? Date.now();
 	print(`run started: ${new Date(startedAt).toLocaleString()}`);
 	print(
-		'the forest is running. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]", ' +
-			'"flag reject <recordID> [reason]", "quit". Ctrl+C aborts.',
+		'the forest is running. Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
+			'(declared slot taken? name an open one), "flag reject <recordID> [reason]", "kill <agentID>", "quit". Ctrl+C aborts.',
 	);
 	const consoleDone = inputConsole.run();
 	try {
@@ -608,6 +640,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			signal: ctl.signal,
 			askUser: (question) => inputConsole.ask(question),
 		});
+		await engine.enterTerminalPhase(result.end ?? "forest execution ended");
 		print("terminal phase: verifying evidence and writing the final report…");
 		const terminal = await runTerminalPhase({
 			worktree: run.worktree,
@@ -620,10 +653,9 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			forest: engine.state,
 		});
 		print(`terminal verdict: ${terminal.verification.verdict}; writeup: ${terminal.writeupPath}`);
+		await engine.completeCampaign(result.end === "aborted");
 		const finishedAt = engine.state.finishedAt ?? Date.now();
-		print(
-			`run finished: ${new Date(finishedAt).toLocaleString()} — total ${formatElapsed(finishedAt - startedAt)}`,
-		);
+		print(`run finished: ${new Date(finishedAt).toLocaleString()} — total ${formatElapsed(finishedAt - startedAt)}`);
 		const finalResult: EngineResult =
 			terminal.verification.verdict !== "unresolved"
 				? result

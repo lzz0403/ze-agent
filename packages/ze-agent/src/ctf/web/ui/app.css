@@ -377,6 +377,14 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 /* ------------------------------------------------------------------- graph */
 
 .graph-tab, .tree-graph-slot { min-width: 0; }
+.asset-graph { margin-bottom: 20px; }
+.asset-graph-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.asset-node { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; padding: 11px; background: var(--panel); }
+.asset-node.kind-service { border-left-color: var(--cyan-solid); }
+.asset-node.kind-finding { border-left-color: var(--amber-solid); }
+.asset-node.kind-access { border-left-color: var(--green-solid); }
+.asset-node-kind { color: var(--muted); font-size: 11px; text-transform: uppercase; margin-bottom: 4px; }
+.asset-edge { margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--line); color: var(--muted); }
 .graph-wrap {
 	position: relative; height: 560px; overflow: hidden;
 	border: 1px solid var(--line); border-radius: var(--radius);

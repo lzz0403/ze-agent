@@ -81,6 +81,29 @@ function makeRunner(scripts: Parameters<typeof createScriptedModels>[0], skills 
 }
 
 describe("runTurn — the §14.12 turn contract", () => {
+	it("captures bounded, hashed tool evidence outside model-authored observations", async () => {
+		const { runner } = makeRunner({
+			"t1/a0": [
+				() =>
+					fauxAssistantMessage(fauxToolCall("bash", { command: "printf tool-proof" }, { id: "bash-1" }), {
+						stopReason: "toolUse",
+					}),
+				submit({ action: "executed" }),
+			],
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "collect evidence");
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.toolEvidence).toHaveLength(1);
+		expect(outcome.toolEvidence[0]).toMatchObject({
+			tool: "bash",
+			input: '{"command":"printf tool-proof"}',
+			outputPreview: "tool-proof",
+			isError: false,
+		});
+		expect(outcome.toolEvidence[0].outputSha256).toMatch(/^[0-9a-f]{64}$/);
+	});
+
 	it("captures submit_turn_result details via the hook and ends the turn", async () => {
 		const { runner } = makeRunner({
 			"t1/a0": [submit({ action: "executed", observations: [{ summary: "port 80 open", source: "remote" }] })],

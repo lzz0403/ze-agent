@@ -24,6 +24,7 @@ const REFRESH_TYPES = new Set([
 	"abort",
 	"ask",
 	"wake",
+	"kill",
 	"patrol",
 	"run",
 ]);

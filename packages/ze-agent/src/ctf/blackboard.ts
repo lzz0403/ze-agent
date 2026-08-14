@@ -29,7 +29,23 @@
 import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { safeArtifactPath } from "./tree/paths.ts";
-import { type Budgets, DEFAULT_BUDGETS, type FlagSlot, type Forest, type PendingFlag, type RejectedFlag, type SeedProposal, type Tree } from "./tree/types.ts";
+import {
+	type Budgets,
+	type CampaignState,
+	type CredentialEntity,
+	DEFAULT_BUDGETS,
+	type FlagSlot,
+	type FlagVerification,
+	type Forest,
+	type HardWallState,
+	type OperatorDirection,
+	type PendingFlag,
+	type RejectedFlag,
+	type SeedProposal,
+	type SessionEntity,
+	type SharedFact,
+	type Tree,
+} from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
 // On-disk shapes
@@ -52,6 +68,13 @@ export interface ForestManifest {
 	readonly rejectedFlags?: readonly RejectedFlag[];
 	/** F13 multi-slot mode: operator-confirmed flag slots (flag1..flagN). */
 	readonly flagSlots?: readonly FlagSlot[];
+	readonly sharedFacts?: readonly SharedFact[];
+	readonly directions?: readonly OperatorDirection[];
+	readonly hardWalls?: readonly HardWallState[];
+	readonly flagVerifications?: readonly FlagVerification[];
+	readonly credentials?: readonly CredentialEntity[];
+	readonly sessions?: readonly SessionEntity[];
+	readonly campaign?: CampaignState;
 }
 
 /** A handle on `<worktree>/.ctf/<runID>/`. */
@@ -97,6 +120,16 @@ export function assertValidRunID(runID: string): void {
 }
 
 let tmpCounter = 0;
+
+/**
+ * F17: one scratch directory per agent/role under the run directory —
+ * `<runDir>/work/<id>` with the agent hierarchy separator flattened
+ * (`t1/a0` → `t1-a0`). Created (mkdir -p, idempotent) by the harness
+ * creation points and re-ensured by the engine every turn.
+ */
+export function agentWorkDir(runDir: string, id: string): string {
+	return join(runDir, "work", id.replaceAll("/", "-"));
+}
 
 /** Atomic JSON save per the P0.2 decision (see header). */
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
@@ -191,7 +224,13 @@ export class BlackboardStore {
 		}
 		const store = new BlackboardStore({ worktree: resolve(worktree), runID, runDir });
 		await mkdir(join(runDir, "trees"), { recursive: true });
-		const forest: Forest = { runID, trees: {}, budgets, startedAt };
+		const forest: Forest = {
+			runID,
+			trees: {},
+			budgets,
+			startedAt,
+			campaign: { phase: "seeding", changedAt: startedAt },
+		};
 		await store.saveForest(forest);
 		return store;
 	}
@@ -282,6 +321,13 @@ export class BlackboardStore {
 				...(manifest.pendingFlags !== undefined ? { pendingFlags: manifest.pendingFlags } : {}),
 				...(manifest.rejectedFlags !== undefined ? { rejectedFlags: manifest.rejectedFlags } : {}),
 				...(manifest.flagSlots !== undefined ? { flagSlots: manifest.flagSlots } : {}),
+				...(manifest.sharedFacts !== undefined ? { sharedFacts: manifest.sharedFacts } : {}),
+				...(manifest.directions !== undefined ? { directions: manifest.directions } : {}),
+				...(manifest.hardWalls !== undefined ? { hardWalls: manifest.hardWalls } : {}),
+				...(manifest.flagVerifications !== undefined ? { flagVerifications: manifest.flagVerifications } : {}),
+				...(manifest.credentials !== undefined ? { credentials: manifest.credentials } : {}),
+				...(manifest.sessions !== undefined ? { sessions: manifest.sessions } : {}),
+				...(manifest.campaign !== undefined ? { campaign: manifest.campaign } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
 			return forest;
@@ -297,6 +343,13 @@ export class BlackboardStore {
 				...(forest.pendingFlags !== undefined ? { pendingFlags: forest.pendingFlags } : {}),
 				...(forest.rejectedFlags !== undefined ? { rejectedFlags: forest.rejectedFlags } : {}),
 				...(forest.flagSlots !== undefined ? { flagSlots: forest.flagSlots } : {}),
+				...(forest.sharedFacts !== undefined ? { sharedFacts: forest.sharedFacts } : {}),
+				...(forest.directions !== undefined ? { directions: forest.directions } : {}),
+				...(forest.hardWalls !== undefined ? { hardWalls: forest.hardWalls } : {}),
+				...(forest.flagVerifications !== undefined ? { flagVerifications: forest.flagVerifications } : {}),
+				...(forest.credentials !== undefined ? { credentials: forest.credentials } : {}),
+				...(forest.sessions !== undefined ? { sessions: forest.sessions } : {}),
+				...(forest.campaign !== undefined ? { campaign: forest.campaign } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};
 			await writeJsonAtomic(this.forestPath, manifest);

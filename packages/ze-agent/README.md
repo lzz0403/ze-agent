@@ -94,3 +94,43 @@ adapter supports the Kimi-compatible endpoint only; configure credentials with
 
 Each confirmed run writes blackboards, durable agent sessions, artifacts, and a
 terminal `writeup.md` below `.ctf/<runID>/`.
+
+## Pentest collaboration model
+
+Pentest runs keep the recursive execution trees isolated: agents do not receive
+another tree's observations, claims, plans, or free-form reasoning. Cross-tree
+collaboration happens only through evidence-backed structured facts (`asset`,
+`service`, `finding`, `access`, `route`). The orchestrator promotes validated
+fact records into the run manifest, injects the bounded global fact registry
+into later turns, and projects the same registry as an asset attack graph. The
+web Graph page therefore shows two separate models: the asset graph for shared
+campaign knowledge and the forest graph for agent execution lineage.
+
+## Pentest Container Boundary
+
+Pentest runs started directly on a host default to required Docker command
+isolation. The command sandbox reuses the complete attack runtime rather than
+maintaining a second, reduced tool image. Build the attack image before
+launching a pentest campaign:
+
+```bash
+docker build -f Dockerfile.attack -t ze-agent-attack:latest .
+```
+
+The boundary mounts the project read-only at `/workspace`, gives each role an
+isolated writable `/work`, overrides the image entrypoint with `/bin/bash`,
+drops Linux capabilities, restores only `NET_RAW` and `NET_ADMIN` for targeted
+pentest work, enables `no-new-privileges`, applies PID/CPU/memory limits, and
+never uses host networking.
+
+The root `docker-compose.yml` already runs ze-agent inside that attack image,
+so it sets `ZE_CONTAINER_MODE=off`: the outer container is the execution
+boundary. This avoids mounting the host Docker socket or attempting unreliable
+nested bind mounts. Configuration for host-launched ze-agent:
+
+- `ZE_CONTAINER_IMAGE` — image name (default `ze-agent-attack:latest`).
+- `ZE_CONTAINER_MODE=required|off` — pentest defaults to `required`; `off` is
+  appropriate when an outer container already provides the boundary, otherwise
+  it is an explicit operator risk acceptance.
+- `ZE_CONTAINER_MEMORY_MB`, `ZE_CONTAINER_CPUS`, `ZE_CONTAINER_PIDS` — resource
+  limits.

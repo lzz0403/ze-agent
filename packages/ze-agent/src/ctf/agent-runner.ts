@@ -14,15 +14,17 @@
  * sessions/ directory, still durable (§14.10).
  */
 
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { agentWorkDir } from "./blackboard.ts";
+import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { type SubmitTurnResultInput, SubmitTurnResultSchema } from "./output.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
-	createBashTool,
 	createEditTool,
 	createJsonlSessionStore,
 	createReadTool,
@@ -351,12 +353,22 @@ export type TurnOutcome =
 			readonly details: SubmitTurnResultInput;
 			readonly usage?: Usage;
 			readonly rejections: readonly string[];
+			readonly toolEvidence: readonly CapturedToolEvidence[];
 	  }
 	| { readonly type: "parseFailure"; readonly reason: string }
 	| { readonly type: "infraFailure"; readonly reason: string };
 
 export interface SubmissionValidation {
 	readonly rejections: readonly string[];
+}
+
+export interface CapturedToolEvidence {
+	readonly tool: string;
+	readonly input: string;
+	readonly outputPreview: string;
+	readonly outputSha256: string;
+	readonly isError: boolean;
+	readonly fullOutputPath?: string;
 }
 
 export type ValidateSubmission = (details: unknown) => SubmissionValidation;
@@ -370,6 +382,7 @@ export interface AgentHandle {
 	validateSubmission?: ValidateSubmission;
 	submitCount: number;
 	rejections: readonly string[];
+	toolEvidence: CapturedToolEvidence[];
 }
 
 export interface AgentRunnerDeps {
@@ -407,6 +420,10 @@ export class AgentRunner {
 		const { deps } = this;
 		const env = new NodeExecutionEnv({ cwd: deps.worktree });
 		const sessionsRoot = join(deps.runDir, "trees", agent.tree, "sessions");
+		// F17: the agent's scratch directory — created idempotently here and
+		// re-ensured by the engine every turn.
+		const workDir = agentWorkDir(deps.runDir, agent.id);
+		await mkdir(workDir, { recursive: true });
 		const store = createJsonlSessionStore({ fs: env, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: sessionId,
@@ -424,7 +441,7 @@ export class AgentRunner {
 		// Mixed context types across built-in and engine tools: the harness
 		// binds `toolContext` per turn; the union collapses to any here.
 		const tools: AgentHarnessTool<any, any, any>[] = [
-			createBashTool(),
+			createIsolatedBashTool(deps.scope, deps.worktree, workDir),
 			createReadTool(),
 			createWriteTool(),
 			createEditTool(),
@@ -443,6 +460,7 @@ export class AgentRunner {
 					lineage: agent.lineage,
 					scope: deps.scope,
 					skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
+					workDir: executionWorkDir(deps.scope, workDir),
 				});
 
 		const handle: AgentHandle = {
@@ -460,11 +478,33 @@ export class AgentRunner {
 			sessionFile: sessionsRoot,
 			submitCount: 0,
 			rejections: [],
+			toolEvidence: [],
 		};
 
 		const policy = createPolicyHook(deps.scope);
 		handle.harness.on("tool_call", (event) => policy(event));
 		handle.harness.on("tool_result", (event) => {
+			if (event.toolName !== "submit_turn_result" && event.toolName !== "load_skill") {
+				const redact = (value: string) =>
+					value
+						.replace(
+							/(authorization|token|password|passwd|secret|cookie)(["'\s:=]+)[^\s,"'}]+/gi,
+							"$1$2[REDACTED]",
+						)
+						.slice(0, 2048);
+				const output = event.content
+					.map((item) => (item.type === "text" ? item.text : "[image output]"))
+					.join("\n");
+				const details = event.details as { fullOutputPath?: unknown } | undefined;
+				handle.toolEvidence.push({
+					tool: event.toolName,
+					input: redact(JSON.stringify(event.input)).slice(0, 1024),
+					outputPreview: redact(output),
+					outputSha256: createHash("sha256").update(output).digest("hex"),
+					isError: event.isError,
+					...(typeof details?.fullOutputPath === "string" ? { fullOutputPath: details.fullOutputPath } : {}),
+				});
+			}
 			if (event.toolName !== "submit_turn_result") return undefined;
 			handle.captured = event.details;
 			handle.submitCount++;
@@ -504,6 +544,7 @@ export class AgentRunner {
 		handle.validateSubmission = validateSubmission;
 		handle.submitCount = 0;
 		handle.rejections = [];
+		handle.toolEvidence = [];
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
@@ -522,6 +563,7 @@ export class AgentRunner {
 					details: handle.captured as SubmitTurnResultInput,
 					usage: message.usage,
 					rejections: handle.rejections,
+					toolEvidence: [...handle.toolEvidence],
 				};
 			}
 			if (message.stopReason === "error") {
@@ -583,6 +625,11 @@ export class AgentRunner {
 		if (!handle) return;
 		handle.harness.requestShutdown();
 		this.handles.delete(agentID);
+	}
+
+	/** F15: abort one agent's in-flight turn (operator shutdown); the session stays on disk. */
+	shutdown(agentID: string): void {
+		this.discardHandle(agentID);
 	}
 
 	/** §7/§14.16: abort every in-flight turn; sessions stay on disk. */

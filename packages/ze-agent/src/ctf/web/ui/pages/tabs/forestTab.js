@@ -1,6 +1,7 @@
 /**
  * forestTab.js — the forest overview: tree cards, leftover seeds (full
- * content, expandable), manual wake, live budget editor, and the danger zone.
+ * content, expandable), manual wake, operator shutdown (F15), live budget
+ * editor, and the danger zone.
  * Data regions re-render on refresh; both forms are persistent.
  */
 
@@ -58,6 +59,34 @@ export async function mount(el, ctx) {
 			toast(error.message, { error: true });
 		} finally {
 			wakeBtn.disabled = false;
+		}
+	});
+
+	// persistent shutdown form (F15: operator kill cascades the subtree)
+	const killInput = h("input", { name: "agentID", placeholder: "t1/a0", required: true, autocomplete: "off" });
+	const killBtn = h("button", { class: "btn danger", type: "submit" }, "关闭代理");
+	const killForm = h(
+		"form",
+		{ class: "card form" },
+		h("h3", {}, "定点关闭"),
+		field("Agent ID", killInput, "关闭该代理及其全部后代（级联）；运行中的回合将被中止，可用 revive <recordID> 逐个救回。"),
+		killBtn,
+	);
+	killForm.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		const agentID = killInput.value.trim();
+		if (
+			!(await confirmDialog("关闭代理", `关闭 ${agentID} 及其全部后代？运行中的回合将被中止，可用 revive <recordID> 逐个救回。`))
+		)
+			return;
+		killBtn.disabled = true;
+		try {
+			await post(`/api/runs/${encodeURIComponent(runID)}/kill`, { agentID });
+			toast(`已关闭 ${agentID} 及其后代`);
+		} catch (error) {
+			toast(error.message, { error: true });
+		} finally {
+			killBtn.disabled = false;
 		}
 	});
 
@@ -142,7 +171,7 @@ export async function mount(el, ctx) {
 					treesGrid,
 					seedsSlot,
 				),
-				h("aside", { class: "stack sticky" }, wakeForm, budgetForm, dangerZone),
+				h("aside", { class: "stack sticky" }, wakeForm, killForm, budgetForm, dangerZone),
 			),
 		),
 	);
@@ -166,6 +195,8 @@ export async function mount(el, ctx) {
 		const active = ctx.consoleView?.active ?? false;
 		wakeInput.disabled = !active;
 		wakeBtn.disabled = !active;
+		killInput.disabled = !active;
+		killBtn.disabled = !active;
 		budgetBtn.disabled = !active;
 		abortBtn.disabled = !active;
 	}

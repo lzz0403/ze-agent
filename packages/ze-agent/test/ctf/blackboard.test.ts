@@ -59,6 +59,59 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		expect(typeof (await store2.loadForest()).startedAt).toBe("number");
 	});
 
+	it("persists campaign, steering, wall, verification, credential, and session state", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-domain", undefined, 1000);
+		const forest = await store.loadForest();
+		await store.saveForest({
+			...forest,
+			campaign: { phase: "paused-hard-wall", changedAt: 2000, reason: "global-waf:target" },
+			directions: [{ id: "direction-1", text: "switch vhost", at: 2001 }],
+			hardWalls: [
+				{
+					signature: "global-waf:target",
+					kind: "global-waf",
+					asset: "target",
+					trees: [],
+					detectedAt: 2000,
+					status: "active",
+				},
+			],
+			flagVerifications: [{ recordId: "t1/r3", tree: "t1/a0", status: "passed", at: 2002 }],
+			credentials: [
+				{
+					id: "credential:a",
+					tree: "t1/a0",
+					recordId: "t1/r4",
+					principal: "alice",
+					secretType: "key",
+					secretRef: "artifact/key",
+					status: "valid",
+					refs: ["t1/r3"],
+					ts: 2003,
+				},
+			],
+			sessions: [
+				{
+					id: "session:a",
+					tree: "t1/a0",
+					recordId: "t1/r5",
+					asset: "asset:a",
+					sessionType: "ssh",
+					status: "active",
+					refs: ["t1/r3"],
+					ts: 2004,
+				},
+			],
+		});
+		const loaded = await store.loadForest();
+		expect(loaded.campaign?.phase).toBe("paused-hard-wall");
+		expect(loaded.directions?.[0].id).toBe("direction-1");
+		expect(loaded.hardWalls?.[0].status).toBe("active");
+		expect(loaded.flagVerifications?.[0].status).toBe("passed");
+		expect(loaded.credentials?.[0].secretRef).toBe("artifact/key");
+		expect(loaded.sessions?.[0].sessionType).toBe("ssh");
+	});
+
 	it("rejects runIDs that would escape or nest (§17)", async () => {
 		for (const bad of ["../escape", "a/b", "..", ".", "has space", ""]) {
 			await expect(BlackboardStore.createRun(worktree, bad)).rejects.toThrow();
