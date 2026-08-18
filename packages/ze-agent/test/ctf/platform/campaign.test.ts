@@ -71,6 +71,52 @@ describe("platform campaign", () => {
 		expect(JSON.stringify(campaign.view())).not.toContain("model-secret");
 	});
 
+	it("resolves relative attachment URLs against the platform host", async () => {
+		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-attachment" }));
+		const manager = { launchPlatform, consoleView: () => ({ active: true }) } as unknown as RunManager;
+		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
+		const fetched: string[] = [];
+		const fetch = vi.fn<(input: string | URL | Request) => Promise<Response>>(async (input) => {
+			const url = String(input);
+			fetched.push(url);
+			if (url.endsWith("/ctf/exercise-list"))
+				return response([
+					{ name: "Crypto", corpus: [{ id: 46, name: "attachment", isOpen: true, hasSolved: false }] },
+				]);
+			if (url.endsWith("/match/notice/now-list")) return response([]);
+			if (url.includes("/ctf/exercise?"))
+				return response({
+					id: 46,
+					name: "attachment",
+					description: "solve",
+					hasSolved: false,
+					attachment: { name: "task.zip", url: "/files/task.zip" },
+					endpoints: [],
+					isNeedInit: false,
+					isNeedCheck: false,
+				});
+			if (url === "https://ctf.example/files/task.zip") return new Response(new Uint8Array([1, 2, 3]));
+			throw new Error(`unexpected request ${url}`);
+		});
+		const campaign = new PlatformCampaign({
+			worktree,
+			settings: { serverHost: "https://ctf.example", accessKey: "secret" },
+			model: {
+				model: "model",
+				baseUrl: "https://gateway.example",
+				baseUrlMode: "exact",
+				api: "anthropic",
+				token: "token",
+			},
+			manager,
+			controlPlane,
+			fetch,
+		});
+		await expect(campaign.sync()).resolves.toEqual({ ok: true });
+		expect(fetched).toContain("https://ctf.example/files/task.zip");
+		expect(launchPlatform).toHaveBeenCalledTimes(1);
+	});
+
 	it("automatically submits a terminal flag and trusts the platform result", async () => {
 		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-terminal" }));
 		const manager = {

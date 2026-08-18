@@ -216,7 +216,11 @@ export class PlatformCampaign implements PlatformCampaignApi {
 		await mkdir(directory, { recursive: true });
 		const paths: string[] = [];
 		for (const attachment of detail.attachments) {
-			const response = await (this.options.fetch ?? globalThis.fetch)(attachment.url);
+			const attachmentUrl = new URL(
+				attachment.url,
+				`${this.options.settings.serverHost.replace(/\/$/, "")}/`,
+			).toString();
+			const response = await (this.options.fetch ?? globalThis.fetch)(attachmentUrl);
 			if (!response.ok) throw new Error(`attachment ${attachment.name}: HTTP ${response.status}`);
 			const bytes = new Uint8Array(await response.arrayBuffer());
 			const path = join(directory, safeName(attachment.name));
