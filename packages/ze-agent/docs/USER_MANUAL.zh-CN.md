@@ -86,6 +86,7 @@ npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运�
 | `model` | string | 所有角色的默认模型 id(如 `"k3"`)。 |
 | `mainModel` / `treeModel` / `verifyModel` | string | 按角色的模型覆盖,`provider/model` 形式(目前仅支持 `kimi/<id>`)。 |
 | `baseUrl` | string | 端点 URL,如 `https://api.kimi.com/coding`。 |
+| `baseUrlMode` | string | `"base"`（默认）由所选协议追加标准请求路径；`"exact"` 把 `baseUrl` 当作完整请求 URL，不追加任何后缀。适用于 DASCTF LLM Gateway 这类代理地址。 |
 | `api` | string | 端点的线协议:`"anthropic"`(默认;anthropic messages 兼容,如 Kimi coding 端点)或 `"openai"`(OpenAI chat/completions 兼容,如 DeepSeek/OpenRouter/vLLM/OneAPI)。协议由该字段决定,不从模型名推断。 |
 | `token` | string | 直接 token。建议用 `credentials`,别把明文 token 提交进仓库。 |
 | `credentials` | string | 凭证 JSON 文件路径(含 `access_token`;每次请求都重读,轮换自动生效)。 |
@@ -106,6 +107,7 @@ CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
 | `ZE_KIMI_TOKEN` | 直接 token(`token` 的回退)。 |
 | `ZE_KIMI_CREDENTIALS` | 凭证文件路径(`credentials` 的回退)。 |
 | `ZE_BASE_URL` | 端点 URL(`baseUrl` 的回退)。 |
+| `ZE_BASE_URL_MODE` | URL 模式 `base`/`exact`；`exact` 时不追加协议请求路径。 |
 | `ZE_API` | 线协议 `openai`/`anthropic`(`api` 的回退;无法识别的值按 `anthropic` 处理)。 |
 | `ZE_MODEL` | 默认模型 id(`model` 的回退)。 |
 | `SPIKE_*` | 上述四个的旧别名,仍然生效。 |
@@ -241,7 +243,7 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 
 | 输入 | 效果 |
 | --- | --- |
-| 自由文本 / `steer [tN/a0] <方向>` | 自由文本作为全局引导；提供树根时只引导该执行树。若引擎有待答问题，该行始终优先作为回答。 |
+| 自由文本 / `steer [tN/a0] <方向>` | 自由文本作为全局引导；提供树根时只引导该执行树。待答期间仍可执行 `revive`、`flag`、`kill`、`wake`，下一条非命令文本才作为回答。 |
 | `revive <recordID> <理由>` | 唯一复活通道:把死 idea 记录翻回 `alive`(绝不级联),并唤醒其属主。例:`revive t2/r7 编码绕过应该可行`。 |
 | `flag` | 列出 flag 确认队列:已确认的 flag、待确认候选(记录 ID、候选串、软上下文、证明命令)、已拒绝的串。多 flag run 会先按树列出 `flag1..flagN` 槽位占用(每棵树的已确认/空槽及上下文)。 |
 | `flag accept <recordID> [槽位]` | 确认一个待确认候选并填入其槽位:单 flag run 置位 flag、森林停摆、进入终局阶段;多 flag run 只填候选所在树的一槽、森林继续工作,直到全部树的槽位被确认(不带槽位的 accept 会被拒绝,并列出空槽——声明槽被占时必须指定一个空槽;与已拿下或已排队候选同值的串不会进入队列)。 |
@@ -331,6 +333,48 @@ ze-agent --serve
 
 ## 8. Web 界面逐页说明
 
+“混合赛题”页用于平台全自动模式。先在设置页填写 `platform`（Server Host、AccessKey、轮询间隔）和 `platformModel`（完整 Gateway URL、协议、API Key），重启 supervisor 后启动 Campaign。协调器自动获取题目与公告、按需启动环境、下载附件，并为每题创建一个 `maxTrees: 1` 的隔离运行。题目 Agent 不持有 AccessKey，Flag 只由协调器通过平台接口提交。
+
+平台模式的 main/tree/verify 使用设置中的 `platformModel.model`，不再限制具体模型；`baseUrlMode` 可选择 `base` 或 `exact`。持久化状态只记录题目 ID、run ID、候选哈希和提交结果，不保存 AccessKey、模型 API Key 或 Flag 明文。
+
+### 8.1 平台 API 是怎样接入的
+
+平台接入不是把 AccessKey 塞给 Agent 后让模型自己写 `curl`，而是在 supervisor 内增加确定性的 `PlatformCampaign` 协调器。协调器独占平台 AccessKey，题目 Agent 只看到题面、授权范围、靶机端点、账号、公告约束和已下载到工作区的附件路径。这样既能全自动获取题目和交 Flag，也不会让模型输出或会话记录带出平台凭证。
+
+| 平台接口 | ze-agent 中的用途 |
+| --- | --- |
+| `GET /ctf/exercise-list` | 拉取分类和题目，映射为 `web/pwn/re/crypto/misc/pentest`，并用 `hasSolved` 同步真实状态。 |
+| `GET /ctf/exercise?exerciseId=...` | 读取题面、附件、环境状态、靶机 IP/端口、代理映射和账号。 |
+| `POST /ctf/build-exercise-env` | 需要初始化时启动环境，并继续轮询详情直到端点可用。 |
+| `GET /match/notice/now-list` | 获取当前公告，写入 Campaign 状态并作为题目约束。 |
+| `POST /answer-panel/answer` | 统一提交实时和终局 Flag；提交前去掉 `flag{}`/`DASCTF{}` 外壳。 |
+
+`api_doc.md` 中的比赛规则、积分概览、公告详情和环境回收接口目前没有进入自动解题主循环，因此客户端尚未实现；以后可直接扩展平台适配器，不需要修改执行树架构。真实平台的附件字段既出现过文档中的 `attachment.files[]`，也出现过单附件对象，解析器同时兼容。平台请求串行限速，遇到 HTTP 429 时按 `Retry-After` 或指数退避重试，网络失败不会误记为 Flag 错误。
+
+每道开放且未解的题启动一个独立 run，并把 `maxTrees` 固定为 `1`；run 内仍可递归生成子 Agent。平台模式的模型、协议和 URL 模式均由用户配置；`exact` 把 Gateway URL 作为最终请求 URL，`base` 则由协议适配器追加标准路径。
+
+拿到候选 Flag 后默认立即自动提交。协调器同时监听运行中的候选和终局阶段写入 `forest.json` 的最终 Flag，以归一化内容的 SHA-256 去重；只有已知剩余次数小于等于 `platform.manualReviewRemainingAttempts`（默认 `5`）时才进入 `awaiting-review`。平台返回的 `hasSolved` 是最终真值，本地 Agent 产出 Flag 本身不会把题目标成已解。
+
+### 8.2 长任务的上下文治理方案
+
+规划采用“分代 Agent + 分层私有记忆”：逻辑 Agent ID 不变，但模型会话按 `t1/a0/e1 → checkpoint → t1/a0/e2` 换代。旧 JSONL 保留在磁盘用于审计和 writeup，不再整段灌入新会话。
+
+新一代只接收四层上下文：最近约 `24–40` 条消息或 `60k–100k` token 的工作窗口；本树私有、带证据引用的结构化 `TreeCheckpoint`；从资产图按当前 host/service/file/function/漏洞类型检索出的直接相关共享事实；以及大型日志、反编译、源码和抓包的路径、哈希、记录 ID 与少量摘录。不会跨树共享自由文本推理，失败尝试也只保存为带引用的结构化排除记录。
+
+建议在上下文占用 `55%` 时增量写 checkpoint，`70%` 时切换新 epoch，`82%` 时停止启动新工具并强制交接；同时结合 `30–50` 次工具调用、`20–30` 分钟、连续多轮无新证据、攻击方向改变和侦察/利用/验证阶段切换触发。无论如何压缩，都必须保留授权 Scope、Flag 格式、平台剩余次数、已拒绝候选哈希、确认端点/凭证引用/会话、当前执行节点、硬墙状态和危险操作约束。
+
+重点不是把长对话总结成另一段长文本，而是组合短工作窗口、带引用的树内私有状态、资产图检索和磁盘产物，在保持树间思维隔离与真实横向协作的同时控制上下文长度。
+
+### 8.3 可移植平台 Skill 标准
+
+当前保留 DASCTF 平台客户端作为兼容基准，同时支持上传一个 `SKILL.md` 走通用适配器：Markdown 正文告诉 Agent 平台语义和操作流程，文件中的受限机器清单告诉确定性协调器应该调用哪些接口、怎样映射字段。`platform.adapter` 可设为 `dasctf`、`skill` 或 `compare`；compare 由 DASCTF 执行，Skill 影子读取并在平台页报告差异，不会重复提交 Flag。
+
+一个平台 Skill 必须包含：标准 `name/description` frontmatter；平台身份与适用主机；获取题目、读取详情、启动/轮询环境、公告、提交和状态同步流程；分类、端点、账号、附件和 Flag 解释；限速、剩余次数与人工确认策略；安全边界；以及唯一的 `ze-agent-platform` JSON 代码块。完整字段规范和示例见架构文档 §24。
+
+设置页的目标交互是“导入平台 Skill”并选择 `platform.skill`。Server Host、AccessKey、模型 Gateway URL 和模型 API Key 仍单独配置，绝不写入 Skill。若没有显式选择，supervisor 只能在恰好一个 Skill 的 host pattern 匹配时自动选择；零个或多个匹配都必须报错，不能让模型自行决定把凭证交给哪个 Skill。
+
+平台 run 创建后，main Scout 和 tree agent 的提示会把选中的平台 Skill 标记为 required skill，并要求第一次侦察/执行前调用 `load_skill(<name>)`。当前已实现明确的自动调用提示；拒绝其他首个工具调用的硬钩子仍待补。平台题目发现、环境生命周期、附件下载和交 Flag 仍由协调器按机器清单确定性执行，而不是让 Agent 自己带 AccessKey 调接口。
+
 图谱页同时展示两种互不混淆的模型：资产攻击图由带证据引用的结构化事实生成，执行森林图保留 agent 的父子关系、状态与死亡回溯。树之间不会共享 observation、claim 或自由文本推理；只有 `asset`、`service`、`finding`、`access`、`route`、`credential`、`session` 七类白名单事实进入全局注册表，未知 payload 字段会被拒绝。同内容事实只保留一份，但每棵树的独立证据来源都会保留，因此横向协作不会破坏思维隔离或来源追踪。
 
 | 页面 | 功能 |
@@ -375,6 +419,11 @@ ze-agent --serve
 | `PUT /api/settings` | 校验并原子重写 `ze-agent.json`(留 `.bak`)。 |
 | `GET /api/skills` | 用户技能索引(含诊断)。 |
 | `GET /api/skills/:name` | 单个技能正文。 |
+| `GET /api/platform` | 当前 Campaign、公告、题目状态、剩余次数和待人工确认候选。 |
+| `POST /api/platform/start` | 启动平台同步、环境准备、题目 run 调度和自动交 Flag。 |
+| `POST /api/platform/stop` | 停止后续平台轮询与调度，不删除已有 run。 |
+| `POST /api/platform/sync` | 立即同步题目、公告和平台 `hasSolved` 状态。 |
+| `POST /api/platform/exercises/:id/submit` | 人工确认并提交 `awaiting-review` 候选。 |
 
 ---
 

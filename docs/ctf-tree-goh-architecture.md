@@ -258,7 +258,8 @@ type RecordKind =
   | "idea" // proposed next step: title, prompt, fingerprint, status
   | "exhaustion" // agent -> parent: blockedAt, progress, missing, tried
   | "flag" // candidate flag with remote proof fields
-  | "direction" // user steering text broadcast to trees (F8, §14.27)
+  | "tool-evidence" // orchestrator-captured tool input/output digest
+  | "fact" // evidence-backed structured fact promoted across trees
   | "note" // free-form, low-priority
 
 type BlackboardRecord = {
@@ -417,7 +418,7 @@ this command outside the normal prompt path, §14.19):
   stated in its output.
 - Flag acceptance uses the `verifiedRemoteFlag` standard, reimplemented as a
   pure function in the tree module (§13.2):
-  `remoteExploit.status = "verified"`, a non-placeholder candidate flag, the
+  `remoteExploit.status = "candidate"`, a non-placeholder candidate flag, the
   remote target, the executed command, and a `remote` observation containing
   the same flag, with top-level and nested flags in agreement.
 - When the scope carries a flag template (`--flag-template`, scope file, or
@@ -567,6 +568,14 @@ type Forest = {
   readonly budgets: Budgets
   readonly flag?: string
   readonly flagSlots?: FlagSlot[] // F13/F14: { slot, flag, tree, recordId, target?/port?/service?/vuln?, at } per confirmed slot — F14: uniqueness is (tree, slot)
+  readonly leftoverSeeds?: SeedProposal[]
+  readonly sharedFacts?: SharedFact[]
+  readonly directions?: OperatorDirection[]
+  readonly hardWalls?: HardWallState[]
+  readonly flagVerifications?: FlagVerification[]
+  readonly credentials?: CredentialEntity[]
+  readonly sessions?: SessionEntity[]
+  readonly campaign?: CampaignState
 }
 ```
 
@@ -2090,7 +2099,7 @@ record back individually — the cascade never deletes.
 Exit: covered by focused tests (mid-tree cascade, root kill, queued-turn
 drop, running-abort landing, spawn guard, error surface, revive-after-kill,
 CLI parse/dispatch, API route, supervisor console drive) plus the full suite
-(382 tests) and tsgo.
+(the current package test suite) and tsgo.
 
 ### F16: Flag value dedup + operator slot choice
 
@@ -2138,7 +2147,7 @@ save_artifact).
 Exit: covered by focused tests (value dedup vs pending/confirmed, both
 modes, occupied-slot queueing + operator reassignment, exclusivity/replant
 prompt text, workDir prompt lines + directory creation) plus the full
-suite (369 tests) and tsgo.
+suite and tsgo.
 
 ## 17. Safety Constraints
 
@@ -2694,7 +2703,7 @@ launch → console control → abort → cap refusal, all from the browser.
 
 ### 19.12 Phase F8: User-in-the-Loop — Hard-Wall Escalation and Live Steering (2–3 days)
 
-**Status: planned.** Spec: §7 (hard-wall escalation), §4.2/§4.3 (the
+**Status: implemented.** Spec: §7 (hard-wall escalation), §4.2/§4.3 (the
 `direction` record kind and projection rule), §14.25–27. Design drivers
 are the two live-run autopsies (§16 F8): a dead-end target must surface to
 the operator early, and the operator must be able to feed context mid-run
@@ -3217,4 +3226,337 @@ sequence:
     `NET_ADMIN`, no-new-privileges, PID/CPU/memory limits, tmpfs, and non-host
     networking. The Compose deployment sets `ZE_CONTAINER_MODE=off` because
     ze-agent already runs inside the attack-runtime boundary; this avoids a
-    host Docker socket and invalid nested bind-mount paths.
+     host Docker socket and invalid nested bind-mount paths.
+
+## 22. Generational Agents and Layered Private Memory
+
+**Status:** adopted design; implementation follow-up. This section defines the
+context-growth solution for long-running CTF and pentest agents. It preserves
+cross-tree thought isolation: agents collaborate through cited structured facts,
+never copied free-form reasoning or complete transcripts.
+
+### 22.1 Lifetime model
+
+A persistent child session eventually accumulates tool output, failed payloads,
+decompiler listings, repeated hypotheses, and retry history. Summarizing it into
+another prose message only postpones the failure: the summary grows, loses
+provenance, and may reintroduce rejected ideas as facts.
+
+The logical agent and its LLM conversation therefore have different lifetimes.
+The agent remains `t1/a0` while disposable model sessions become epochs:
+
+```text
+t1/a0/e1 -> private checkpoint -> t1/a0/e2 -> private checkpoint -> ...
+```
+
+### 22.2 Four memory layers
+
+1. **Working window:** the most recent 24--40 messages or 60k--100k tokens.
+2. **Tree-private checkpoint:** structured conclusions and work state, readable
+   only inside the same execution tree; no hidden chain-of-thought transcript.
+3. **Shared facts and asset graph:** only the evidence-backed fact whitelist may
+   cross trees, retrieved from the current asset and direct dependencies.
+4. **Artifact store:** large logs, binaries, source, captures, decompilation, and
+   exploits stay on disk; prompts receive paths, hashes, record IDs, and excerpts.
+
+The private checkpoint contract is:
+
+```ts
+interface TreeCheckpoint {
+  objective: string;
+  confirmedFindings: readonly CitedFinding[];
+  rejectedHypotheses: readonly CitedRejection[];
+  attemptedActions: readonly CitedAction[];
+  unresolvedQuestions: readonly string[];
+  nextActions: readonly string[];
+  artifactRefs: readonly ArtifactRef[];
+  scopeWarnings: readonly string[];
+}
+```
+
+Every finding, rejection, and attempted action must cite a blackboard record,
+tool-evidence record, or artifact. Failed attempts become structured rejection
+records; their conversational explanation is not promoted into memory.
+
+### 22.3 Epoch rollover
+
+Before retirement, an epoch writes an incremental checkpoint whose references
+are validated and persisted beside the private session. The next epoch receives
+the confirmed scope, current execution node, checkpoint, relevant asset-graph
+facts, a small recent window, and cited artifact excerpts. Retired JSONL remains
+on disk for audit/writeup but is never injected wholesale.
+
+```text
+soft       55%  update the checkpoint
+hard       70%  finish the current safe action and roll epochs
+emergency  82%  stop starting tools and force handoff
+```
+
+Rollover may also occur after 30--50 tool calls, 20--30 minutes, repeated turns
+without new evidence, an attack-direction change, or a reconnaissance ->
+exploitation -> verification transition.
+
+### 22.4 Retrieval and invariants
+
+Retrieval starts from the current host, service, file, function, credential/
+session, or vulnerability-class node and expands only to direct dependencies.
+Every handoff preserves authorization scope, flag format and proof policy,
+remaining platform attempts and review threshold, rejected/submitted candidate
+hashes, confirmed endpoint and credential/session references, current execution
+node, hard-wall state, operator directions, and dangerous-operation constraints.
+
+The rule is: **do not replace a long conversation with another long prose
+summary**. Use short working context, cited private state, graph-selected facts,
+artifact references, and disposable epochs.
+
+## 23. DASCTF Platform Campaign Integration
+
+**Status:** implemented as the first concrete adapter. The current code follows
+`api_doc.md` and keeps competition credentials outside challenge-agent
+contexts. It is the compatibility baseline for the generic Platform Skill
+design in §24, not the intended long-term one-platform-only architecture.
+
+### 23.1 Trust and process boundary
+
+A deterministic `PlatformCampaign` coordinator is the only component that owns
+the platform AccessKey and calls the competition API. It discovers challenges,
+prepares environments, downloads attachments, launches runs, watches candidate
+flags, submits answers, and reconciles solved state. Challenge main/tree/verify
+agents receive challenge data and local attachment paths, but never receive the
+AccessKey and never submit directly.
+
+Each open unsolved challenge becomes an independent run with `maxTrees: 1`.
+This expresses the platform's one-challenge/one-solving-tree model while
+retaining recursive decomposition inside that tree.
+
+### 23.2 API mapping
+
+The typed client prefixes requests with `/slab-match/api/v1/agent` and sends
+`X-Agent-AccessKey`:
+
+| `api_doc.md` endpoint | Integration behavior |
+| --- | --- |
+| `GET /ctf/exercise-list` | Discovers categories/challenges, maps them to `web`, `pwn`, `re`, `crypto`, `misc`, or `pentest`, and synchronizes `hasSolved`. |
+| `GET /ctf/exercise?exerciseId=...` | Reads the statement, environment state, endpoints, accounts, port/proxy mappings, and attachments. |
+| `POST /ctf/build-exercise-env` | Starts an environment when required; detail polling waits for usable endpoints. |
+| `GET /match/notice/now-list` | Imports current notices into campaign state and challenge constraints. |
+| `POST /answer-panel/answer` | Submits normalized flag content and records the platform verdict. |
+
+The documented match-info, score overview, notice-detail, and environment-
+recovery endpoints are not required by the current solve loop and are not yet
+wired into `PlatformClient`. They can be added inside the adapter without
+changing the orchestration architecture.
+
+The live service exposed both the documented `attachment.files[]` shape and a
+single attachment object; the parser accepts both. Calls are serialized with a
+minimum interval, and HTTP 429 retries honor `Retry-After` or exponential
+backoff. Transport failures remain errors and are never treated as wrong flags.
+
+### 23.3 Challenge launch and exact model gateway
+
+The coordinator converts platform detail into normal run intake: description
+becomes the statement; endpoints, accounts, proxy mappings, expiry, notices,
+and downloaded files become constraints; and the mapped category selects its
+protocol and skills. Platform runs use the user-selected `platformModel.model`
+for main/tree/verify.
+
+The platform model accepts `baseUrlMode: "base"` or `"exact"`. Exact mode treats
+the configured Gateway URL as the complete request URL; base mode lets the
+selected OpenAI-like or Anthropic-like adapter append its standard path. Model
+credentials stay in supervisor configuration and are passed only to transport.
+
+### 23.4 Automatic flag submission
+
+The coordinator observes both live pending candidates and terminal verified
+flags from the run result or persisted `forest.json`. All candidates use one
+submission path, deduplicated by the SHA-256 hash of normalized flag content.
+Plaintext flags and credentials are not persisted in campaign state.
+
+Platform `hasSolved`, not local run completion, is the source of truth. A local
+flag alone never marks a challenge solved; list/detail reconciliation can do so
+after an accepted submission or a restart.
+
+Submission is automatic while the known remaining-attempt count is greater
+than `platform.manualReviewRemainingAttempts` (default 5). At or below the
+threshold, the candidate enters `awaiting-review` and the operator confirms it
+through the platform page or `POST /api/platform/exercises/:id/submit`. A value
+of `0` postpones review until the final known attempt. Platform rejection text
+is parsed for an updated remaining count; network failures do not consume the
+candidate as a rejection.
+
+### 23.5 Persistence and control plane
+
+Campaign state stores challenge IDs, categories, run IDs, statuses, candidate
+hashes, attempt counts, notices, and submission outcomes. It excludes the
+platform AccessKey, model API key, and plaintext flags. The supervisor exposes
+`GET /api/platform`, start/stop/sync actions, and reviewed submission; the Mixed
+Challenges page is a view/controller over those routes.
+
+## 24. Portable Platform Skill Standard
+
+**Status:** initial runtime implemented. Skill import, manifest parsing, generic
+client execution, DASCTF compatibility mode, shadow comparison, configurable
+platform models, and required-skill prompt injection are present. Strict tool-
+hook enforcement of the first `load_skill` call remains a follow-up. A competition platform
+must be installable as one uploaded `SKILL.md` instead of requiring platform-
+specific TypeScript changes. The file has two consumers with separate trust
+levels:
+
+- the **Agent** loads the Markdown instructions through `load_skill` to learn
+  platform semantics, workflow, flag rules, and operator constraints; and
+- the **Platform Coordinator** parses one restricted machine manifest embedded
+  in the file and performs authenticated HTTP deterministically.
+
+The Markdown never receives credential values and cannot execute JavaScript,
+shell, templates with arbitrary evaluation, or unrestricted HTTP requests.
+
+### 24.1 Single-file contract
+
+The file uses normal ze-agent Skill frontmatter. `description` is the automatic
+trigger surface and must state that the skill applies when a user configures or
+runs the named platform:
+
+```markdown
+---
+name: platform-example
+description: Operate Example CTF through its Agent API. Use when the configured
+  platform skill is platform-example or the target host matches Example CTF.
+---
+```
+
+The body must contain these human-readable sections:
+
+1. **Platform identity:** names, supported API version, and host-match hints.
+2. **Competition workflow:** discover, inspect, initialize, poll, solve, submit,
+   reconcile, and optionally recover.
+3. **Challenge interpretation:** category mapping, endpoint/account semantics,
+   attachment handling, notices, and flag format.
+4. **Submission policy:** normalization, accepted/rejected meaning, remaining-
+   attempt extraction, and when manual review is required.
+5. **Safety constraints:** authorization boundary, credential non-disclosure,
+   rate limits, allowed attachment hosts, and destructive-operation rules.
+6. **Machine manifest:** exactly one fenced `ze-agent-platform` JSON object.
+
+### 24.2 Machine manifest
+
+The minimum v1 manifest shape is:
+
+```ze-agent-platform
+{
+  "schemaVersion": 1,
+  "platformId": "example-ctf",
+  "displayName": "Example CTF",
+  "match": { "hostPatterns": ["*.example.invalid"] },
+  "auth": { "placement": "header", "name": "X-Agent-AccessKey" },
+  "transport": {
+    "apiPrefix": "/api/v1/agent",
+    "minimumIntervalMs": 1500,
+    "maxRetries": 5,
+    "allowCrossOriginAttachments": false
+  },
+  "operations": {
+    "listExercises": { "method": "GET", "path": "/ctf/exercise-list" },
+    "getExercise": {
+      "method": "GET",
+      "path": "/ctf/exercise",
+      "query": { "exerciseId": "${exerciseId}" }
+    },
+    "startEnvironment": {
+      "method": "POST",
+      "path": "/ctf/build-exercise-env",
+      "body": { "exerciseId": "${exerciseId}" }
+    },
+    "listNotices": { "method": "GET", "path": "/match/notice/now-list" },
+    "submitFlag": {
+      "method": "POST",
+      "path": "/answer-panel/answer",
+      "body": { "exerciseId": "${exerciseId}", "flag": "${flag}" }
+    }
+  },
+  "mapping": {
+    "exerciseList": { "mode": "grouped", "groups": "$", "items": "corpus" },
+    "fields": {
+      "groupName": "name",
+      "exerciseId": "id",
+      "exerciseName": "name",
+      "isOpen": "isOpen",
+      "hasSolved": "hasSolved"
+    },
+    "detail": {
+      "description": "description",
+      "attachments": "attachment",
+      "endpoints": "endpoints",
+      "isNeedInit": "isNeedInit",
+      "isNeedCheck": "isNeedCheck"
+    },
+    "submission": { "accepted": "isCorrect", "message": "message" }
+  },
+  "flag": {
+    "acceptedPatterns": ["^(?:flag|EXAMPLE)\\{[^{}]+\\}$"],
+    "submitInnerValue": true,
+    "manualReviewRemainingAttemptsDefault": 5
+  }
+}
+```
+
+Path selectors use a deliberately small property/index grammar, not JSONPath
+scripts. Operation methods are limited to `GET` and `POST`; paths must be
+relative; substitution variables come from a fixed allowlist such as
+`exerciseId` and `flag`; authentication comes only from supervisor settings.
+The parser rejects duplicate manifests, unknown top-level keys, absolute
+operation URLs, unsupported methods, executable expressions, and secret-like
+values in the file.
+
+### 24.3 Installation and selection
+
+The Settings page gains an **Import Platform Skill** file input. Import performs
+the following deterministic steps:
+
+1. read one Markdown file with a bounded size;
+2. validate Skill frontmatter and the embedded manifest;
+3. reject names that escape `~/.ze-agent/skills/`;
+4. write it atomically to `~/.ze-agent/skills/<name>/SKILL.md` with a `.bak`;
+5. rediscover the Skill index; and
+6. make its name selectable as `platform.skill`.
+
+`serverHost`, AccessKey, model Gateway URL, and model API key remain settings,
+never Skill contents. One Skill can therefore be reused with development,
+qualification, and final-event hosts without editing the Markdown.
+
+Selection is explicit first and heuristic second. `platform.skill` wins. When
+it is absent, the supervisor may match the configured host against exactly one
+installed manifest. Zero matches is a configuration error; multiple matches
+require operator selection. The model is never allowed to choose which Skill
+receives a credential.
+
+### 24.4 Automatic Agent invocation
+
+After the coordinator selects a Platform Skill, every platform-launched run
+records its name in the constraints as a required Skill. Main Scout and tree
+prompts explicitly require `load_skill(<platform-skill>)` before reconnaissance
+or execution. Strict runtime rejection of other first actions is the remaining
+hardening step. Children can load the full Skill when their step needs
+platform-specific semantics.
+
+This is intentional invocation rather than keyword luck: configuration selects
+the Skill and the prompt names the exact required call. Once hard enforcement
+lands, runtime policy will also verify it was loaded. The
+Agent uses the prose instructions to interpret the platform, while discovery,
+environment lifecycle, attachment retrieval, and flag submission stay in the
+deterministic coordinator using the manifest.
+
+### 24.5 Migration from the current adapter
+
+The existing DASCTF client becomes the reference conformance fixture:
+
+1. express its endpoint and mapping behavior in a credential-free
+   `platform-dasctf/SKILL.md`;
+2. run the generic client and current typed client against the same mocked
+   `api_doc.md` responses;
+3. require identical normalized exercises, environment decisions, notices,
+   attachment metadata, flag payloads, and attempt counts;
+4. switch `PlatformCampaign` to the generic client; and
+5. delete the DASCTF-only mapping code only after the conformance suite passes.
+
+This preserves the already-debugged behavior while making future platform
+support a validated Skill upload rather than a code fork.

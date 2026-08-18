@@ -116,7 +116,7 @@ function validateIdea(
 		for (const ref of record.refs) {
 			const evidence = tree.records[ref];
 			if (evidence === undefined) return `idea evidence "${ref}" is not on this tree`;
-			if (!["observation", "claim", "exhaustion", "tool-evidence"].includes(evidence.kind))
+			if (!["observation", "claim", "exhaustion"].includes(evidence.kind))
 				return `idea evidence "${ref}" is not usable synthesis evidence`;
 			if (!refInsideAgentSubtree(tree, record.author, evidence))
 				return `idea evidence "${ref}" is outside the author's subtree`;

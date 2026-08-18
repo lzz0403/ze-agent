@@ -31,6 +31,7 @@ export const SHARED_FACT_PAYLOAD_FIELDS = [
 ] as const;
 
 const SHARED_FACT_PAYLOAD_FIELD_SET = new Set<string>(SHARED_FACT_PAYLOAD_FIELDS);
+const SHARED_FACT_NUMBER_FIELDS = new Set<string>(["port"]);
 
 function text(value: unknown): value is string {
 	return typeof value === "string" && value.trim() !== "";
@@ -39,6 +40,14 @@ function text(value: unknown): value is string {
 export function sharedFactProblem(payload: Record<string, unknown>, refs: readonly string[]): string | undefined {
 	const unsupported = Object.keys(payload).filter((key) => !SHARED_FACT_PAYLOAD_FIELD_SET.has(key));
 	if (unsupported.length > 0) return `structured fact contains unsupported fields: ${unsupported.sort().join(", ")}`;
+	for (const [key, value] of Object.entries(payload)) {
+		if (SHARED_FACT_NUMBER_FIELDS.has(key)) {
+			if (typeof value !== "number" || !Number.isFinite(value))
+				return `structured fact field "${key}" must be a number`;
+		} else if (typeof value !== "string") {
+			return `structured fact field "${key}" must be a string`;
+		}
+	}
 	if (
 		!text(payload.factType) ||
 		!["asset", "service", "finding", "access", "route", "credential", "session"].includes(payload.factType)
@@ -125,7 +134,9 @@ export function sharedFactProblem(payload: Record<string, unknown>, refs: readon
 }
 
 export function sharedFactKey(payload: SharedFactPayload): string {
-	return normalizeIdeaKey(JSON.stringify(payload, Object.keys(payload).sort()));
+	return normalizeIdeaKey(
+		JSON.stringify(Object.fromEntries(Object.entries(payload).sort(([left], [right]) => left.localeCompare(right)))),
+	);
 }
 
 export function sharedFactSources(fact: SharedFact): readonly SharedFactSource[] {

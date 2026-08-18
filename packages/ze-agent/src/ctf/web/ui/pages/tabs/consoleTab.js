@@ -12,7 +12,7 @@ import { sectionTitle } from "../../components/kit.js";
 import { toast } from "../../components/toast.js";
 
 const INPUT_HINT =
-	'直接输入自由文本可全局引导；steer [tN/a0] <方向> 可定向树 · revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit —— 若有挂起问题，该行优先作为回答。';
+	'直接输入自由文本可全局引导；steer [tN/a0] <方向> 可定向树 · revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit —— 挂起问题期间仍可执行明确命令，下一条非命令文本作为回答。';
 
 export async function mount(el, ctx) {
 	const { runID, stream } = ctx;

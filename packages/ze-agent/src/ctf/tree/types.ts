@@ -294,6 +294,8 @@ export interface OperatorDirection {
 	readonly text: string;
 	readonly tree?: string;
 	readonly at: number;
+	/** Set after the main agent has used this direction for one reseeding pass. */
+	readonly seededAt?: number;
 }
 
 export type HardWallKind = "target-unreachable" | "uniform-error" | "global-waf";

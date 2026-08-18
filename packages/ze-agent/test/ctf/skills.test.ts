@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { discoverSkills, getBundledSkillsDir, getUserSkillsDir } from "../../src/ctf/skills.ts";
+import { discoverSkills, getBundledSkillsDir, getUserSkillsDir, syncBundledSkills } from "../../src/ctf/skills.ts";
 import { EMBEDDED_SKILLS } from "../../src/ctf/skills-embedded.ts";
 
 let skillsDir: string;
@@ -34,6 +34,7 @@ const BUNDLED_NAMES = [
 	"forensics",
 	"lateral-movement",
 	"network-enumeration",
+	"platform-dasctf",
 	"privilege-escalation",
 	"re-unicorn-emulation",
 	"reverse-engineering",
@@ -42,6 +43,12 @@ const BUNDLED_NAMES = [
 ];
 
 describe("discoverSkills (§13.7)", () => {
+	it("creates a missing bundled-cache root recursively", async () => {
+		const missing = join(bundledDir, "missing-parent", "skills-bundled");
+		await syncBundledSkills(missing);
+		expect(await readFile(join(missing, "ctf-web", "SKILL.md"), "utf8")).toBe(EMBEDDED_SKILLS["ctf-web/SKILL.md"]);
+	});
+
 	it("discovers a skill dropped into the user library directory", async () => {
 		await dropSkill("web-sqli", "name: web-sqli\ndescription: SQL injection tradecraft");
 		const { skills, diagnostics } = await discoverSkills(skillsDir, bundledDir);

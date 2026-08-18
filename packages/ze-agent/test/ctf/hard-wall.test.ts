@@ -18,6 +18,7 @@ function wallFact(tree: string, recordId: string, category: string, asset = "tar
 }
 
 function mergedWallTree(tree: Tree, recordId: string): { tree: Tree; record: BlackboardRecord } {
+	const prefix = tree.root.split("/")[0];
 	const record: BlackboardRecord = {
 		id: recordId,
 		tree: tree.root,
@@ -25,7 +26,7 @@ function mergedWallTree(tree: Tree, recordId: string): { tree: Tree; record: Bla
 		author: tree.root,
 		kind: "fact",
 		ts: 1,
-		refs: [`${tree.root.split("/")[0]}/r1`],
+		refs: [`${prefix}/r1`, `${prefix}/r2`, `${prefix}/r3`],
 		payload: {
 			factType: "finding",
 			subject: "environmental blocker",
@@ -96,6 +97,21 @@ describe("deterministic hard-wall detection", () => {
 		expect(forest.sharedFacts).toHaveLength(1);
 		expect(forest.sharedFacts?.[0].sources?.map((source) => source.tree)).toEqual(["t1/a0", "t2/a0"]);
 		expect(detectHardWall(forest, 5000)?.signature).toBe("uniform-error:target.htb");
+	});
+
+	it("requires six distinct evidence probes before escalating a uniform error", () => {
+		const first = makeTree();
+		const second = makeSecondTree();
+		const forest: Forest = {
+			runID: "run",
+			trees: { [first.root]: first, [second.root]: second },
+			budgets: DEFAULT_BUDGETS,
+			sharedFacts: [
+				wallFact(first.root, "t1/r90", "uniform-error"),
+				wallFact(second.root, "t2/r90", "uniform-error"),
+			],
+		};
+		expect(detectHardWall(forest, 5000)).toBeUndefined();
 	});
 
 	it("skips handled signatures so later walls are not starved", () => {

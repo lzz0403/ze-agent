@@ -43,6 +43,18 @@ describe("global structured facts and asset graph", () => {
 				}),
 			),
 		).toContain("unsupported fields");
+		expect(
+			validateRecord(
+				tree,
+				fact("t1/r14", {
+					factType: "service",
+					subject: "service:target:443",
+					asset: "asset:target",
+					service: "https",
+					version: { reasoning: "must not cross trees" },
+				}),
+			),
+		).toContain('field "version" must be a string');
 	});
 
 	it("promotes only merged facts and shares them without tree reasoning", () => {

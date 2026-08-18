@@ -18,7 +18,7 @@
  * `load_skill` tool (F3, §13.6).
  */
 
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME } from "../config.ts";
@@ -84,7 +84,10 @@ export function getBundledSkillsDir(): string {
  * files from older versions cannot linger.
  */
 export async function syncBundledSkills(targetDir: string = getBundledSkillsDir()): Promise<void> {
-	await rm(targetDir, { recursive: true, force: true });
+	await mkdir(targetDir, { recursive: true });
+	for (const entry of await readdir(targetDir)) {
+		await rm(join(targetDir, entry), { recursive: true, force: true });
+	}
 	for (const [key, content] of Object.entries(EMBEDDED_SKILLS)) {
 		const path = join(targetDir, key);
 		await mkdir(dirname(path), { recursive: true });

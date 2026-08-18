@@ -5,6 +5,7 @@ import type { BlackboardStore, RunInfo } from "../blackboard.ts";
 import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
+import type { PlatformCampaignApi } from "../platform/campaign.ts";
 import { progressSnapshot } from "../progress.ts";
 import { buildAssetGraph } from "../tree/asset-graph.ts";
 import type { Budgets, FlagSlot, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
@@ -91,6 +92,7 @@ export interface SettingsApi {
 export interface SkillsApi {
 	list(): Promise<unknown>;
 	body(name: string): Promise<unknown | undefined>;
+	install(content: string): Promise<{ ok: boolean; name?: string; error?: string }>;
 }
 
 export interface ApiContext {
@@ -102,6 +104,7 @@ export interface ApiContext {
 	readonly supervisor?: SupervisorApi;
 	readonly settings?: SettingsApi;
 	readonly skills?: SkillsApi;
+	getPlatform(): PlatformCampaignApi | undefined;
 }
 
 interface RunSummary {
@@ -229,6 +232,9 @@ function forestView(forest: Forest, flagCount = 1): Record<string, unknown> {
 		startedAt: forest.startedAt,
 		finishedAt: forest.finishedAt,
 		leftoverSeeds: forest.leftoverSeeds ?? [],
+		directions: forest.directions ?? [],
+		hardWalls: forest.hardWalls ?? [],
+		campaign: forest.campaign,
 		flagCount,
 		sharedFacts: forest.sharedFacts ?? [],
 		assetGraph: buildAssetGraph(forest.sharedFacts ?? []),
@@ -353,6 +359,35 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const url = new URL(request.url);
 	if (!url.pathname.startsWith("/api/")) return undefined;
 	if (context.token !== undefined && bearer(request) !== context.token) return error("unauthorized", 401);
+	if (request.method === "GET" && url.pathname === "/api/platform") {
+		const platform = context.getPlatform();
+		return platform === undefined ? error("platform campaign is not configured", 409) : json(platform.view());
+	}
+	const reviewedSubmit = /^\/api\/platform\/exercises\/(\d+)\/submit$/.exec(url.pathname);
+	if (request.method === "POST" && reviewedSubmit !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		const exerciseId = Number(reviewedSubmit[1]);
+		const result = await platform.submitReviewed(exerciseId);
+		return result.ok ? json(result) : error(result.error ?? "reviewed flag submission failed", 409);
+	}
+	if (request.method === "POST" && url.pathname.startsWith("/api/platform/")) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		const action = url.pathname.slice("/api/platform/".length);
+		const result =
+			action === "start"
+				? await platform.start()
+				: action === "stop"
+					? await platform.stop()
+					: action === "sync"
+						? await platform.sync()
+						: undefined;
+		if (result === undefined) return error("not found", 404);
+		if (result.ok) return json(result);
+		const message = "error" in result && typeof result.error === "string" ? result.error : "platform action failed";
+		return error(message, 409);
+	}
 
 	if (request.method === "GET" && url.pathname === "/api/runs")
 		return json({ runs: await listRuns(context), intake: context.intake?.view() });
@@ -385,6 +420,19 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		if (context.skills === undefined) return error("skills are not available", 409);
 		const body = await context.skills.body(decodeURIComponent(skillMatch[1]!));
 		return body === undefined ? error(`skill not found: ${decodeURIComponent(skillMatch[1]!)}`, 404) : json(body);
+	}
+	if (request.method === "POST" && url.pathname === "/api/skills/import") {
+		if (context.skills === undefined) return error("skills are not available", 409);
+		const body = await request.json();
+		if (
+			typeof body !== "object" ||
+			body === null ||
+			Array.isArray(body) ||
+			typeof (body as Record<string, unknown>).content !== "string"
+		)
+			return error("content must be a Markdown string", 400);
+		const result = await context.skills.install((body as { content: string }).content);
+		return result.ok ? json(result, 201) : error(result.error ?? "skill import failed", 400);
 	}
 	if (request.method === "POST" && url.pathname === "/api/runs") {
 		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
@@ -522,6 +570,12 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 			return error("action must be continue, steer, or abort");
 		}
 		const direction = typeof body.direction === "string" ? body.direction.trim() : undefined;
+		const pending = context.supervisor?.consoleView(runID).pendingQuestion;
+		if (pending?.startsWith("Hard wall detected") === true) {
+			const answer = body.action === "steer" ? `steer ${direction ?? ""}`.trim() : body.action;
+			const routed = await context.supervisor?.consoleInput(runID, answer);
+			return routed?.ok === true ? json(routed) : error(routed?.error ?? "hard-wall answer rejected", 409);
+		}
 		const result = await controls.engine.resolveHardWall(body.action, direction);
 		return result.ok ? json(result) : error(result.error ?? "hard-wall resolution rejected", 409);
 	}

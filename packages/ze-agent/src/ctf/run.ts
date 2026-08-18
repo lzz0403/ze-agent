@@ -38,9 +38,11 @@ import {
 	anthropicMessagesApi,
 	createModels,
 	createProvider,
+	type FetchFunction,
 	type Model,
 	type Models,
 	openAICompletionsApi,
+	type ProviderStreams,
 	type Skill,
 } from "./pi.ts";
 import { renderProgress } from "./progress.ts";
@@ -79,10 +81,19 @@ export function parseKillCommand(line: string): string | "invalid" | undefined {
 	return match[1];
 }
 
+export function parseWakeCommand(line: string): string | "invalid" | undefined {
+	const trimmed = line.trim();
+	if (!/^wake(?:\s|$)/i.test(trimmed)) return undefined;
+	const match = /^wake\s+(\S+)\s*$/i.exec(trimmed);
+	if (!match) return "invalid";
+	return match[1];
+}
+
 /** The revival entry the input layer dispatches to (satisfied by Engine). */
 export interface ReviveTarget {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 	steer(text: string, tree?: string): Promise<{ ok: boolean; error?: string; directionId?: string }>;
+	wake?(agentID: string): Promise<{ ok: boolean; error?: string }>;
 	/** F15: operator shutdown — kill one agent and its whole descendant subtree. */
 	killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }>;
 	/** §14.9/F12 operator queue entries (same implementations as the web API). */
@@ -270,7 +281,7 @@ export class InteractiveConsole {
 				if (signal.aborted) return;
 				const line = await Promise.race([this.nextLine(), aborted]);
 				if (line === undefined || signal.aborted) return;
-				if (this.pendingAsk !== undefined) {
+				if (this.pendingAsk !== undefined && !/^(?:revive|flag|kill|wake)(?:\s|$)/i.test(line.trim())) {
 					const answer = this.pendingAsk;
 					this.pendingAsk = undefined;
 					answer(line);
@@ -337,6 +348,21 @@ export class InteractiveConsole {
 					);
 					continue;
 				}
+				const wakeTarget = parseWakeCommand(line);
+				if (wakeTarget === "invalid") {
+					this.print("usage: wake <agentID> — schedules a manual wake turn for a live agent");
+					continue;
+				}
+				if (wakeTarget !== undefined) {
+					const result =
+						this.engine.wake === undefined
+							? { ok: false, error: "manual wake is unavailable" }
+							: await this.engine.wake(wakeTarget);
+					this.print(
+						result.ok ? `manually waking ${wakeTarget}.` : `wake rejected: ${result.error ?? "unknown error"}`,
+					);
+					continue;
+				}
 				const command = line.trim().toLowerCase();
 				if (command === "") continue;
 				if (command === "quit" || command === "exit" || command === "abort" || command === "q") {
@@ -345,6 +371,10 @@ export class InteractiveConsole {
 					return;
 				}
 				const explicitSteer = /^steer(?:\s+(t\d+\/a0))?\s+(.+)$/i.exec(line.trim());
+				if (/^steer(?:\s|$)/i.test(line.trim()) && explicitSteer === null) {
+					this.print("usage: steer [tN/a0] <direction>");
+					continue;
+				}
 				const direction = explicitSteer?.[2] ?? line.trim();
 				const result = await this.engine.steer(direction, explicitSteer?.[1]);
 				this.print(
@@ -366,10 +396,25 @@ export class InteractiveConsole {
 /** Endpoint/credential overrides from ze-agent.json (§14.18). */
 export interface LiveApiConfig {
 	readonly baseUrl?: string;
+	/** "exact" treats baseUrl as the complete request URL and appends no protocol path. */
+	readonly baseUrlMode?: "base" | "exact";
 	/** Wire protocol for the endpoint: "anthropic" (default) or "openai" (chat/completions-compatible). */
 	readonly api?: "openai" | "anthropic";
 	readonly token?: string;
 	readonly credentials?: string;
+}
+
+export function exactEndpointFetch(endpoint: string, transport: FetchFunction = globalThis.fetch): FetchFunction {
+	return (_input, init) => transport(endpoint, init);
+}
+
+function withExactEndpoint(api: ProviderStreams, endpoint: string): ProviderStreams {
+	return {
+		stream: (model, context, options) =>
+			api.stream(model, context, { ...options, fetch: exactEndpointFetch(endpoint, options?.fetch) }),
+		streamSimple: (model, context, options) =>
+			api.streamSimple(model, context, { ...options, fetch: exactEndpointFetch(endpoint, options?.fetch) }),
+	};
 }
 
 function loadAccessToken(api?: LiveApiConfig): string | undefined {
@@ -450,6 +495,7 @@ export function createLiveModelsFromEnv(
 	// The protocol is chosen by config `api` (or ZE_API), never inferred from
 	// the model name: third-party endpoints carry their own bare model ids.
 	const protocol = resolveWireProtocol(api);
+	const baseUrlMode = api?.baseUrlMode ?? (process.env.ZE_BASE_URL_MODE === "exact" ? "exact" : "base");
 	const providerId = protocol === "openai" ? "openai-compatible" : "kimi";
 	const modelById = new Map<string, Model<Api>>();
 	for (const { id } of Object.values(selected)) {
@@ -468,6 +514,7 @@ export function createLiveModelsFromEnv(
 		});
 	}
 	const models = createModels();
+	const wireApi = protocol === "openai" ? openAICompletionsApi() : anthropicMessagesApi();
 	models.setProvider(
 		createProvider({
 			id: providerId,
@@ -489,7 +536,7 @@ export function createLiveModelsFromEnv(
 				},
 			},
 			models: [...modelById.values()],
-			api: protocol === "openai" ? openAICompletionsApi() : anthropicMessagesApi(),
+			api: baseUrlMode === "exact" ? withExactEndpoint(wireApi, baseUrl) : wireApi,
 		}),
 	);
 	return {

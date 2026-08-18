@@ -1,0 +1,194 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PlatformCampaign } from "../../../src/ctf/platform/campaign.ts";
+import type { WebControlPlane } from "../../../src/ctf/web/server.ts";
+import type { RunManager } from "../../../src/ctf/web/supervisor.ts";
+
+let worktree: string;
+
+beforeEach(async () => {
+	worktree = await mkdtemp(join(tmpdir(), "ze-platform-"));
+});
+afterEach(async () => {
+	await rm(worktree, { recursive: true, force: true });
+});
+
+function response(data: unknown): Response {
+	return new Response(JSON.stringify({ code: "00000", message: "", data }), { status: 200 });
+}
+
+describe("platform campaign", () => {
+	it("launches one single-tree run with the forced exact gateway model", async () => {
+		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-platform" }));
+		const manager = { launchPlatform, consoleView: () => ({ active: true }) } as unknown as RunManager;
+		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
+		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async (input) => {
+			const url = String(input);
+			if (url.endsWith("/ctf/exercise-list"))
+				return response([{ name: "Misc", corpus: [{ id: 42, name: "offline", isOpen: true, hasSolved: false }] }]);
+			if (url.endsWith("/match/notice/now-list")) return response([]);
+			if (url.includes("/ctf/exercise?"))
+				return response({
+					id: 42,
+					name: "offline",
+					description: "solve locally",
+					hasSolved: false,
+					attachment: null,
+					endpoints: [],
+					isNeedInit: false,
+					isNeedCheck: false,
+				});
+			throw new Error(`unexpected request ${url}`);
+		});
+		const campaign = new PlatformCampaign({
+			worktree,
+			settings: { serverHost: "https://ctf.example", accessKey: "platform-secret" },
+			model: {
+				model: "k3-256k",
+				baseUrl: "https://gateway.example/exact",
+				baseUrlMode: "exact",
+				api: "anthropic",
+				token: "model-secret",
+			},
+			manager,
+			controlPlane,
+			fetch,
+		});
+		await expect(campaign.sync()).resolves.toEqual({ ok: true });
+		expect(launchPlatform).toHaveBeenCalledTimes(1);
+		const [wizard, liveApi, models] = launchPlatform.mock.calls[0] ?? [];
+		expect(wizard).toMatchObject({ category: "misc", budgets: { maxTrees: 1 } });
+		expect(liveApi).toEqual({
+			baseUrl: "https://gateway.example/exact",
+			baseUrlMode: "exact",
+			api: "anthropic",
+			token: "model-secret",
+		});
+		expect(models).toEqual({ default: "k3-256k", main: "k3-256k", tree: "k3-256k", verify: "k3-256k" });
+		expect(JSON.stringify(campaign.view())).not.toContain("platform-secret");
+		expect(JSON.stringify(campaign.view())).not.toContain("model-secret");
+	});
+
+	it("automatically submits a terminal flag and trusts the platform result", async () => {
+		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-terminal" }));
+		const manager = {
+			launchPlatform,
+			consoleView: () => ({
+				active: false,
+				result: { end: "flag", flag: "DASCTF{terminal-answer}", finishedAt: 1 },
+			}),
+		} as unknown as RunManager;
+		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
+		let submittedBody: unknown;
+		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(
+			async (input, init) => {
+				const url = String(input);
+				if (url.endsWith("/ctf/exercise-list"))
+					return response([
+						{ name: "Misc", corpus: [{ id: 43, name: "terminal", isOpen: true, hasSolved: false }] },
+					]);
+				if (url.endsWith("/match/notice/now-list")) return response([]);
+				if (url.includes("/ctf/exercise?"))
+					return response({
+						id: 43,
+						name: "terminal",
+						description: "solve",
+						hasSolved: false,
+						attachment: null,
+						endpoints: [],
+						isNeedInit: false,
+						isNeedCheck: false,
+					});
+				if (url.endsWith("/answer-panel/answer")) {
+					submittedBody = JSON.parse(String(init?.body));
+					return response({ isCorrect: true });
+				}
+				throw new Error(`unexpected request ${url}`);
+			},
+		);
+		const campaign = new PlatformCampaign({
+			worktree,
+			settings: { serverHost: "https://ctf.example", accessKey: "secret" },
+			model: {
+				model: "k3-256k",
+				baseUrl: "https://gateway.example/exact",
+				baseUrlMode: "exact",
+				api: "anthropic",
+				token: "model-secret",
+			},
+			manager,
+			controlPlane,
+			fetch,
+		});
+		await campaign.sync();
+		expect(submittedBody).toEqual({ exerciseId: 43, flag: "terminal-answer" });
+		expect(campaign.view().exercises["43"]).toMatchObject({ status: "solved", submissions: [{ accepted: true }] });
+	});
+
+	it("pauses at the remaining-attempt threshold until manually confirmed", async () => {
+		await mkdir(join(worktree, ".ze-agent", "platform"), { recursive: true });
+		await mkdir(join(worktree, ".ctf", "run-review"), { recursive: true });
+		await writeFile(
+			join(worktree, ".ctf", "run-review", "forest.json"),
+			JSON.stringify({ flag: "DASCTF{review-answer}" }),
+		);
+		await writeFile(
+			join(worktree, ".ze-agent", "platform", "campaign.json"),
+			JSON.stringify({
+				version: 1,
+				serverHost: "https://ctf.example",
+				running: false,
+				notices: [],
+				exercises: {
+					"44": {
+						exerciseId: 44,
+						category: "misc",
+						categoryName: "Misc",
+						name: "review",
+						status: "running",
+						runID: "run-review",
+						submissions: [],
+						remainingAttempts: 3,
+					},
+				},
+			}),
+		);
+		const manager = { launchPlatform: vi.fn(), consoleView: () => ({ active: false }) } as unknown as RunManager;
+		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
+		let answerCalls = 0;
+		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async (input) => {
+			const url = String(input);
+			if (url.endsWith("/ctf/exercise-list"))
+				return response([{ name: "Misc", corpus: [{ id: 44, name: "review", isOpen: true, hasSolved: false }] }]);
+			if (url.endsWith("/match/notice/now-list")) return response([]);
+			if (url.endsWith("/answer-panel/answer")) {
+				answerCalls++;
+				return response({ isCorrect: true });
+			}
+			throw new Error(`unexpected request ${url}`);
+		});
+		const campaign = new PlatformCampaign({
+			worktree,
+			settings: { serverHost: "https://ctf.example", accessKey: "secret", manualReviewRemainingAttempts: 5 },
+			model: {
+				model: "k3-256k",
+				baseUrl: "https://gateway.example/exact",
+				baseUrlMode: "exact",
+				api: "anthropic",
+				token: "model-secret",
+			},
+			manager,
+			controlPlane,
+			fetch,
+		});
+		await campaign.load();
+		await campaign.sync();
+		expect(answerCalls).toBe(0);
+		expect(campaign.view().exercises["44"]?.status).toBe("awaiting-review");
+		await expect(campaign.submitReviewed(44)).resolves.toEqual({ ok: true });
+		expect(answerCalls).toBe(1);
+		expect(campaign.view().exercises["44"]?.status).toBe("solved");
+	});
+});

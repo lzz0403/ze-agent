@@ -512,6 +512,7 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 			},
 			liveApi: {
 				baseUrl: config?.baseUrl,
+				baseUrlMode: config?.baseUrlMode,
 				api: config?.api,
 				token: config?.token,
 				credentials: config?.credentials,

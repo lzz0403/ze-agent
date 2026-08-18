@@ -20,6 +20,10 @@ Leave Target empty for a local/offline challenge; network access is then denied.
 
 ## Web control plane
 
+The resident supervisor also supports a mixed platform campaign. Configure `platform` and `platformModel`, restart the supervisor, then open **混合赛题**. One deterministic coordinator owns the platform AccessKey, discovers challenges and notices, starts environments, downloads attachments, and submits evidence-gated candidates. Every challenge is an isolated run with `maxTrees: 1`; challenge agents never receive the AccessKey or call platform APIs.
+
+Platform model traffic uses the user-selected model and `baseUrlMode` (`base` or `exact`). Campaign state stores challenge/run IDs and candidate hashes, not platform/model secrets or plaintext flags.
+
 The embedded control plane is opt-in (`--web`, or implicitly via
 `--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
 
@@ -89,6 +93,11 @@ picks the endpoint; `token` (direct) or `credentials` (a JSON file with an
 token into a config file. The current live wiring is Kimi-compatible only;
 adapter supports the Kimi-compatible endpoint only; configure credentials with
 `ZE_KIMI_TOKEN` or `ZE_KIMI_CREDENTIALS` and optionally `ZE_BASE_URL`.
+
+For gateways whose URL is already the complete request endpoint, set
+`baseUrlMode` to `"exact"` (or `ZE_BASE_URL_MODE=exact`). The selected `api`
+still controls OpenAI-vs-Anthropic payload and response semantics, but no path
+suffix is appended to `baseUrl`.
 
 ## Artifacts
 

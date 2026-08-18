@@ -94,6 +94,7 @@ Discovery order: `--config <path>` → `<cwd>/ze-agent.json` →
 | `model` | string | Default model id for all roles (e.g. `"k3"`). |
 | `mainModel` / `treeModel` / `verifyModel` | string | Per-role model overrides, `provider/model` form (currently `kimi/<id>` only). |
 | `baseUrl` | string | Endpoint URL, e.g. `https://api.kimi.com/coding`. |
+| `baseUrlMode` | string | `"base"` (default) lets the selected protocol append its standard request path; `"exact"` treats `baseUrl` as the complete request URL and appends nothing. |
 | `api` | string | Wire protocol of the endpoint: `"anthropic"` (default; Anthropic-messages-compatible, e.g. the Kimi coding endpoint) or `"openai"` (OpenAI chat/completions-compatible, e.g. DeepSeek/OpenRouter/vLLM/OneAPI). The protocol comes from this field, never from the model name. |
 | `token` | string | Direct access token. Prefer `credentials` over committing a raw token. |
 | `credentials` | string | Path to a JSON file with an `access_token` (checked on every request, so rotation is picked up). |
@@ -115,6 +116,7 @@ CLI --model  >  ze-agent.json  >  ZE_* environment  >  built-in defaults
 | `ZE_KIMI_TOKEN` | Direct token (fallback for `token`). |
 | `ZE_KIMI_CREDENTIALS` | Credentials file path (fallback for `credentials`). |
 | `ZE_BASE_URL` | Endpoint URL (fallback for `baseUrl`). |
+| `ZE_BASE_URL_MODE` | URL mode `base`/`exact`; `exact` disables protocol path suffixes. |
 | `ZE_API` | Wire protocol `openai`/`anthropic` (fallback for `api`; an unrecognized value falls back to `anthropic`). |
 | `ZE_MODEL` | Default model id (fallback for `model`). |
 | `SPIKE_*` | Legacy aliases of the four above, still honored. |
@@ -285,7 +287,7 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 
 | Input | Effect |
 | --- | --- |
-| Free text / `steer [tN/a0] <direction>` | Applies global steering, or targets one execution tree when a root is supplied. A pending engine question always consumes the line first. |
+| Free text / `steer [tN/a0] <direction>` | Applies global steering, or targets one execution tree when a root is supplied. Explicit operational commands (`revive`, `flag`, `kill`, `wake`) remain available while a question is pending; the next non-command line answers it. |
 | `revive <recordID> <reason>` | The only revival channel: flips a dead idea record back to `alive` (never cascades) and wakes its owner. Example: `revive t2/r7 a WAF bypass exists via encoding`. |
 | `flag` | Lists the operator flag queue: accepted flag, pending candidates (record ID, candidate, soft context, proof command), rejected strings. Multi-flag runs additionally lead with the per-tree `flag1..flagN` slot occupancy (each tree's confirmed/open slots with their context). |
 | `flag accept <recordID> [slot]` | Confirms a pending candidate into its slot: in a single-flag run the flag is set, the forest halts, and the run enters the terminal phase; in a multi-flag run one slot fills in the candidate's tree and the forest keeps working until every tree's slots are confirmed (a slot-less accept is refused with the open slots named — name an open slot when the declared one is taken; duplicate values of already-earned or queued flags never reach the queue). |
@@ -308,6 +310,17 @@ panel groups the slot grid by tree above the pending queue (with each
 slot's host:port/service/vuln context) and always offers the slot choice
 on accept (the tree's open slots listed, defaulting to the declared one
 when still open).
+
+### 7.3 Pentest collaboration and graphs
+
+Pentest execution trees remain reasoning-isolated: observations, claims,
+plans, and free-form model reasoning never cross tree boundaries. Horizontal
+collaboration uses only evidence-backed structured facts with the fixed types
+`asset`, `service`, `finding`, `access`, `route`, `credential`, and `session`.
+Unknown fields and non-scalar payload values are rejected. Content-identical
+facts are deduplicated while retaining every tree's independent evidence
+sources. The Graph page presents the resulting asset attack graph separately
+from the execution forest, which preserves agent lineage and lifecycle state.
 
 ### 5.6 The worktree — running inside a project folder
 
@@ -395,6 +408,10 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 
 ## 8. The Web UI, Page by Page
 
+The **Mixed Platform Campaign** page runs the automated platform workflow. Configure `platform` (server host, AccessKey, polling interval) and `platformModel` (exact gateway URL, protocol, API key), restart the supervisor, and start the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags.
+
+Platform mode uses the configured `platformModel.model` for main/tree/verify and accepts `baseUrlMode: "base"` or `"exact"`. Persisted state contains challenge IDs, run IDs, candidate hashes, and outcomes, but no AccessKey, model API key, or plaintext flag.
+
 | Page | What it does |
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
@@ -420,7 +437,7 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/runs` | **Launch a run** from the wizard → `201 { runID }` or `409 { problems }`. |
 | `GET /api/intake` | Current intake/question view. |
 | `POST /api/intake/confirm` | Answer the pending intake question. |
-| `GET /api/runs/:id/forest` | Forest summary: snapshot, budgets, trees, leftover seeds. |
+| `GET /api/runs/:id/forest` | Forest summary: snapshot, budgets, trees, leftover seeds, directions, hard walls, campaign state, shared facts, and the asset graph. |
 | `GET /api/runs/:id/trees/:root` | The tree's full blackboard (agents + records). |
 | `GET /api/runs/:id/trees/:root/agents/:aid/transcript` | The agent's JSONL session entries. |
 | `GET /api/runs/:id/artifacts` | List run artifacts. |
@@ -430,6 +447,7 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, `kill <agent>`, or an answer). |
 | `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea` (unknown/alive → `409`). |
 | `POST /api/runs/:id/wake` | `{ agentID }` → the §7 wake path (running/dead → `409`). |
+| `POST /api/runs/:id/hard-wall` | `{ action: "continue" | "steer" | "abort", direction? }` → answers the active hard-wall question through the same pending-question channel used by the console. |
 | `POST /api/runs/:id/kill` | `{ agentID }` → F15 operator shutdown, cascading the subtree (unknown/already-dead → `409`). |
 | `GET /api/runs/:id/flags` | The operator flag queue: `{ flag?, pending, rejected }` (reads work for ended runs too). |
 | `POST /api/runs/:id/flags/accept` | `{ recordId }` → confirm a pending candidate: sets the flag and halts the run (`409` when unknown). |

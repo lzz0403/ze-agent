@@ -2,6 +2,7 @@ import { sharedFactSources } from "./tree/shared-facts.ts";
 import type { Forest, HardWallKind, HardWallState, SharedFact } from "./tree/types.ts";
 
 const HARD_WALL_KINDS = new Set<HardWallKind>(["target-unreachable", "uniform-error", "global-waf"]);
+const UNIFORM_ERROR_MIN_PROBES = 6;
 
 function wallKind(fact: SharedFact): HardWallKind | undefined {
 	const category = fact.payload.category;
@@ -25,7 +26,7 @@ export function detectHardWall(
 		.sort();
 	if (liveTrees.length === 0) return undefined;
 	const live = new Set(liveTrees);
-	const groups = new Map<string, { kind: HardWallKind; asset: string; trees: Set<string> }>();
+	const groups = new Map<string, { kind: HardWallKind; asset: string; trees: Set<string>; probes: Set<string> }>();
 	for (const fact of forest.sharedFacts ?? []) {
 		if (!live.has(fact.tree) || fact.payload.factType !== "finding" || fact.payload.status !== "confirmed") continue;
 		const kind = wallKind(fact);
@@ -34,14 +35,19 @@ export function detectHardWall(
 		if (asset === "") continue;
 		const signature = `${kind}:${asset}`;
 		if (ignoredSignatures.has(signature)) continue;
-		const group = groups.get(signature) ?? { kind, asset, trees: new Set<string>() };
+		const group = groups.get(signature) ?? { kind, asset, trees: new Set<string>(), probes: new Set<string>() };
 		for (const source of sharedFactSources(fact)) {
-			if (live.has(source.tree)) group.trees.add(source.tree);
+			if (!live.has(source.tree)) continue;
+			group.trees.add(source.tree);
+			for (const ref of source.refs ?? []) group.probes.add(`${source.tree}:${ref}`);
 		}
 		groups.set(signature, group);
 	}
 	for (const [signature, group] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-		if (liveTrees.every((tree) => group.trees.has(tree))) {
+		if (
+			liveTrees.every((tree) => group.trees.has(tree)) &&
+			(group.kind !== "uniform-error" || group.probes.size >= UNIFORM_ERROR_MIN_PROBES)
+		) {
 			return {
 				signature,
 				kind: group.kind,

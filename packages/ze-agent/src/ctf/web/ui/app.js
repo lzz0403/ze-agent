@@ -17,6 +17,7 @@ import { toast } from "./components/toast.js";
 import * as runsPage from "./pages/runs.js";
 import * as launchPage from "./pages/launch.js";
 import * as settingsPage from "./pages/settings.js";
+import * as platformPage from "./pages/platform.js";
 import * as intakePage from "./pages/intake.js";
 import * as runPage from "./pages/run.js";
 import * as treePage from "./pages/tree.js";
@@ -39,6 +40,7 @@ const routes = [
 	{ pattern: [], page: runsPage },
 	{ pattern: ["launch"], page: launchPage },
 	{ pattern: ["settings"], page: settingsPage },
+	{ pattern: ["platform"], page: platformPage },
 	{ pattern: ["intake"], page: intakePage },
 	{ pattern: ["runs", ":id"], page: runPage, tab: "auto" },
 	{ pattern: ["runs", ":id", "console"], page: runPage, tab: "console" },
@@ -117,6 +119,7 @@ function errorView(error) {
 const NAV = [
 	{ hash: "#/", key: "", label: "运行" },
 	{ hash: "#/launch", key: "launch", label: "启动" },
+	{ hash: "#/platform", key: "platform", label: "混合赛题" },
 	{ hash: "#/settings", key: "settings", label: "设置" },
 	{ hash: "#/intake", key: "intake", label: "接入确认", badge: true },
 ];

@@ -95,6 +95,7 @@ export interface EngineEvent {
 		| "plant"
 		| "archive"
 		| "wake"
+		| "steer"
 		| "kill"
 		| "patrol"
 		| "revive"
@@ -115,6 +116,10 @@ export interface EngineResult {
 	/** Why `runForest` returned (absent for `runUntilQuiescent`). */
 	readonly end?: RunEnd;
 }
+
+type SeedAdmission =
+	| { readonly ok: true; readonly root: string }
+	| { readonly ok: false; readonly reason: "live-tree-capacity" | "node-budget" | "duplicate" };
 
 const PRIORITY: Record<TurnKind, number> = { refill: 0, task: 1, wake: 2, revive: 2 };
 
@@ -193,21 +198,21 @@ export class Engine {
 	 * point materially identical to an existing tree (§2.1 fingerprint dedup
 	 * across trees).
 	 */
-	async plantSeed(seed: Seed): Promise<string | undefined> {
+	private async admitSeed(seed: Seed): Promise<SeedAdmission> {
 		return this.apply(async () => {
 			const budgets = this.budgets;
 			const liveTrees = Object.values(this.forest.trees).filter((tree) => !tree.dead).length;
-			if (liveTrees >= budgets.maxTrees) return undefined;
+			if (liveTrees >= budgets.maxTrees) return { ok: false, reason: "live-tree-capacity" };
 			let total = 0;
 			for (const tree of Object.values(this.forest.trees)) {
 				total += Object.keys(tree.agents).length;
 			}
-			if (total >= budgets.maxTotalNodes) return undefined;
+			if (total >= budgets.maxTotalNodes) return { ok: false, reason: "node-budget" };
 			const fingerprint = normalizeIdeaKey(seed.title + seed.prompt);
 			for (const tree of Object.values(this.forest.trees)) {
 				const seedIdea = tree.records[tree.seedIdea];
 				if (seedIdea && (seedIdea.payload as unknown as IdeaPayload).fingerprint === fingerprint) {
-					return undefined; // §2.1: never two trees with the same starting point
+					return { ok: false, reason: "duplicate" }; // §2.1: never two trees with the same starting point
 				}
 			}
 			let treeSeq = 0;
@@ -258,8 +263,13 @@ export class Engine {
 			// never see a tree on disk that the manifest does not list, §14.10)
 			await this.deps.store.addTree(tree);
 			this.schedule(root, root, "task");
-			return root;
+			return { ok: true, root };
 		});
+	}
+
+	async plantSeed(seed: Seed): Promise<string | undefined> {
+		const result = await this.admitSeed(seed);
+		return result.ok ? result.root : undefined;
 	}
 
 	// -- scheduling (§7) --------------------------------------------------------
@@ -482,6 +492,40 @@ export class Engine {
 		if (this.halted || this.forest.flag !== undefined) return;
 		if (Object.keys(this.forest.trees).length === 0) return;
 		if ((this.forest.hardWalls ?? []).some((entry) => entry.status === "active")) return;
+		const pendingDirection = (this.forest.directions ?? []).find((entry) => entry.seededAt === undefined);
+		if (pendingDirection !== undefined) {
+			const generated = await mainAgent.generateSeeds({
+				direction: pendingDirection.text,
+				claimed: claimedSurfaceLines(this.forest),
+			});
+			if (generated !== undefined) {
+				for (const note of generated.rejected)
+					this.emit("seeds", `direction ${pendingDirection.id} seed rejected: ${note}`);
+				const liveTrees = Object.values(this.forest.trees).filter((tree) => !tree.dead).length;
+				const available = Math.max(0, this.budgets.maxTrees - liveTrees);
+				const { winners, leftovers } = selectSeeds(generated.seeds, available);
+				const deferred = [...(this.forest.leftoverSeeds ?? []), ...leftovers];
+				for (const seed of winners) {
+					const result = await this.admitSeed(seed);
+					if (result.ok)
+						this.emit("plant", `direction ${pendingDirection.id} planted tree ${result.root}: "${seed.title}"`);
+					else if (result.reason === "live-tree-capacity") deferred.push(seed);
+					else
+						this.emit("plant", `direction ${pendingDirection.id} seed "${seed.title}" refused: ${result.reason}`);
+				}
+				await this.apply(async () => {
+					this.forest = {
+						...this.forest,
+						leftoverSeeds: selectSeeds(deferred, 0).leftovers,
+						directions: (this.forest.directions ?? []).map((entry) =>
+							entry.id === pendingDirection.id ? { ...entry, seededAt: this.now() } : entry,
+						),
+					};
+					await this.deps.store.saveForest(this.forest);
+				});
+				this.emit("seeds", `direction ${pendingDirection.id} reseeding pass completed`);
+			}
+		}
 		const knownWallSignatures = new Set((this.forest.hardWalls ?? []).map((entry) => entry.signature));
 		const wall = detectHardWall(this.forest, this.now(), knownWallSignatures);
 		if (wall !== undefined) {
@@ -573,18 +617,20 @@ export class Engine {
 					this.emit("plant", `plant skipped: no leftover seed at index ${plant.index}`);
 					continue;
 				}
-				const root = await this.plantSeed(seed);
-				if (root === undefined) {
-					await this.removeLeftoverSeed(plant.index);
+				const result = await this.admitSeed(seed);
+				if (!result.ok) {
+					if (result.reason !== "live-tree-capacity") await this.removeLeftoverSeed(plant.index);
 					this.emit(
 						"plant",
-						`leftover [${plant.index}] "${seed.title}" discarded after permanent admission refusal (node budget or duplicate)`,
+						result.reason === "live-tree-capacity"
+							? `leftover [${plant.index}] "${seed.title}" retained after transient live-tree capacity refusal`
+							: `leftover [${plant.index}] "${seed.title}" discarded after permanent ${result.reason} refusal`,
 					);
 					continue;
 				}
 				await this.removeLeftoverSeed(plant.index);
 				planted++;
-				this.emit("plant", `planted leftover [${plant.index}] as tree ${root}: "${seed.title}"`);
+				this.emit("plant", `planted leftover [${plant.index}] as tree ${result.root}: "${seed.title}"`);
 			} else {
 				const root = await this.plantSeed(plant.seed);
 				if (root === undefined) {
@@ -731,7 +777,7 @@ export class Engine {
 			if (target !== undefined)
 				this.schedule(targetTree.root, target, "wake", `Operator direction ${id}: ${direction}`);
 		}
-		this.emit("wake", `${id} applied${tree ? ` to ${tree}` : " globally"}: ${direction}`);
+		this.emit("steer", `${id} applied${tree ? ` to ${tree}` : " globally"}: ${direction}`);
 		this.poke();
 		return { ok: true, directionId: id };
 	}

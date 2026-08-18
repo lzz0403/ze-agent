@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	createLiveModelsFromEnv,
+	exactEndpointFetch,
 	InteractiveConsole,
 	parseFlagCommand,
 	parseKillCommand,
@@ -68,6 +69,7 @@ function makeConsole(
 	const reviveCalls: [string, string][] = [];
 	const flagCalls: [string, string, string?][] = [];
 	const killCalls: string[] = [];
+	const wakeCalls: string[] = [];
 	const steerCalls: [string, string?][] = [];
 	let pending: PendingFlag[] = [];
 	const rejected: RejectedFlag[] = [];
@@ -82,6 +84,10 @@ function makeConsole(
 		killAgent: async (agentID) => {
 			killCalls.push(agentID);
 			return killResult.ok ? { ...killResult, killed: killResult.killed ?? [agentID] } : killResult;
+		},
+		wake: async (agentID) => {
+			wakeCalls.push(agentID);
+			return { ok: true };
 		},
 		steer: async (text, tree) => {
 			steerCalls.push(tree === undefined ? [text] : [text, tree]);
@@ -116,6 +122,7 @@ function makeConsole(
 		reviveCalls,
 		flagCalls,
 		killCalls,
+		wakeCalls,
 		steerCalls,
 		ctl,
 		seedPending: (entry: PendingFlag) => pending.push(entry),
@@ -184,12 +191,21 @@ describe("InteractiveConsole (§14.19 input layer)", () => {
 		expect(prints.some((p) => p.includes("usage: kill"))).toBe(true);
 	});
 
-	it("a pending §14.17 question consumes the next line, even one shaped like a command", async () => {
-		const { console_, reviveCalls } = makeConsole(["revive t2/r7 not-a-command-the-answer"]);
+	it("operator commands run while a pending question waits for the next non-command line", async () => {
+		const { console_, reviveCalls } = makeConsole(["revive t2/r7 new evidence", "actual answer"]);
 		const answer = console_.ask("describe a starting point:");
 		await console_.run();
-		expect(await answer).toBe("revive t2/r7 not-a-command-the-answer");
-		expect(reviveCalls).toHaveLength(0);
+		expect(await answer).toBe("actual answer");
+		expect(reviveCalls).toEqual([["t2/r7", "new evidence"]]);
+	});
+
+	it("rejects bare steer and wake instead of persisting them as directions", async () => {
+		const { console_, prints, steerCalls, wakeCalls } = makeConsole(["steer", "wake"]);
+		await console_.run();
+		expect(steerCalls).toHaveLength(0);
+		expect(wakeCalls).toHaveLength(0);
+		expect(prints.some((line) => line.includes("usage: steer"))).toBe(true);
+		expect(prints.some((line) => line.includes("usage: wake"))).toBe(true);
 	});
 
 	it("returns on EOF and on abort while waiting for a line", async () => {
@@ -356,6 +372,16 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 		vi.stubEnv("SPIKE_KIMI_CREDENTIALS", undefined);
 		const live = createLiveModelsFromEnv({}, { token: "cfg-token", baseUrl: "https://cfg.example.com" });
 		expect(live?.mainModel.baseUrl).toBe("https://cfg.example.com");
+	});
+
+	it("exact endpoint fetch ignores the SDK-appended protocol path", async () => {
+		const transport = vi.fn(async () => new Response("ok"));
+		const endpoint = "https://gateway.example.test/proxy/exact-endpoint";
+		await exactEndpointFetch(endpoint, transport)("https://ignored.example/v1/chat/completions", {
+			method: "POST",
+			body: "{}",
+		});
+		expect(transport).toHaveBeenCalledWith(endpoint, { method: "POST", body: "{}" });
 	});
 
 	it("env baseUrl beats the built-in default when config has none", () => {

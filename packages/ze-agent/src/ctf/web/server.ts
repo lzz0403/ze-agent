@@ -6,6 +6,7 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
 import type { EngineEvent } from "../engine.ts";
 import type { IntakeIo } from "../intake.ts";
+import type { PlatformCampaignApi } from "../platform/campaign.ts";
 import type {
 	ActiveRun,
 	ApiContext,
@@ -45,6 +46,7 @@ export interface WebControlPlane {
 	unregisterRun(runID: string): void;
 	/** Look up a registered run's controls (the supervisor's wake path). */
 	getRun(runID: string): ActiveRun | undefined;
+	registerPlatform(platform: PlatformCampaignApi): void;
 	publishEngineEvent(runID: string, event: EngineEvent): void;
 	close(): Promise<void>;
 }
@@ -223,12 +225,14 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 	const pendingID = `pending-${Date.now().toString(36)}`;
 	const intake = new BrowserIntake(pendingID, events);
 	const activeRuns = new Map<string, ActiveRun>();
+	let platform: PlatformCampaignApi | undefined;
 	const context: ApiContext = {
 		worktree: options.worktree,
 		events,
 		...(options.token !== undefined ? { token: options.token } : {}),
 		intake,
 		getRun: (runID: string) => activeRuns.get(runID),
+		getPlatform: () => platform,
 		...(options.supervisor !== undefined ? { supervisor: options.supervisor } : {}),
 		...(options.settings !== undefined ? { settings: options.settings } : {}),
 		...(options.skills !== undefined ? { skills: options.skills } : {}),
@@ -266,6 +270,9 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 		url: `http://${host.includes(":") ? `[${host}]` : host}:${port}`,
 		events,
 		intake,
+		registerPlatform(value: PlatformCampaignApi): void {
+			platform = value;
+		},
 		registerRun(run: ActiveRun): void {
 			activeRuns.set(run.run.runID, run);
 			events.publish({ type: "run", message: `run ${run.run.runID} attached`, runID: run.run.runID });

@@ -259,6 +259,7 @@ export class RunManager implements SupervisorApi {
 				liveApi: {
 					...this.options.liveApi,
 					...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
+					...(resolved.baseUrlMode !== undefined ? { baseUrlMode: resolved.baseUrlMode } : {}),
 					...(resolved.api !== undefined ? { api: resolved.api } : {}),
 					...(resolved.token !== undefined ? { token: resolved.token } : {}),
 					...(resolved.credentials !== undefined ? { credentials: resolved.credentials } : {}),
@@ -286,6 +287,21 @@ export class RunManager implements SupervisorApi {
 	}
 
 	async launch(payload: unknown): Promise<SupervisorLaunchOutcome> {
+		return this.launchConfigured(payload);
+	}
+
+	async launchPlatform(
+		payload: unknown,
+		liveApi: LiveApiConfig,
+		roleModels: RoleModelNames,
+	): Promise<SupervisorLaunchOutcome> {
+		return this.launchConfigured(payload, { liveApi, roleModels });
+	}
+
+	private async launchConfigured(
+		payload: unknown,
+		forced?: { readonly liveApi: LiveApiConfig; readonly roleModels: RoleModelNames },
+	): Promise<SupervisorLaunchOutcome> {
 		const { spec, problems } = validateWizardPayload(payload);
 		if (spec === undefined) return { ok: false, problems };
 
@@ -294,14 +310,15 @@ export class RunManager implements SupervisorApi {
 		const launchConfig = await this.resolveLaunchConfig();
 		const baseBudgets = launchConfig?.budgets ?? this.options.budgets;
 		const maxConcurrentRuns = launchConfig?.maxConcurrentRuns ?? this.options.maxConcurrentRuns;
-		const liveApi: LiveApiConfig = launchConfig?.liveApi ?? this.options.liveApi ?? {};
-		const bootModels: RoleModelNames = launchConfig?.roleModels ?? this.options.roleModels ?? {};
+		const liveApi: LiveApiConfig = forced?.liveApi ?? launchConfig?.liveApi ?? this.options.liveApi ?? {};
+		const bootModels: RoleModelNames =
+			forced?.roleModels ?? launchConfig?.roleModels ?? this.options.roleModels ?? {};
 
 		// Models: the shared boot registry, or a per-run build when the wizard
 		// overrides a role model (§13.9 shares one registry by default).
 		const overrides = spec.roleModels;
 		const hasOverrides = Object.values(overrides).some((value) => value !== undefined);
-		let live = this.options.live;
+		let live = forced === undefined ? this.options.live : undefined;
 		if (hasOverrides || live === undefined) {
 			live = createLiveModelsFromEnv(
 				{
@@ -449,12 +466,6 @@ export class RunManager implements SupervisorApi {
 		if (managed === undefined) return { ok: false, error: "run is not active" };
 		const text = line.trim();
 		if (text === "") return { ok: false, error: "empty line" };
-		if (managed.pendingQuestion !== undefined) {
-			const waiter = managed.waiters.shift();
-			if (waiter !== undefined) waiter(text);
-			else managed.lines.push(text);
-			return { ok: true };
-		}
 		// `wake <agent>` and `kill <agent>` go straight to the engine (the
 		// console input layer only understands revive/quit); the registry entry
 		// appears once the run's engine stack is up.
@@ -472,6 +483,7 @@ export class RunManager implements SupervisorApi {
 			);
 			return result;
 		}
+		if (/^wake(?:\s|$)/i.test(text)) return { ok: false, error: "usage: wake <agentID>" };
 		const kill = /^kill\s+(\S+)\s*$/i.exec(text);
 		if (kill !== null) {
 			const active = this.plane?.getRun(runID);
@@ -487,27 +499,38 @@ export class RunManager implements SupervisorApi {
 			);
 			return result;
 		}
+		if (/^kill(?:\s|$)/i.test(text)) return { ok: false, error: "usage: kill <agentID>" };
 		const steer = /^steer(?:\s+(t\d+\/a0))?\s+(.+)$/i.exec(text);
+		if (/^steer(?:\s|$)/i.test(text) && steer === null)
+			return { ok: false, error: "usage: steer [tN/a0] <direction>" };
+		if (managed.pendingQuestion !== undefined && !/^(?:revive|flag)(?:\s|$)/i.test(text)) {
+			managed.pendingQuestion = undefined;
+			const waiter = managed.waiters.shift();
+			if (waiter !== undefined) waiter(text);
+			else managed.lines.push(text);
+			this.publish(runID, "console", "question answered");
+			return { ok: true };
+		}
 		if (steer !== null) {
 			const active = this.plane?.getRun(runID);
 			if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
 			const result = await active.engine.steer(steer[2], steer[1]);
 			this.publish(
 				runID,
-				"wake",
+				"steer",
 				result.ok
 					? `operator steering applied: ${steer[2]}`
 					: `operator steering rejected: ${result.error ?? "unknown"}`,
 			);
 			return result;
 		}
-		if (!/^(?:revive|flag|wake|kill|quit|exit|abort|q)(?:\s|$)/i.test(text)) {
+		if (!/^(?:revive|flag|wake|kill|steer|quit|exit|abort|q)(?:\s|$)/i.test(text)) {
 			const active = this.plane?.getRun(runID);
 			if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
 			const result = await active.engine.steer(text);
 			this.publish(
 				runID,
-				"wake",
+				"steer",
 				result.ok
 					? `operator steering applied: ${text}`
 					: `operator steering rejected: ${result.error ?? "unknown"}`,

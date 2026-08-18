@@ -309,8 +309,8 @@ describe("hard-wall termination", () => {
 						factType: "finding",
 						subject: "environmental blocker",
 						asset: "target.htb",
-						title: "uniform 500 response",
-						category: "uniform-error",
+						title: "global WAF response",
+						category: "global-waf",
 						status: "confirmed",
 						evidence: [`${tree}/r2`],
 					},
@@ -458,6 +458,35 @@ describe("seed-phase failure path (§14.17)", () => {
 		expect(sawDirection).toBe(true);
 		expect(asked).toHaveLength(1);
 		expect(Object.keys(result.trees)).toEqual(["t1/a0"]);
+	});
+});
+
+describe("mid-run direction reseeding (§14.27)", () => {
+	it("uses an operator direction for one new main-agent seed pass", async () => {
+		const adaptiveMain: ScriptStep = (ctx) =>
+			lastPromptText(ctx).includes("User direction")
+				? submit(seedProposalsPayload(["directed alternate surface", 9]), "submit_seeds")(ctx)
+				: submit({}, "patrol_decision")(ctx);
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["initial surface", 9]), "submit_seeds"),
+					...Array.from({ length: 300 }, () => adaptiveMain),
+				],
+				"t1/a0": [executedOnce, executedOnce],
+				"t2/a0": [executedOnce],
+			},
+			{ maxTrees: 2 },
+		);
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		await waitFor(() => Object.keys(rig.engine.state.trees).length === 1);
+		expect(await rig.engine.steer("probe the alternate administration surface")).toMatchObject({ ok: true });
+		await waitFor(
+			() =>
+				Object.keys(rig.engine.state.trees).length === 2 && rig.engine.state.directions?.[0].seededAt !== undefined,
+		);
+		rig.ctl.abort();
+		expect((await run).end).toBe("aborted");
 	});
 });
 

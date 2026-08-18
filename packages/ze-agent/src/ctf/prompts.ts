@@ -128,7 +128,7 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
 - An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
-- Publish cross-tree collaboration only through facts. A fact must use a fixed factType (asset/service/finding/access/route), a stable subject ID, and evidence record IDs already present in your projection. Never put hypotheses, plans, or free-form reasoning in facts.
+- Publish cross-tree collaboration only through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session), a stable subject ID, and evidence record IDs already present in your projection. Never put hypotheses, plans, or free-form reasoning in facts.
 - When your own tree confirms an environment-level blocker, publish a finding fact with status "confirmed", a canonical asset, and exactly one blocker category: "target-unreachable" when every route your tree can test to the authorized target fails, "uniform-error" when your independent probes receive the same environment-level error, or "global-waf" when a WAF blocks every route your tree can test. The orchestrator escalates only after every live tree independently attests the same category and asset. Do not use these categories for a single payload or service-specific failure.
 - Never claim success without matching evidence from the category protocol's expected proof source below. Placeholder flags do not count.
 - Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
@@ -151,6 +151,7 @@ ${protocol.doctrine.map((rule) => `- ${rule}`).join("\n")}
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — unloaded skills cost no context:
 ${renderSkillIndex(ctx.skills)}
+- If the task constraints name a Required platform skill, call load_skill with that exact name before any reconnaissance or execution tool.
 
 ## Death honesty
 - When stuck, file exhaustion with blockedAt / progress / missing / tried — all four, concretely. The missing field is what your parent needs to re-think.
@@ -198,7 +199,8 @@ ${renderScopeBlock(scope)}
 ${workDirNote}
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — consult skills when generating seeds:
-${renderSkillIndex(skills)}`;
+${renderSkillIndex(skills)}
+- If the confirmed constraints name a Required platform skill, your first Scout tool call must load that exact skill.`;
 }
 
 export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string): string {

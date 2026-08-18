@@ -16,6 +16,7 @@ export const EVENT_TYPES = [
 	"plant",
 	"archive",
 	"wake",
+	"steer",
 	"kill",
 	"patrol",
 	"revive",

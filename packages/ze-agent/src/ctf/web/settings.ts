@@ -15,8 +15,11 @@
 
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parse } from "yaml";
 import { ConfigError, getUserConfigPath, parseZeAgentConfig, type ZeAgentConfig } from "../config.ts";
-import { discoverSkills } from "../skills.ts";
+import type { Skill } from "../pi.ts";
+import { parsePlatformSkill } from "../platform/skill.ts";
+import { discoverSkills, getUserSkillsDir } from "../skills.ts";
 import type { SettingsApi, SkillsApi } from "./api.ts";
 
 export interface SettingsStoreOptions {
@@ -90,7 +93,7 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsApi 
 	};
 }
 
-export function createSkillsApi(skillsDir?: string): SkillsApi {
+export function createSkillsApi(skillsDir: string = getUserSkillsDir()): SkillsApi {
 	return {
 		async list() {
 			const result = await discoverSkills(skillsDir);
@@ -108,6 +111,37 @@ export function createSkillsApi(skillsDir?: string): SkillsApi {
 			const skill = result.skills.find((entry) => entry.name === name);
 			if (skill === undefined) return undefined;
 			return { name: skill.name, description: skill.description, content: skill.content };
+		},
+		async install(content: string) {
+			if (Buffer.byteLength(content, "utf8") > 256 * 1024) return { ok: false, error: "skill file exceeds 256 KiB" };
+			const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(content);
+			if (match === null) return { ok: false, error: "missing YAML frontmatter" };
+			const metadata = parse(match[1]) as unknown;
+			if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata))
+				return { ok: false, error: "invalid frontmatter" };
+			const name = (metadata as Record<string, unknown>).name;
+			if (typeof name !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(name))
+				return { ok: false, error: "invalid skill name" };
+			try {
+				const description = (metadata as Record<string, unknown>).description;
+				if (typeof description !== "string" || description.trim() === "")
+					return { ok: false, error: "missing skill description" };
+				parsePlatformSkill({ name, description, content } as Skill);
+				const targetDir = join(skillsDir, name);
+				await mkdir(targetDir, { recursive: true });
+				const target = join(targetDir, "SKILL.md");
+				try {
+					await copyFile(target, `${target}.bak`);
+				} catch {
+					/* first install */
+				}
+				const temp = `${target}.tmp-${process.pid}`;
+				await writeFile(temp, content, "utf8");
+				await rename(temp, target);
+				return { ok: true, name };
+			} catch (error) {
+				return { ok: false, error: error instanceof Error ? error.message : String(error) };
+			}
 		},
 	};
 }

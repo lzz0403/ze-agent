@@ -454,6 +454,15 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 		}
 	}
 
+	if ((forest.directions ?? []).length > 0) {
+		lines.push("operator directions (explicit guidance; unseeded entries still require a reseeding pass):");
+		for (const direction of [...(forest.directions ?? [])].sort((a, b) => b.at - a.at).slice(0, 8)) {
+			lines.push(
+				`  ${direction.id}${direction.tree ? ` for ${direction.tree}` : " globally"}${direction.seededAt === undefined ? " [unseeded]" : " [seeded]"}: ${direction.text}`,
+			);
+		}
+	}
+
 	const leftovers = forest.leftoverSeeds ?? [];
 	if (leftovers.length > 0) {
 		lines.push("leftover seeds (plant by index):");
