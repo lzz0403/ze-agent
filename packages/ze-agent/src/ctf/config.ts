@@ -60,6 +60,7 @@ export interface PlatformSettings {
 	readonly pollIntervalSec?: number;
 	readonly autoStartEnvironments?: boolean;
 	readonly manualReviewRemainingAttempts?: number;
+	readonly maxConcurrentExercises?: number;
 }
 
 export interface PlatformModelSettings {
@@ -232,6 +233,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			const pollIntervalSec = platform.pollIntervalSec;
 			const autoStartEnvironments = platform.autoStartEnvironments;
 			const manualReviewRemainingAttempts = platform.manualReviewRemainingAttempts;
+			const maxConcurrentExercises = platform.maxConcurrentExercises;
 			if (typeof serverHost !== "string" || !/^https?:\/\/\S+$/.test(serverHost))
 				problems.push(`${origin}: "platform.serverHost" must be an http(s) URL`);
 			if (typeof accessKey !== "string" || accessKey.trim() === "")
@@ -258,6 +260,14 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			)
 				problems.push(`${origin}: "platform.manualReviewRemainingAttempts" must be an integer from 0 to 49`);
 			if (
+				maxConcurrentExercises !== undefined &&
+				(typeof maxConcurrentExercises !== "number" ||
+					!Number.isInteger(maxConcurrentExercises) ||
+					maxConcurrentExercises < 1 ||
+					maxConcurrentExercises > 32)
+			)
+				problems.push(`${origin}: "platform.maxConcurrentExercises" must be an integer from 1 to 32`);
+			if (
 				typeof serverHost === "string" &&
 				/^https?:\/\/\S+$/.test(serverHost) &&
 				typeof accessKey === "string" &&
@@ -269,7 +279,12 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 					(typeof manualReviewRemainingAttempts === "number" &&
 						Number.isInteger(manualReviewRemainingAttempts) &&
 						manualReviewRemainingAttempts >= 0 &&
-						manualReviewRemainingAttempts <= 49))
+						manualReviewRemainingAttempts <= 49)) &&
+				(maxConcurrentExercises === undefined ||
+					(typeof maxConcurrentExercises === "number" &&
+						Number.isInteger(maxConcurrentExercises) &&
+						maxConcurrentExercises >= 1 &&
+						maxConcurrentExercises <= 32))
 			) {
 				config.platform = {
 					serverHost,
@@ -279,6 +294,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 					...(typeof pollIntervalSec === "number" ? { pollIntervalSec } : {}),
 					...(typeof autoStartEnvironments === "boolean" ? { autoStartEnvironments } : {}),
 					...(typeof manualReviewRemainingAttempts === "number" ? { manualReviewRemainingAttempts } : {}),
+					...(typeof maxConcurrentExercises === "number" ? { maxConcurrentExercises } : {}),
 				};
 			}
 		}

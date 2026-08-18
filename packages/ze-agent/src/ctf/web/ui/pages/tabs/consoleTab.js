@@ -57,6 +57,12 @@ export async function mount(el, ctx) {
 	// --- event feed ---------------------------------------------------------
 	const feed = createEventFeed({ limit: 200 });
 	feed.reset(stream.buffer);
+	let feedCount = stream.buffer.length;
+	const feedEmpty = h(
+		"div",
+		{ class: "muted small feed-empty", hidden: true },
+		"运行已结束 — 实时事件仅在运行期间的连接中可见；writeup 与产物见「产物」页。",
+	);
 
 	el.append(
 		h(
@@ -72,6 +78,7 @@ export async function mount(el, ctx) {
 					"section",
 					{},
 					sectionTitle("实时事件流", h("span", { class: "muted small" }, "最新在底部 · 全部事件见「事件」页")),
+					feedEmpty,
 					feed.el,
 				),
 				h("aside", { class: "stack sticky" }, inputForm),
@@ -301,6 +308,7 @@ export async function mount(el, ctx) {
 
 		// input enablement follows run state without re-creating the form
 		const closed = !!result;
+		feedEmpty.hidden = !(closed && feedCount === 0);
 		input.disabled = closed;
 		sendBtn.disabled = closed;
 		input.placeholder = closed
@@ -308,7 +316,11 @@ export async function mount(el, ctx) {
 			: "revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit";
 	}
 
-	const offFeed = stream.on("*", (event) => feed.add(event));
+	const offFeed = stream.on("*", (event) => {
+		feed.add(event);
+		feedCount += 1;
+		feedEmpty.hidden = true;
+	});
 	// the panel mirrors the queue: poll on a 5s cadence, refresh immediately on
 	// every engine/web "flag" event (pending add, operator accept/reject).
 	const offFlag = stream.on("flag", () => refreshFlags());

@@ -430,6 +430,10 @@ ze-agent --serve
 
 混合平台页面既可导入现有 `SKILL.md`，也可上传 Markdown、文本或 JSON API 文档，由用户配置的平台模型生成可编辑草稿。文档按不可信数据处理，AccessKey 和模型密钥不会进入提示词。安装前会确定性校验字段白名单、相对路径、模板变量、映射类型、重试/限速范围和 Flag 正则；模型报告的未解决字段必须由操作员明确确认。Campaign 停止后页面立即显示“启动 Campaign”按钮。
 
+`platform.maxConcurrentExercises` 可设置为 1–32，默认 2，决定同时处于运行或暂停状态的题目 run 数量。每道题可独立“暂停/恢复/终结/重新启动”：暂停会等待当前正在执行的回合收尾，然后禁止新调度，恢复仍使用原 run；终结会 abort 原 run 并保持“已关闭”，平台轮询不会自动拉起；重新启动才会创建新的 run ID。
+
+题目生命周期 API 为 `POST /api/platform/exercises/:id/start|pause|resume|close`。`close` 不等同于暂停，终结后的 run 不可恢复。
+
 ---
 
 ## 10. 运行产物

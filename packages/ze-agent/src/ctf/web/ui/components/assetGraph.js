@@ -1,27 +1,165 @@
-import { h } from "../lib/dom.js";
+/**
+ * assetGraph.js — the asset attack graph (§2.9): the forest's shared,
+ * evidence-backed facts drawn as a layered graph — assets on the left,
+ * then services, findings, and access/credential/session outcomes to the
+ * right, edges carrying the relation. Only structured facts are shown;
+ * free-form tree reasoning never leaves its tree. Pan/zoom canvas is the
+ * shared graphViewport.
+ */
 
-const KIND_LABEL = { asset: "资产", service: "服务", finding: "发现", access: "权限" };
+import { truncate } from "../lib/dom.js";
+import { createGraphViewport, svgEl } from "./graphViewport.js";
 
+const KIND_LABEL = {
+	asset: "资产",
+	service: "服务",
+	finding: "发现",
+	access: "权限",
+	credential: "凭据",
+	session: "会话",
+};
+
+const KIND_TONE = {
+	asset: "cyan",
+	service: "blue",
+	finding: "amber",
+	access: "green",
+	credential: "purple",
+	session: "red",
+};
+
+/** Left-to-right kill-chain tiers; unknown kinds fall back to the service tier. */
+const KIND_TIER = { asset: 0, service: 1, finding: 2, access: 3, credential: 3, session: 4 };
+
+const NODE_W = 190;
+const NODE_H = 50;
+const DX = 260;
+const DY = 86;
+const TIER_GAP_TOP = 34;
+
+/**
+ * createAssetGraph() → { el, setData }
+ * setData(graph): { nodes: [{ id, kind, label, data }], edges: [{ from, to, relation }] }
+ * Edges whose endpoints have no node (e.g. route facts naming raw hosts) are skipped.
+ */
 export function createAssetGraph() {
-	const body = h("div", { class: "asset-graph-body" });
-	const el = h("div", { class: "asset-graph" }, body);
-	return {
-		el,
-		setData(graph = { nodes: [], edges: [] }) {
-			const outgoing = new Map();
-			for (const edge of graph.edges || []) {
-				if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
-				outgoing.get(edge.from).push(edge);
-			}
-			const nodes = (graph.nodes || []).map((node) =>
-				h("article", { class: `asset-node kind-${node.kind}` },
-					h("div", { class: "asset-node-kind" }, KIND_LABEL[node.kind] || node.kind),
-					h("strong", { class: "mono" }, node.label || node.id),
-					h("div", { class: "muted small mono" }, node.id),
-					...(outgoing.get(node.id) || []).map((edge) => h("div", { class: "asset-edge small" }, `${edge.relation} → ${edge.to}`)),
-				),
+	const view = createGraphViewport({
+		ariaLabel: "资产攻击图",
+		emptyText: "尚无可共享的结构化事实 — 树代理发布带证据引用的 fact 后在此汇聚成图",
+		legend: Object.entries(KIND_LABEL).map(([kind, label]) => ({
+			dotClass: `kind-${kind}`,
+			label,
+		})),
+	});
+	const viewport = view.viewport;
+	view.el.classList.add("asset-graph-viewport");
+	let graph = { nodes: [], edges: [] };
+
+	function layout() {
+		const tiers = new Map(); // tier → nodes, sorted by label for determinism
+		for (const node of graph.nodes) {
+			const tier = KIND_TIER[node.kind] ?? 1;
+			if (!tiers.has(tier)) tiers.set(tier, []);
+			tiers.get(tier).push(node);
+		}
+		const pos = new Map();
+		for (const [tier, nodes] of tiers) {
+			nodes.sort((a, b) => String(a.label ?? a.id).localeCompare(String(b.label ?? b.id)));
+			nodes.forEach((node, row) => pos.set(node.id, { x: tier * DX, y: TIER_GAP_TOP + row * DY }));
+		}
+		return pos;
+	}
+
+	function nodeGroup(node, x, y) {
+		const tone = KIND_TONE[node.kind] ?? "gray";
+		const group = svgEl("g", { class: `asset-gnode tone-${tone}`, transform: `translate(${x},${y})` });
+		group.append(svgEl("rect", { class: "asset-gnode-box", width: NODE_W, height: NODE_H, rx: 10 }));
+		group.append(svgEl("rect", { class: "asset-gnode-stripe", width: 4, height: NODE_H - 12, x: 6, y: 6, rx: 2 }));
+		const kindText = svgEl("text", { class: "asset-gnode-kind", x: 18, y: 17 });
+		kindText.textContent = KIND_LABEL[node.kind] ?? node.kind;
+		group.append(kindText);
+		const label = svgEl("text", { class: "asset-gnode-label", x: 18, y: 37 });
+		label.textContent = truncate(node.label || node.id, 24);
+		group.append(label);
+		const tip = svgEl("title");
+		const detail = Object.entries(node.data ?? {})
+			.filter(([key]) => key !== "factType" && key !== "subject")
+			.map(([key, value]) => `${key}: ${value}`)
+			.join("\n");
+		tip.textContent = `${KIND_LABEL[node.kind] ?? node.kind} · ${node.label || node.id}\n${node.id}${detail ? `\n${detail}` : ""}`;
+		group.append(tip);
+		return group;
+	}
+
+	function render() {
+		viewport.replaceChildren();
+		const nodes = graph.nodes ?? [];
+		view.setEmpty(nodes.length === 0);
+		const pos = layout();
+
+		// tier captions
+		const captions = ["资产", "服务", "发现", "权限 / 凭据", "会话"];
+		const usedTiers = [...new Set([...pos.values()].map((p) => Math.round(p.x / DX)))].sort((a, b) => a - b);
+		for (const tier of usedTiers) {
+			const caption = svgEl("text", { class: "asset-tier-caption", x: tier * DX, y: 16 });
+			caption.textContent = captions[tier] ?? "";
+			viewport.append(caption);
+		}
+
+		// edges first (under nodes)
+		for (const edge of graph.edges ?? []) {
+			const from = pos.get(edge.from);
+			const to = pos.get(edge.to);
+			if (!from || !to) continue; // route edges can name raw hosts with no node
+			const x1 = from.x + NODE_W;
+			const y1 = from.y + NODE_H / 2;
+			const x2 = to.x;
+			const y2 = to.y + NODE_H / 2;
+			const mx = (x1 + x2) / 2;
+			viewport.append(
+				svgEl("path", {
+					class: "asset-gedge",
+					d: `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2 - 3} ${y2}`,
+					"marker-end": "url(#asset-arrow)",
+				}),
 			);
-			body.replaceChildren(...(nodes.length ? nodes : [h("div", { class: "empty" }, "尚无可共享的结构化资产事实") ]));
+			if (edge.relation) {
+				const label = svgEl("text", { class: "asset-gedge-label", x: mx, y: (y1 + y2) / 2 - 4, "text-anchor": "middle" });
+				label.textContent = edge.relation;
+				viewport.append(label);
+			}
+		}
+
+		for (const node of nodes) {
+			const p = pos.get(node.id);
+			if (p) viewport.append(nodeGroup(node, p.x, p.y));
+		}
+		view.applyTransform();
+	}
+
+	// arrowhead marker (defined once per component instance)
+	const defs = svgEl("defs");
+	const marker = svgEl("marker", {
+		id: "asset-arrow",
+		viewBox: "0 0 10 10",
+		refX: 9,
+		refY: 5,
+		markerWidth: 7,
+		markerHeight: 7,
+		orient: "auto-start-reverse",
+	});
+	marker.append(svgEl("path", { class: "asset-gedge-arrow", d: "M 0 0 L 10 5 L 0 10 z" }));
+	defs.append(marker);
+	view.svg.append(defs);
+
+	return {
+		el: view.el,
+		setData(next = { nodes: [], edges: [] }) {
+			graph = next;
+			render();
+			if (!view.userMoved() && (graph.nodes ?? []).length > 0) {
+				requestAnimationFrame(() => view.fit());
+			}
 		},
 	};
 }

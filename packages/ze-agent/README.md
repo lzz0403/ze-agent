@@ -24,6 +24,8 @@ The resident supervisor has explicit `normal` and `platform` operating modes. No
 
 In mixed platform mode, one deterministic coordinator owns the platform AccessKey, discovers challenges and notices, starts environments, downloads attachments, and submits evidence-gated candidates. Every challenge is an isolated run with `maxTrees: 1`; challenge agents never receive the AccessKey or call platform APIs. Stopping a Campaign immediately exposes a primary **启动 Campaign** action.
 
+Each exercise has independent lifecycle controls. **Pause** lets in-flight work settle, freezes new scheduling, and resumes the same run. **Terminate** aborts that run permanently and marks the exercise closed; only an explicit restart creates a new run. `platform.maxConcurrentExercises` (1–32, default 2) controls how many exercise runs may remain active or paused at once.
+
 Platform model traffic uses the user-selected model and `baseUrlMode` (`base` or `exact`). Campaign state stores challenge/run IDs and candidate hashes, not platform/model secrets or plaintext flags.
 
 Platform Skills can be imported as existing `SKILL.md` files or generated as editable drafts from uploaded API documentation. Generation uses the separately configured platform model without sending platform or model credentials in the prompt. The draft must pass the restricted manifest parser; unresolved fields require explicit operator confirmation before installation.

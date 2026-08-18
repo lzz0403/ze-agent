@@ -58,6 +58,8 @@ export type PlatformExerciseStatus =
 	| "discovered"
 	| "preparing"
 	| "running"
+	| "paused"
+	| "closed"
 	| "awaiting-review"
 	| "solved"
 	| "exhausted"

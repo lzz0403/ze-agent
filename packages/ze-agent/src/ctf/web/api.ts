@@ -33,6 +33,8 @@ export interface EngineControls {
 		action: "continue" | "steer" | "abort",
 		direction?: string,
 	): Promise<{ ok: boolean; error?: string }>;
+	pause?(): Promise<{ ok: boolean; error?: string }>;
+	resume?(): Promise<{ ok: boolean; error?: string }>;
 	/** F15: operator shutdown — kill one agent and its whole descendant subtree. */
 	killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }>;
 	updateBudgets(budgets: Partial<Budgets>): Promise<{ ok: boolean; error?: string }>;
@@ -387,6 +389,16 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const exerciseId = Number(reviewedSubmit[1]);
 		const result = await platform.submitReviewed(exerciseId);
 		return result.ok ? json(result) : error(result.error ?? "reviewed flag submission failed", 409);
+	}
+	const exerciseControl = /^\/api\/platform\/exercises\/(\d+)\/(start|pause|resume|close)$/.exec(url.pathname);
+	if (request.method === "POST" && exerciseControl !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		const result = await platform.controlExercise(
+			Number(exerciseControl[1]),
+			exerciseControl[2] as "start" | "pause" | "resume" | "close",
+		);
+		return result.ok ? json(result) : error(result.error ?? "exercise control failed", 409);
 	}
 	if (request.method === "POST" && url.pathname.startsWith("/api/platform/")) {
 		const platform = context.getPlatform();

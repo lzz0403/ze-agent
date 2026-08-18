@@ -85,6 +85,21 @@ const exhausted = (missing = "nothing left to try"): ScriptStep =>
 	});
 
 describe("decomposition (§2.4, §18)", () => {
+	it("pauses scheduling and resumes the same queued run", async () => {
+		const { engine, calls } = await makeEngine({
+			"t1/a0": [submit({ action: "executed", observations: [{ summary: "resumed", source: "remote" }] })],
+		});
+		await expect(engine.pause()).resolves.toEqual({ ok: true });
+		await engine.plantSeed(SEED);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(calls).toHaveLength(0);
+		expect(engine.state.campaign?.phase).toBe("paused-operator");
+		await expect(engine.resume()).resolves.toEqual({ ok: true });
+		await engine.runUntilQuiescent();
+		expect(calls).toHaveLength(1);
+		expect(engine.state.campaign?.phase).toBe("running");
+	});
+
 	it("decomposition spawns child agents and merges their ideas", async () => {
 		const { engine } = await makeEngine({
 			"t1/a0": [decompose("error-based injection", "time-based blind injection")],

@@ -75,7 +75,10 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		console.error(chalk.yellow(`skill warning (${diagnostic.path}): ${diagnostic.message}`));
 	}
 
-	const maxConcurrentRuns = resolved.maxConcurrentRuns ?? 2;
+	const maxConcurrentRuns =
+		resolved.mode === "platform"
+			? (resolved.platform?.maxConcurrentExercises ?? resolved.maxConcurrentRuns ?? 2)
+			: (resolved.maxConcurrentRuns ?? 2);
 	const manager = new RunManager({
 		worktree,
 		budgets: resolved.budgets,

@@ -351,6 +351,31 @@ describe("F6 web control plane", () => {
 		expect(generate).toHaveBeenCalledWith("# API", "api.md");
 	});
 
+	it("routes per-exercise platform lifecycle controls", async () => {
+		const controlExercise = vi.fn(async () => ({ ok: true }));
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		controlPlane.registerPlatform({
+			view: () => ({ version: 1, serverHost: "https://ctf.example", running: true, notices: [], exercises: {} }),
+			start: async () => ({ ok: true }),
+			stop: async () => ({ ok: true }),
+			sync: async () => ({ ok: true }),
+			controlExercise,
+			submitReviewed: async () => ({ ok: true }),
+		});
+		for (const action of ["start", "pause", "resume", "close"] as const) {
+			const response = await fetch(`${controlPlane.url}/api/platform/exercises/7/${action}`, {
+				method: "POST",
+			});
+			expect(response.status).toBe(200);
+		}
+		expect(controlExercise.mock.calls).toEqual([
+			[7, "start"],
+			[7, "pause"],
+			[7, "resume"],
+			[7, "close"],
+		]);
+	});
+
 	it("rejects non-localhost binding without explicit remote mode and token", async () => {
 		await expect(startWebControlPlane({ worktree, host: "0.0.0.0", port: 0 })).rejects.toThrow(
 			"non-localhost web binding",

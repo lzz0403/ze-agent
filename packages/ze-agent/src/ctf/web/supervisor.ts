@@ -444,6 +444,32 @@ export class RunManager implements SupervisorApi {
 		}
 	}
 
+	async pausePlatform(runID: string): Promise<{ ok: boolean; error?: string }> {
+		const managed = this.runs.get(runID);
+		if (managed === undefined) return { ok: false, error: "run is not active" };
+		const active = this.plane?.getRun(runID);
+		if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
+		if (active.engine.pause === undefined) return { ok: false, error: "this engine does not support pausing" };
+		return active.engine.pause();
+	}
+
+	async resumePlatform(runID: string): Promise<{ ok: boolean; error?: string }> {
+		const managed = this.runs.get(runID);
+		if (managed === undefined) return { ok: false, error: "run is not active" };
+		const active = this.plane?.getRun(runID);
+		if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
+		if (active.engine.resume === undefined) return { ok: false, error: "this engine does not support resuming" };
+		return active.engine.resume();
+	}
+
+	async terminatePlatform(runID: string): Promise<{ ok: boolean; error?: string }> {
+		const managed = this.runs.get(runID);
+		if (managed === undefined) return { ok: true };
+		managed.ctl.abort();
+		await Promise.race([managed.task, new Promise((resolve) => setTimeout(resolve, 15_000))]);
+		return { ok: true };
+	}
+
 	consoleView(runID: string): RunConsoleView {
 		const managed = this.runs.get(runID);
 		if (managed !== undefined) {

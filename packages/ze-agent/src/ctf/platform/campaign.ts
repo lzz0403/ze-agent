@@ -20,6 +20,10 @@ export interface PlatformCampaignApi {
 	start(): Promise<{ ok: boolean; error?: string }>;
 	stop(): Promise<{ ok: boolean }>;
 	sync(): Promise<{ ok: boolean; error?: string }>;
+	controlExercise(
+		exerciseId: number,
+		action: "start" | "pause" | "resume" | "close",
+	): Promise<{ ok: boolean; error?: string }>;
 	submitReviewed(exerciseId: number): Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -108,7 +112,19 @@ export class PlatformCampaign implements PlatformCampaignApi {
 	async load(): Promise<void> {
 		try {
 			const loaded = JSON.parse(await readFile(this.statePath, "utf8")) as PlatformCampaignState;
-			this.state = { ...loaded, serverHost: this.options.settings.serverHost, running: false };
+			const exercises = Object.fromEntries(
+				Object.entries(loaded.exercises).map(([key, exercise]) => [
+					key,
+					exercise.status === "paused"
+						? {
+								...exercise,
+								status: "closed" as const,
+								lastError: "supervisor restarted while paused; start this exercise to create a new run",
+							}
+						: exercise,
+				]),
+			);
+			this.state = { ...loaded, exercises, serverHost: this.options.settings.serverHost, running: false };
 		} catch {
 			// First start or invalid stale state: begin from a clean, secret-free document.
 		}
@@ -217,7 +233,14 @@ export class PlatformCampaign implements PlatformCampaignApi {
 
 	private async ensureRun(summary: PlatformExerciseSummary): Promise<void> {
 		const current = this.state.exercises[String(summary.id)];
-		if (current === undefined || current.runID !== undefined || current.status === "solved") return;
+		if (
+			current === undefined ||
+			current.runID !== undefined ||
+			current.status === "solved" ||
+			current.status === "paused" ||
+			current.status === "closed"
+		)
+			return;
 		try {
 			const detail = await this.client.exercise(summary.id);
 			if (current.lastError !== undefined) this.updateExercise(summary.id, { lastError: undefined });
@@ -291,6 +314,51 @@ export class PlatformCampaign implements PlatformCampaignApi {
 		const current = this.state.exercises[key];
 		if (current === undefined) return;
 		this.state = { ...this.state, exercises: { ...this.state.exercises, [key]: { ...current, ...patch } } };
+	}
+
+	async controlExercise(
+		exerciseId: number,
+		action: "start" | "pause" | "resume" | "close",
+	): Promise<{ ok: boolean; error?: string }> {
+		const exercise = this.state.exercises[String(exerciseId)];
+		if (exercise === undefined) return { ok: false, error: `unknown platform exercise ${exerciseId}` };
+		if (exercise.status === "solved") return { ok: false, error: "the exercise is already solved" };
+		if (action === "pause") {
+			if (exercise.status === "paused") return { ok: true };
+			if (exercise.runID === undefined || exercise.status !== "running")
+				return { ok: false, error: "only a running exercise can be paused" };
+			const result = await this.options.manager.pausePlatform(exercise.runID);
+			if (!result.ok) return result;
+			this.updateExercise(exerciseId, { status: "paused", lastError: undefined });
+		} else if (action === "resume") {
+			if (exercise.status !== "paused" || exercise.runID === undefined)
+				return { ok: false, error: "only a paused exercise can be resumed" };
+			const result = await this.options.manager.resumePlatform(exercise.runID);
+			if (!result.ok) return result;
+			this.updateExercise(exerciseId, { status: "running", lastError: undefined });
+		} else if (action === "close") {
+			if (exercise.runID !== undefined) {
+				const result = await this.options.manager.terminatePlatform(exercise.runID);
+				if (!result.ok) return result;
+			}
+			this.updateExercise(exerciseId, {
+				status: "closed",
+				review: undefined,
+				lastError: "exercise was terminated by the operator; start it to create a new run",
+			});
+		} else {
+			if (exercise.status === "running" || exercise.status === "preparing") return { ok: true };
+			this.updateExercise(exerciseId, {
+				status: "discovered",
+				runID: undefined,
+				review: undefined,
+				lastError: undefined,
+			});
+			const result = await this.sync();
+			if (!result.ok) return result;
+		}
+		await this.save();
+		return { ok: true };
 	}
 
 	private async persistedFinalFlag(runID: string): Promise<string | undefined> {

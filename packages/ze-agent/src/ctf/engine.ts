@@ -135,11 +135,13 @@ export class Engine {
 	private seq = 0;
 	private halted = false;
 	private paused = false;
+	private operatorPaused = false;
 	private finished = false;
 	private endReason?: RunEnd;
 	private applyChain: Promise<unknown> = Promise.resolve();
 	private quiescenceWaiters: (() => void)[] = [];
 	private pokeWaiter: (() => void) | undefined;
+	private pauseWaiters: (() => void)[] = [];
 	private flagTemplateWarned = false;
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
@@ -287,7 +289,12 @@ export class Engine {
 	}
 
 	private pump(): void {
-		while (!this.halted && !this.paused && this.running.size < this.budgets.maxConcurrentAgents) {
+		while (
+			!this.halted &&
+			!this.paused &&
+			!this.operatorPaused &&
+			this.running.size < this.budgets.maxConcurrentAgents
+		) {
 			// First queued turn whose agent is free. A turn waiting on a running
 			// agent (e.g. a §7 wake queued mid-turn) must not block other agents'
 			// turns — the per-agent mutex still holds because each agent queues at
@@ -340,6 +347,7 @@ export class Engine {
 	async shutdown(): Promise<void> {
 		this.halted = true;
 		this.queue.length = 0;
+		for (const waiter of this.pauseWaiters.splice(0)) waiter();
 		this.poke();
 		await this.deps.runner.shutdownAll();
 		this.checkQuiescence();
@@ -380,6 +388,44 @@ export class Engine {
 		});
 	}
 
+	private waitWhileOperatorPaused(signal?: AbortSignal): Promise<void> {
+		if (!this.operatorPaused || signal?.aborted) return Promise.resolve();
+		return new Promise((resolve) => {
+			const done = () => {
+				signal?.removeEventListener("abort", done);
+				resolve();
+			};
+			this.pauseWaiters.push(done);
+			signal?.addEventListener("abort", done, { once: true });
+		});
+	}
+
+	async pause(): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted || this.finished) return { ok: false, error: "the run has ended" };
+		if (this.operatorPaused) return { ok: true };
+		this.operatorPaused = true;
+		await this.setCampaignPhase("paused-operator", "operator paused scheduling");
+		this.emit("patrol", "operator paused scheduling; in-flight turns may finish but no new turns will start");
+		this.poke();
+		return { ok: true };
+	}
+
+	async resume(): Promise<{ ok: boolean; error?: string }> {
+		if (this.halted || this.finished) return { ok: false, error: "the run has ended" };
+		if (!this.operatorPaused) return { ok: true };
+		this.operatorPaused = false;
+		const hardWallActive = (this.forest.hardWalls ?? []).some((entry) => entry.status === "active");
+		await this.setCampaignPhase(
+			hardWallActive ? "paused-hard-wall" : "running",
+			hardWallActive ? "operator resumed; hard wall still active" : "operator resumed scheduling",
+		);
+		for (const waiter of this.pauseWaiters.splice(0)) waiter();
+		this.emit("patrol", "operator resumed scheduling");
+		this.pump();
+		this.poke();
+		return { ok: true };
+	}
+
 	/**
 	 * The F4 run: seed phase (§3.1.1) then the patrol loop (§7) until a
 	 * verified flag, the main agent's finish decision (§14.11), or abort.
@@ -405,6 +451,8 @@ export class Engine {
 			}
 			await this.setCampaignPhase("running", "forest scheduler active");
 			while (!this.halted && !this.finished && !signal?.aborted) {
+				await this.waitWhileOperatorPaused(signal);
+				if (this.halted || this.finished || signal?.aborted) break;
 				await this.patrolTick(mainAgent, askUser);
 				if (this.halted || this.finished || signal?.aborted) break;
 				await this.patrolSleep(tickDelayMs, signal);
@@ -436,6 +484,7 @@ export class Engine {
 	): Promise<boolean> {
 		let direction: string | undefined;
 		for (let attempt = 0; attempt < 3; attempt++) {
+			await this.waitWhileOperatorPaused(signal);
 			if (signal?.aborted) return false;
 			const generated = await mainAgent.generateSeeds({
 				strict: attempt > 0,

@@ -123,6 +123,32 @@ describe("validation", () => {
 		).toThrow(ConfigError);
 	});
 
+	it("accepts and validates the mixed platform concurrency limit", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({
+				platform: {
+					serverHost: "https://ctf.example",
+					accessKey: "secret",
+					maxConcurrentExercises: 4,
+				},
+			}),
+			"test",
+		);
+		expect(parsed.platform?.maxConcurrentExercises).toBe(4);
+		expect(() =>
+			parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						serverHost: "https://ctf.example",
+						accessKey: "secret",
+						maxConcurrentExercises: 0,
+					},
+				}),
+				"test",
+			),
+		).toThrow(ConfigError);
+	});
+
 	it("accepts user-selected platform models and base URL mode", () => {
 		expect(
 			parseZeAgentConfig(

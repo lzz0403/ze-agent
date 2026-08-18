@@ -16,7 +16,25 @@ function select(name, options, value) {
 	return control;
 }
 
-function exerciseCard(exercise) {
+function exerciseCard(exercise, refresh) {
+	const control = async (action) => {
+		if (action === "close" && !window.confirm(`确定终结题目 ${exercise.exerciseId}？当前 run 将不可恢复。`)) return;
+		try {
+			await post(`/api/platform/exercises/${exercise.exerciseId}/${action}`);
+			toast(
+				action === "pause"
+					? `题目 ${exercise.exerciseId} 已暂停`
+					: action === "resume"
+						? `题目 ${exercise.exerciseId} 已恢复`
+						: action === "close"
+							? `题目 ${exercise.exerciseId} 已终结`
+							: `题目 ${exercise.exerciseId} 已启动新 run`,
+			);
+			await refresh();
+		} catch (error) {
+			toast(error.message, { error: true });
+		}
+	};
 	const submitReviewed = async () => {
 		try {
 			await post(`/api/platform/exercises/${exercise.exerciseId}/submit`);
@@ -30,6 +48,12 @@ function exerciseCard(exercise) {
 		h("div", { class: "small muted" }, `已提交候选：${exercise.submissions?.length ?? 0}`),
 		exercise.remainingAttempts !== undefined ? h("div", { class: "small muted" }, `平台剩余提交次数：${exercise.remainingAttempts}`) : null,
 		exercise.status === "awaiting-review" ? h("div", { class: "stack" }, h("div", { class: "problem" }, "剩余次数已达到人工确认阈值，请核对证据后提交。"), h("button", { class: "btn primary", onclick: submitReviewed }, "确认并提交此候选")) : null,
+		h("div", { class: "row" },
+			exercise.status === "running" ? h("button", { class: "btn", onclick: () => control("pause") }, "暂停") : null,
+			exercise.status === "paused" ? h("button", { class: "btn primary", onclick: () => control("resume") }, "恢复") : null,
+			["discovered", "closed", "error", "exhausted"].includes(exercise.status) ? h("button", { class: "btn primary", onclick: () => control("start") }, exercise.status === "closed" ? "重新启动新 run" : "启动") : null,
+			!["solved", "closed"].includes(exercise.status) ? h("button", { class: "btn danger", onclick: () => control("close") }, "终结") : null,
+		),
 		exercise.runID ? h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(exercise.runID)}` }, "打开题目运行") : null,
 	);
 }
@@ -130,6 +154,7 @@ export async function mount(el) {
 		labelled("AccessKey", accessKey, config.platform?.accessKey ? "留空保持现有 AccessKey。" : "仅协调器持有。"),
 		labelled("轮询间隔（秒）", input("platformPollIntervalSec", config.platform?.pollIntervalSec ?? 30, "number")),
 		labelled("人工确认阈值", input("platformManualReviewRemainingAttempts", config.platform?.manualReviewRemainingAttempts ?? 5, "number")),
+		labelled("最大并发题目数", input("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 2, "number"), "允许同时保持运行或暂停状态的题目 run；保存后重启 supervisor 生效。"),
 		labelled("自动启动环境", h("input", { name: "platformAutoStart", type: "checkbox", checked: config.platform?.autoStartEnvironments !== false })),
 		h("h4", {}, "平台专用模型网关"),
 		labelled("模型", input("platformModel", config.platformModel?.model || ""), "由用户选择，不限制具体模型。"),
@@ -156,6 +181,7 @@ export async function mount(el) {
 				pollIntervalSec: Number(values.platformPollIntervalSec || 30),
 				autoStartEnvironments: values.platformAutoStart === "on",
 				manualReviewRemainingAttempts: Number(values.platformManualReviewRemainingAttempts || 0),
+				maxConcurrentExercises: Number(values.platformMaxConcurrentExercises || 2),
 			};
 			doc.platformModel = {
 				model: String(values.platformModel || "").trim(),
@@ -198,7 +224,7 @@ export async function mount(el) {
 					h("div", { class: "small muted" }, `最近同步：${state.lastSyncedAt ? new Date(state.lastSyncedAt).toLocaleString() : "尚未同步"} · 公告 ${state.notices?.length ?? 0} 条`),
 				),
 				(state.comparisonProblems || []).length ? h("div", { class: "problems" }, h("strong", {}, "适配器差异"), state.comparisonProblems.map((problem) => h("div", { class: "problem mono small" }, problem))) : null,
-				h("div", { class: "stack" }, exercises.length ? exercises.map(exerciseCard) : h("div", { class: "empty" }, "尚未发现题目。")),
+				h("div", { class: "stack" }, exercises.length ? exercises.map((exercise) => exerciseCard(exercise, render)) : h("div", { class: "empty" }, "尚未发现题目。")),
 			);
 		}
 		patch(container,

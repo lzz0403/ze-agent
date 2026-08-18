@@ -3392,6 +3392,19 @@ platform AccessKey, model API key, and plaintext flags. The supervisor exposes
 `GET /api/platform`, start/stop/sync actions, and reviewed submission; the Mixed
 Challenges page is a view/controller over those routes.
 
+### 23.6 Per-exercise lifecycle and concurrency
+
+The mixed campaign exposes `start`, `pause`, `resume`, and `close` per exercise.
+Pause is an engine scheduling gate: an already in-flight turn may settle, but
+the pump and main patrol start no further work until resume. The same run ID,
+forest, sessions, queue, and blackboards remain attached. Close aborts the run,
+persists the exercise as `closed`, and prevents polling from relaunching it;
+start explicitly clears that terminal control state and creates a fresh run.
+
+`platform.maxConcurrentExercises` is a validated integer from 1 to 32 (default
+2). In platform mode it supplies the supervisor run cap, so paused runs still
+consume a slot while closed and completed runs do not.
+
 ## 24. Portable Platform Skill Standard
 
 **Status:** initial runtime implemented. Skill import, manifest parsing, generic

@@ -340,6 +340,7 @@ export interface SessionEntity {
 export type CampaignPhase =
 	| "seeding"
 	| "running"
+	| "paused-operator"
 	| "paused-hard-wall"
 	| "awaiting-operator"
 	| "terminal"

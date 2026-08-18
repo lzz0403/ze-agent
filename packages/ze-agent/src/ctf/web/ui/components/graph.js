@@ -2,25 +2,19 @@
  * graph.js — the forest topology view: every tree as a tidy layered cluster
  * of agent nodes over SVG, with pan/zoom, per-state coloring, and click-to-
  * drill navigation. Deterministic layout keeps the viewport stable across
- * live refreshes.
+ * live refreshes. The pan/zoom canvas itself is shared (graphViewport.js).
  */
 
 import { h, truncate } from "../lib/dom.js";
+import { createGraphViewport, svgEl } from "./graphViewport.js";
 import { STATUS_LABELS } from "./kit.js";
 
-const SVG_NS = "http://www.w3.org/2000/svg";
 const NODE_W = 156;
 const NODE_H = 48;
 const DX = 186;
 const DY = 108;
 const CLUSTER_GAP = 90;
 const LABEL_H = 46;
-
-function svgEl(tag, attrs = {}) {
-	const el = document.createElementNS(SVG_NS, tag);
-	for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, String(value));
-	return el;
-}
 
 /** Tidy layout for one tree: leaves take successive columns, parents center over children. */
 function layoutTree(rootID, agents) {
@@ -47,93 +41,30 @@ function agentStateTone(state) {
 	return { active: "green", waiting: "amber", failed: "red", dead: "gray" }[state] ?? "gray";
 }
 
+/** Badge width estimate: CJK glyphs are ~1.8x the latin advance at this size. */
+function badgeWidth(text) {
+	let units = 0;
+	for (const ch of text) units += (ch.codePointAt(0) ?? 0) > 0x2e7f ? 13 : 7.5;
+	return Math.max(120, Math.ceil(units) + 30);
+}
+
 /**
  * createForestGraph({ onAgent, onTree }) → { el, setData }
  * setData(trees): [{ root, dead, archived, seedTitle, agents: {id: agent}, records: {id: record} }]
  */
 export function createForestGraph({ onAgent, onTree } = {}) {
-	const viewport = svgEl("g", { class: "graph-viewport" });
-	const svg = svgEl("svg", { class: "graph-svg", role: "img", "aria-label": "森林拓扑图" });
-	svg.append(viewport);
-
-	const transform = { x: 40, y: 24, k: 1 };
+	const view = createGraphViewport({
+		ariaLabel: "森林拓扑图",
+		emptyText: "等待主代理种下第一棵树…",
+		legend: [
+			{ dotClass: "tone-green", label: "运行中" },
+			{ dotClass: "tone-amber", label: "等待" },
+			{ dotClass: "tone-red", label: "受阻" },
+			{ dotClass: "tone-gray", label: "死亡" },
+		],
+	});
+	const viewport = view.viewport;
 	let trees = [];
-	let userMoved = false;
-	let fittedOnce = false;
-
-	const fit = () => {
-		const box = viewport.getBBox?.();
-		if (!box || box.width === 0) return;
-		const rect = wrap.getBoundingClientRect();
-		const k = Math.min(1.6, Math.max(0.25, Math.min((rect.width - 60) / box.width, (rect.height - 60) / box.height)));
-		transform.k = k;
-		transform.x = (rect.width - box.width * k) / 2 - box.x * k;
-		transform.y = (rect.height - box.height * k) / 2 - box.y * k;
-		applyTransform();
-	};
-
-	const zoom = (factor, cx, cy) => {
-		const rect = wrap.getBoundingClientRect();
-		const px = (cx ?? rect.width / 2) - rect.left;
-		const py = (cy ?? rect.height / 2) - rect.top;
-		const k = Math.min(2.5, Math.max(0.2, transform.k * factor));
-		transform.x = px - ((px - transform.x) / transform.k) * k;
-		transform.y = py - ((py - transform.y) / transform.k) * k;
-		transform.k = k;
-		applyTransform();
-	};
-
-	const toolbar = h(
-		"div",
-		{ class: "graph-toolbar" },
-		h("button", { class: "btn ghost small", type: "button", title: "适应视图", onclick: fit }, "适应"),
-		h("button", { class: "btn ghost small", type: "button", title: "放大", onclick: () => zoom(1.25) }, "+"),
-		h("button", { class: "btn ghost small", type: "button", title: "缩小", onclick: () => zoom(0.8) }, "−"),
-		h(
-			"span",
-			{ class: "graph-legend" },
-			[["green", "运行中"], ["amber", "等待"], ["red", "受阻"], ["gray", "死亡"]].map(([tone, label]) =>
-				h("span", { class: "legend-item" }, h("span", { class: `legend-dot tone-${tone}` }), label),
-			),
-		),
-	);
-
-	const emptyNote = h("div", { class: "graph-empty muted" }, "等待主代理种下第一棵树…");
-	const wrap = h("div", { class: "graph-wrap" }, svg, toolbar, emptyNote);
-
-	function applyTransform() {
-		viewport.setAttribute("transform", `translate(${transform.x},${transform.y}) scale(${transform.k})`);
-	}
-
-	// --- pan & zoom ----------------------------------------------------------
-	let drag = null;
-	svg.addEventListener("pointerdown", (event) => {
-		drag = { x: event.clientX, y: event.clientY, tx: transform.x, ty: transform.y, moved: false };
-		svg.setPointerCapture(event.pointerId);
-	});
-	svg.addEventListener("pointermove", (event) => {
-		if (!drag) return;
-		const dx = event.clientX - drag.x;
-		const dy = event.clientY - drag.y;
-		if (Math.abs(dx) + Math.abs(dy) > 3) {
-			drag.moved = true;
-			userMoved = true;
-		}
-		transform.x = drag.tx + dx;
-		transform.y = drag.ty + dy;
-		applyTransform();
-	});
-	svg.addEventListener("pointerup", () => (drag = null));
-	svg.addEventListener("pointercancel", () => (drag = null));
-	svg.addEventListener(
-		"wheel",
-		(event) => {
-			event.preventDefault();
-			userMoved = true;
-			zoom(event.deltaY < 0 ? 1.12 : 0.89, event.clientX, event.clientY);
-		},
-		{ passive: false },
-	);
 
 	// --- rendering -------------------------------------------------------------
 	function nodeGroup(tree, agent, ideaStatus, x, y) {
@@ -167,19 +98,20 @@ export function createForestGraph({ onAgent, onTree } = {}) {
 
 	function render() {
 		viewport.replaceChildren();
-		emptyNote.hidden = trees.length > 0;
+		view.setEmpty(trees.length === 0);
 		let offsetX = 0;
 
 		for (const tree of trees) {
-			const { pos, width, height } = layoutTree(tree.root, tree.agents ?? {});
+			const { pos, width } = layoutTree(tree.root, tree.agents ?? {});
 			const cluster = svgEl("g", { class: `graph-cluster${tree.dead ? " dead" : ""}${tree.archived ? " archived" : ""}`, transform: `translate(${offsetX},0)` });
 
 			// tree label
 			const status = tree.archived ? "已归档" : tree.dead ? "已死亡" : "存活";
+			const caption = `${tree.root} · ${status} · ${Object.keys(tree.agents ?? {}).length} 代理`;
 			const label = svgEl("g", { class: "cluster-label", transform: `translate(0,0)`, role: "button", tabindex: "0" });
-			label.append(svgEl("rect", { class: `cluster-badge tone-${tree.dead ? "gray" : tree.archived ? "purple" : "green"}`, width: Math.max(120, String(tree.root).length * 8 + 74), height: 26, rx: 13 }));
+			label.append(svgEl("rect", { class: `cluster-badge tone-${tree.dead ? "gray" : tree.archived ? "purple" : "green"}`, width: badgeWidth(caption), height: 26, rx: 13 }));
 			const labelText = svgEl("text", { class: "cluster-text", x: 13, y: 17.5 });
-			labelText.textContent = `${tree.root} · ${status} · ${Object.keys(tree.agents ?? {}).length} 代理`;
+			labelText.textContent = caption;
 			label.append(labelText);
 			const goTree = () => onTree?.(tree);
 			label.addEventListener("click", goTree);
@@ -211,18 +143,21 @@ export function createForestGraph({ onAgent, onTree } = {}) {
 			viewport.append(cluster);
 			offsetX += width * DX + CLUSTER_GAP;
 		}
-		applyTransform();
+		view.applyTransform();
 	}
 
 	function setData(nextTrees) {
+		const grew = nextTrees?.length !== trees.length;
 		trees = nextTrees ?? [];
 		render();
-		// First load: frame the forest. After that the viewport is the user's.
-		if (!fittedOnce && trees.length > 0 && !userMoved) {
-			fittedOnce = true;
-			requestAnimationFrame(() => fit());
+		// Keep the forest framed while the user hasn't taken over the viewport;
+		// refit on every refresh (the forest grows as the run progresses), and
+		// again after paint so first-load layout settles against the real size.
+		if (!view.userMoved() && trees.length > 0) {
+			requestAnimationFrame(() => view.fit());
+			if (grew) requestAnimationFrame(() => requestAnimationFrame(() => view.fit()));
 		}
 	}
 
-	return { el: wrap, setData, fit };
+	return { el: view.el, setData, fit: view.fit };
 }

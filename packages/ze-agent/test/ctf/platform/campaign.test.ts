@@ -191,4 +191,69 @@ describe("platform campaign", () => {
 		expect(answerCalls).toBe(1);
 		expect(campaign.view().exercises["44"]?.status).toBe("solved");
 	});
+
+	it("pauses, resumes, terminates, and explicitly restarts one exercise", async () => {
+		let launchIndex = 0;
+		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({
+			ok: true,
+			runID: `run-control-${++launchIndex}`,
+		}));
+		const pausePlatform = vi.fn(async () => ({ ok: true }));
+		const resumePlatform = vi.fn(async () => ({ ok: true }));
+		const terminatePlatform = vi.fn(async () => ({ ok: true }));
+		const manager = {
+			launchPlatform,
+			pausePlatform,
+			resumePlatform,
+			terminatePlatform,
+			consoleView: () => ({ active: true }),
+		} as unknown as RunManager;
+		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
+		const fetch = vi.fn<(input: string | URL | Request) => Promise<Response>>(async (input) => {
+			const url = String(input);
+			if (url.endsWith("/ctf/exercise-list"))
+				return response([{ name: "Misc", corpus: [{ id: 45, name: "control", isOpen: true, hasSolved: false }] }]);
+			if (url.endsWith("/match/notice/now-list")) return response([]);
+			if (url.includes("/ctf/exercise?"))
+				return response({
+					id: 45,
+					name: "control",
+					description: "solve",
+					hasSolved: false,
+					attachment: null,
+					endpoints: [],
+					isNeedInit: false,
+					isNeedCheck: false,
+				});
+			throw new Error(`unexpected request ${url}`);
+		});
+		const campaign = new PlatformCampaign({
+			worktree,
+			settings: { serverHost: "https://ctf.example", accessKey: "secret", maxConcurrentExercises: 4 },
+			model: {
+				model: "model",
+				baseUrl: "https://gateway.example/exact",
+				baseUrlMode: "exact",
+				api: "anthropic",
+				token: "model-secret",
+			},
+			manager,
+			controlPlane,
+			fetch,
+		});
+		await campaign.sync();
+		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-1" });
+		await expect(campaign.controlExercise(45, "pause")).resolves.toEqual({ ok: true });
+		expect(pausePlatform).toHaveBeenCalledWith("run-control-1");
+		expect(campaign.view().exercises["45"]?.status).toBe("paused");
+		await expect(campaign.controlExercise(45, "resume")).resolves.toEqual({ ok: true });
+		expect(resumePlatform).toHaveBeenCalledWith("run-control-1");
+		await expect(campaign.controlExercise(45, "close")).resolves.toEqual({ ok: true });
+		expect(terminatePlatform).toHaveBeenCalledWith("run-control-1");
+		expect(campaign.view().exercises["45"]?.status).toBe("closed");
+		await campaign.sync();
+		expect(launchPlatform).toHaveBeenCalledTimes(1);
+		await expect(campaign.controlExercise(45, "start")).resolves.toEqual({ ok: true });
+		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-2" });
+	});
 });

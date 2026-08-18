@@ -377,14 +377,31 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 /* ------------------------------------------------------------------- graph */
 
 .graph-tab, .tree-graph-slot { min-width: 0; }
-.asset-graph { margin-bottom: 20px; }
-.asset-graph-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
-.asset-node { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; padding: 11px; background: var(--panel); }
-.asset-node.kind-service { border-left-color: var(--cyan-solid); }
-.asset-node.kind-finding { border-left-color: var(--amber-solid); }
-.asset-node.kind-access { border-left-color: var(--green-solid); }
-.asset-node-kind { color: var(--muted); font-size: 11px; text-transform: uppercase; margin-bottom: 4px; }
-.asset-edge { margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--line); color: var(--muted); }
+.asset-graph-viewport { height: 420px; margin-bottom: 20px; }
+.graph-wrap.is-empty { height: 132px; }
+.graph-wrap.is-empty .graph-toolbar { display: none; }
+.asset-gnode-box { fill: var(--panel); stroke: var(--line2); stroke-width: 1.2; filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.08)); }
+.asset-gnode:hover .asset-gnode-box { stroke: var(--accent); stroke-width: 1.8; }
+.asset-gnode.tone-cyan .asset-gnode-stripe { fill: var(--cyan-solid); }
+.asset-gnode.tone-blue .asset-gnode-stripe { fill: var(--blue-solid); }
+.asset-gnode.tone-amber .asset-gnode-stripe { fill: var(--amber-solid); }
+.asset-gnode.tone-green .asset-gnode-stripe { fill: var(--green-solid); }
+.asset-gnode.tone-purple .asset-gnode-stripe { fill: var(--purple-solid); }
+.asset-gnode.tone-red .asset-gnode-stripe { fill: var(--red-solid); }
+.asset-gnode.tone-gray .asset-gnode-stripe { fill: var(--gray-solid); }
+.asset-gnode-kind { font-size: 10px; fill: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+.asset-gnode-label { font-family: var(--mono); font-size: 11.5px; font-weight: 700; fill: var(--text); }
+.asset-gedge { stroke: var(--line2); stroke-width: 1.5; fill: none; }
+.asset-gedge-arrow { fill: var(--line2); }
+.asset-gedge-label { font-size: 9px; fill: var(--faint); font-family: var(--mono); }
+.asset-tier-caption { font-size: 10.5px; fill: var(--faint); text-transform: uppercase; letter-spacing: .1em; }
+.legend-dot.kind-asset { background: var(--cyan-solid); }
+.legend-dot.kind-service { background: var(--blue-solid); }
+.legend-dot.kind-finding { background: var(--amber-solid); }
+.legend-dot.kind-access { background: var(--green-solid); }
+.legend-dot.kind-credential { background: var(--purple-solid); }
+.legend-dot.kind-session { background: var(--red-solid); }
+.feed-empty { padding: 18px; border: 1px dashed var(--line); border-radius: var(--radius); text-align: center; }
 .graph-wrap {
 	position: relative; height: 560px; overflow: hidden;
 	border: 1px solid var(--line); border-radius: var(--radius);
