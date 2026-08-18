@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { EngineEvent } from "../engine.ts";
 import type { IntakeIo } from "../intake.ts";
 import type { PlatformCampaignApi } from "../platform/campaign.ts";
+import type { PlatformSkillGenerator } from "../platform/generator.ts";
 import type {
 	ActiveRun,
 	ApiContext,
@@ -32,6 +33,7 @@ export interface WebServerOptions {
 	readonly settings?: SettingsApi;
 	/** User skill library reads (§13.9); absent in F6 posture. */
 	readonly skills?: SkillsApi;
+	readonly platformSkillGenerator?: PlatformSkillGenerator;
 }
 
 export interface WebControlPlane {
@@ -236,6 +238,9 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 		...(options.supervisor !== undefined ? { supervisor: options.supervisor } : {}),
 		...(options.settings !== undefined ? { settings: options.settings } : {}),
 		...(options.skills !== undefined ? { skills: options.skills } : {}),
+		...(options.platformSkillGenerator !== undefined
+			? { platformSkillGenerator: options.platformSkillGenerator }
+			: {}),
 	};
 	const server = createServer(async (req, res) => {
 		try {

@@ -3446,13 +3446,11 @@ The minimum v1 manifest shape is:
   "schemaVersion": 1,
   "platformId": "example-ctf",
   "displayName": "Example CTF",
-  "match": { "hostPatterns": ["*.example.invalid"] },
   "auth": { "placement": "header", "name": "X-Agent-AccessKey" },
   "transport": {
     "apiPrefix": "/api/v1/agent",
     "minimumIntervalMs": 1500,
-    "maxRetries": 5,
-    "allowCrossOriginAttachments": false
+    "maxRetries": 5
   },
   "operations": {
     "listExercises": { "method": "GET", "path": "/ctf/exercise-list" },
@@ -3509,7 +3507,7 @@ values in the file.
 
 ### 24.3 Installation and selection
 
-The Settings page gains an **Import Platform Skill** file input. Import performs
+The dedicated **Mixed Platform** page owns the **Import Platform Skill** input. Import performs
 the following deterministic steps:
 
 1. read one Markdown file with a bounded size;
@@ -3528,6 +3526,21 @@ it is absent, the supervisor may match the configured host against exactly one
 installed manifest. Zero matches is a configuration error; multiple matches
 require operator selection. The model is never allowed to choose which Skill
 receives a credential.
+
+The same page can upload bounded Markdown, text, or JSON API documentation and
+ask the separately configured platform model to produce a draft. The API
+document is delimited as untrusted data; platform/model credentials are never
+included. Generation terminates through one structured tool result, renders an
+editable `SKILL.md`, and immediately runs the same deterministic parser used by
+installation. Reported unresolved fields disable installation until the
+operator explicitly confirms that they were reviewed.
+
+The parser accepts only the v1 top-level keys shown above, exact operation and
+transport key sets, safe relative paths, string-valued query/body maps, the
+`${exerciseId}` and `${flag}` variable allowlist, bounded integer retry/rate
+settings, safe dotted mapping selectors, compilable flag regexes, and no
+secret-like values. This keeps generated Markdown advisory while the executable
+HTTP contract remains a narrow, deterministic data structure.
 
 ### 24.4 Automatic Agent invocation
 

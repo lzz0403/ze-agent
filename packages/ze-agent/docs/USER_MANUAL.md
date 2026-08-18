@@ -408,9 +408,13 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 
 ## 8. The Web UI, Page by Page
 
-The **Mixed Platform Campaign** page runs the automated platform workflow. Configure `platform` (server host, AccessKey, polling interval) and `platformModel` (exact gateway URL, protocol, API key), restart the supervisor, and start the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags.
+Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for a Mixed Platform Campaign. The Settings page shows only the normal-model controls in normal mode and links to the dedicated **Mixed Platform** page in platform mode. Legacy files that contain `platform` but no `mode` are migrated in memory to platform mode.
+
+The **Mixed Platform Campaign** page owns Platform Skill import/generation, `platform` connection settings, `platformModel`, and Campaign lifecycle controls. Configure it, restart the supervisor, and start the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags. After stop completes, the page immediately shows a primary Start Campaign button.
 
 Platform mode uses the configured `platformModel.model` for main/tree/verify and accepts `baseUrlMode: "base"` or `"exact"`. Persisted state contains challenge IDs, run IDs, candidate hashes, and outcomes, but no AccessKey, model API key, or plaintext flag.
+
+An existing Platform Skill can be imported from `SKILL.md`. Alternatively upload Markdown, text, or JSON API documentation and ask the configured platform model to generate an editable draft. Documentation is treated as untrusted data and credentials are never added to the generation prompt. Installation reparses the edited draft with a strict allowlist for manifest keys, relative paths, mapping values, template variables, retry/rate limits, and flag regexes. Reported unresolved fields must be explicitly confirmed before installation.
 
 | Page | What it does |
 | --- | --- |

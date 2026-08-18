@@ -6,6 +6,7 @@ import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
 import type { PlatformCampaignApi } from "../platform/campaign.ts";
+import type { PlatformSkillGenerator } from "../platform/generator.ts";
 import { progressSnapshot } from "../progress.ts";
 import { buildAssetGraph } from "../tree/asset-graph.ts";
 import type { Budgets, FlagSlot, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
@@ -104,6 +105,7 @@ export interface ApiContext {
 	readonly supervisor?: SupervisorApi;
 	readonly settings?: SettingsApi;
 	readonly skills?: SkillsApi;
+	readonly platformSkillGenerator?: PlatformSkillGenerator;
 	getPlatform(): PlatformCampaignApi | undefined;
 }
 
@@ -362,6 +364,21 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	if (request.method === "GET" && url.pathname === "/api/platform") {
 		const platform = context.getPlatform();
 		return platform === undefined ? error("platform campaign is not configured", 409) : json(platform.view());
+	}
+	if (request.method === "POST" && url.pathname === "/api/platform/skills/generate") {
+		if (context.platformSkillGenerator === undefined) return error("platform model generator is not configured", 409);
+		const body = await request.json();
+		if (typeof body !== "object" || body === null || Array.isArray(body))
+			return error("invalid generation request", 400);
+		const input = body as Record<string, unknown>;
+		if (typeof input.document !== "string") return error("document must be a string", 400);
+		if (input.document.trim() === "") return error("document must not be empty", 400);
+		if (Buffer.byteLength(input.document, "utf8") > 192 * 1024) return error("document exceeds 192 KiB", 400);
+		const draft = await context.platformSkillGenerator.generate(
+			input.document,
+			typeof input.filename === "string" ? input.filename : undefined,
+		);
+		return json(draft);
 	}
 	const reviewedSubmit = /^\/api\/platform\/exercises\/(\d+)\/submit$/.exec(url.pathname);
 	if (request.method === "POST" && reviewedSubmit !== null) {

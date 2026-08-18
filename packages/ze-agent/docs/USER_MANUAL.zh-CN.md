@@ -424,6 +424,11 @@ ze-agent --serve
 | `POST /api/platform/stop` | 停止后续平台轮询与调度，不删除已有 run。 |
 | `POST /api/platform/sync` | 立即同步题目、公告和平台 `hasSolved` 状态。 |
 | `POST /api/platform/exercises/:id/submit` | 人工确认并提交 `awaiting-review` 候选。 |
+| `POST /api/platform/skills/generate` | 使用平台专用模型把上传的 API 文档转换为待预览、待校验的 Platform Skill 草稿。 |
+
+配置文件支持 `mode: "normal" | "platform"`。普通模式只显示单题/渗透所需的模型与普通技能设置；混合平台模式把 Platform Skill、平台连接、平台专用模型网关和 Campaign 控制集中到“混合赛题”页面。旧配置只要含有 `platform`，即使没有 `mode` 也会按混合平台模式读取。
+
+混合平台页面既可导入现有 `SKILL.md`，也可上传 Markdown、文本或 JSON API 文档，由用户配置的平台模型生成可编辑草稿。文档按不可信数据处理，AccessKey 和模型密钥不会进入提示词。安装前会确定性校验字段白名单、相对路径、模板变量、映射类型、重试/限速范围和 Flag 正则；模型报告的未解决字段必须由操作员明确确认。Campaign 停止后页面立即显示“启动 Campaign”按钮。
 
 ---
 

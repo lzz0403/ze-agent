@@ -15,6 +15,7 @@ import { printZeBanner } from "./intake.ts";
 import { PlatformCampaign } from "./platform/campaign.ts";
 import { PlatformClient } from "./platform/client.ts";
 import { ComparingPlatformClient } from "./platform/comparison-client.ts";
+import { createPlatformSkillGenerator } from "./platform/generator.ts";
 import { GenericPlatformClient } from "./platform/generic-client.ts";
 import { parsePlatformSkill } from "./platform/skill.ts";
 import type { PlatformApiClient } from "./platform/types.ts";
@@ -86,6 +87,21 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
 		...(parsed.budget !== undefined ? { cliBudgets: parsed.budget } : {}),
 	});
+	const platformLive =
+		resolved.mode === "platform" && resolved.platformModel !== undefined
+			? createLiveModelsFromEnv(
+					{ default: resolved.platformModel.model },
+					{
+						baseUrl: resolved.platformModel.baseUrl,
+						baseUrlMode: resolved.platformModel.baseUrlMode,
+						api: resolved.platformModel.api,
+						...(resolved.platformModel.token !== undefined ? { token: resolved.platformModel.token } : {}),
+						...(resolved.platformModel.credentials !== undefined
+							? { credentials: resolved.platformModel.credentials }
+							: {}),
+					},
+				)
+			: undefined;
 	const controlPlane = await startWebControlPlane({
 		worktree,
 		host: parsed.webHost,
@@ -98,10 +114,13 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 			...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
 		}),
 		skills: createSkillsApi(),
+		...(platformLive !== undefined
+			? { platformSkillGenerator: createPlatformSkillGenerator(platformLive.models, platformLive.mainModel) }
+			: {}),
 	});
 	manager.attachControlPlane(controlPlane);
 	let platform: PlatformCampaign | undefined;
-	if (resolved.platform !== undefined && resolved.platformModel !== undefined) {
+	if (resolved.mode === "platform" && resolved.platform !== undefined && resolved.platformModel !== undefined) {
 		const adapter = resolved.platform.adapter ?? "dasctf";
 		let client: PlatformApiClient | undefined;
 		let comparisonProblems: readonly string[] | undefined;

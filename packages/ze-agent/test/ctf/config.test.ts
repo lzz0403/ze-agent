@@ -69,6 +69,20 @@ describe("resolveBudgets precedence (§9: CLI > ze-agent.json > defaults)", () =
 });
 
 describe("validation", () => {
+	it("accepts explicit operating modes and rejects unknown modes", () => {
+		expect(parseZeAgentConfig(JSON.stringify({ mode: "normal" }), "test").mode).toBe("normal");
+		expect(parseZeAgentConfig(JSON.stringify({ mode: "platform" }), "test").mode).toBe("platform");
+		expect(() => parseZeAgentConfig(JSON.stringify({ mode: "hybrid" }), "test")).toThrow(ConfigError);
+	});
+
+	it("infers platform mode for legacy platform configs", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({ platform: { serverHost: "https://ctf.example", accessKey: "secret" } }),
+			"test",
+		);
+		expect(parsed.mode).toBe("platform");
+	});
+
 	it("accepts a forced exact k3-256k platform model", () => {
 		const parsed = parseZeAgentConfig(
 			JSON.stringify({

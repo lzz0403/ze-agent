@@ -70,6 +70,50 @@ describe("generic platform client", () => {
 		).toThrow("must be relative");
 	});
 
+	it("rejects unknown manifest keys and template variables", () => {
+		const unknown = structuredClone(manifest) as typeof manifest & { reasoning?: string };
+		unknown.reasoning = "hidden model notes";
+		expect(() =>
+			parsePlatformSkill({
+				name: "platform-example",
+				description: "example",
+				content: `\`\`\`ze-agent-platform\n${JSON.stringify(unknown)}\n\`\`\``,
+			} as Skill),
+		).toThrow("unsupported keys");
+
+		const variable = structuredClone(manifest);
+		variable.operations.submitFlag.body.flag = "${" + "secret}";
+		expect(() =>
+			parsePlatformSkill({
+				name: "platform-example",
+				description: "example",
+				content: `\`\`\`ze-agent-platform\n${JSON.stringify(variable)}\n\`\`\``,
+			} as Skill),
+		).toThrow("unsupported template variable");
+	});
+
+	it("rejects malformed mapping values and flag patterns", () => {
+		const mapping = structuredClone(manifest) as unknown as Record<string, unknown>;
+		(mapping.mapping as { fields: Record<string, unknown> }).fields.exerciseId = { reasoning: "nested" };
+		expect(() =>
+			parsePlatformSkill({
+				name: "platform-example",
+				description: "example",
+				content: `\`\`\`ze-agent-platform\n${JSON.stringify(mapping)}\n\`\`\``,
+			} as Skill),
+		).toThrow("must be a string");
+
+		const pattern = structuredClone(manifest);
+		pattern.flag.acceptedPatterns = ["["];
+		expect(() =>
+			parsePlatformSkill({
+				name: "platform-example",
+				description: "example",
+				content: `\`\`\`ze-agent-platform\n${JSON.stringify(pattern)}\n\`\`\``,
+			} as Skill),
+		).toThrow("invalid accepted flag pattern");
+	});
+
 	it("reports shadow differences without submitting through the shadow client", async () => {
 		const primary = {
 			listExercises: vi.fn(async () => []),

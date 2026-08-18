@@ -35,6 +35,7 @@ import { CONFIG_DIR_NAME } from "../config.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
 
 export interface ZeAgentConfig {
+	readonly mode?: "normal" | "platform";
 	readonly budgets?: Partial<Budgets>;
 	readonly model?: string;
 	readonly mainModel?: string;
@@ -111,6 +112,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 	}
 	const doc = raw as Record<string, unknown>;
 	const config: {
+		mode?: "normal" | "platform";
 		budgets?: Partial<Budgets>;
 		model?: string;
 		mainModel?: string;
@@ -126,6 +128,10 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		platform?: PlatformSettings;
 		platformModel?: PlatformModelSettings;
 	} = {};
+
+	if (doc.mode !== undefined && doc.mode !== "normal" && doc.mode !== "platform")
+		problems.push(`${origin}: "mode" must be "normal" or "platform"`);
+	if (doc.mode === "normal" || doc.mode === "platform") config.mode = doc.mode;
 
 	if (doc.budgets !== undefined) {
 		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
@@ -322,6 +328,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 	}
 
 	if (problems.length > 0) throw new ConfigError(problems);
+	if (config.mode === undefined) config.mode = config.platform === undefined ? "normal" : "platform";
 	return config;
 }
 
@@ -400,6 +407,7 @@ export interface ResolveBudgetsOptions {
 }
 
 export interface ResolvedConfig {
+	readonly mode: "normal" | "platform";
 	readonly budgets: Budgets;
 	readonly model?: string;
 	readonly mainModel?: string;
@@ -505,6 +513,7 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 
 	if (problems.length > 0) throw new ConfigError(problems);
 	return {
+		mode: file?.mode ?? (file?.platform === undefined ? "normal" : "platform"),
 		budgets: { ...DEFAULT_BUDGETS, ...file?.budgets, ...cli },
 		...(file?.model !== undefined ? { model: file.model } : {}),
 		...(file?.mainModel !== undefined ? { mainModel: file.mainModel } : {}),

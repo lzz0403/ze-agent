@@ -303,6 +303,54 @@ describe("F6 web control plane", () => {
 		signal.abort();
 	});
 
+	it("reports an unavailable platform skill generator", async () => {
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		const response = await fetch(`${controlPlane.url}/api/platform/skills/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ filename: "api.md", document: "# API" }),
+		});
+		expect(response.status).toBe(409);
+	});
+
+	it("rejects an empty platform API document before model invocation", async () => {
+		const generate = vi.fn();
+		controlPlane = await startWebControlPlane({ worktree, port: 0, platformSkillGenerator: { generate } });
+		const response = await fetch(`${controlPlane.url}/api/platform/skills/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ filename: "empty.md", document: "  " }),
+		});
+		expect(response.status).toBe(400);
+		expect(generate).not.toHaveBeenCalled();
+	});
+
+	it("returns a deterministically validated platform skill draft", async () => {
+		const generate = vi.fn(async (_document: string, _filename?: string) => ({
+			name: "platform-example",
+			description: "example",
+			content: "draft",
+			manifest: { schemaVersion: 1 },
+			unresolvedFields: ["submission.accepted"],
+		}));
+		controlPlane = await startWebControlPlane({
+			worktree,
+			port: 0,
+			platformSkillGenerator: { generate },
+		});
+		const response = await fetch(`${controlPlane.url}/api/platform/skills/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ filename: "api.md", document: "# API" }),
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			name: "platform-example",
+			unresolvedFields: ["submission.accepted"],
+		});
+		expect(generate).toHaveBeenCalledWith("# API", "api.md");
+	});
+
 	it("rejects non-localhost binding without explicit remote mode and token", async () => {
 		await expect(startWebControlPlane({ worktree, host: "0.0.0.0", port: 0 })).rejects.toThrow(
 			"non-localhost web binding",
