@@ -1,7 +1,25 @@
-import type { PlatformApiClient, PlatformExerciseDetail, PlatformExerciseSummary, PlatformNotice } from "./types.ts";
+import type {
+	PlatformApiClient,
+	PlatformExerciseDetail,
+	PlatformExerciseSummary,
+	PlatformMatchInfo,
+	PlatformNotice,
+	PlatformNoticeDetail,
+	PlatformOverview,
+} from "./types.ts";
 
 function stable(value: unknown): string {
 	return JSON.stringify(value);
+}
+
+/** Display-only adapter extras are absent from generic skill clients — exclude them from shadow diffs. */
+function comparable(detail: PlatformExerciseDetail): unknown {
+	const { score: _score, difficulty: _difficulty, ...rest } = detail;
+	return rest;
+}
+
+function unsupported(name: string): never {
+	throw new Error(`primary platform client does not support ${name}`);
 }
 
 export class ComparingPlatformClient implements PlatformApiClient {
@@ -32,7 +50,11 @@ export class ComparingPlatformClient implements PlatformApiClient {
 	async exercise(exerciseId: number): Promise<PlatformExerciseDetail> {
 		const primary = await this.primary.exercise(exerciseId);
 		try {
-			this.compare(`exercise ${exerciseId}`, primary, await this.shadow.exercise(exerciseId));
+			this.compare(
+				`exercise ${exerciseId}`,
+				comparable(primary),
+				comparable(await this.shadow.exercise(exerciseId)),
+			);
 		} catch (error) {
 			this.problems.push(`exercise ${exerciseId} shadow failed: ${String(error)}`);
 		}
@@ -41,6 +63,26 @@ export class ComparingPlatformClient implements PlatformApiClient {
 
 	async buildEnvironment(exerciseId: number): Promise<void> {
 		await this.primary.buildEnvironment(exerciseId);
+	}
+
+	async recoverEnvironment(exerciseId: number): Promise<void> {
+		if (this.primary.recoverEnvironment === undefined) unsupported("recoverEnvironment");
+		await this.primary.recoverEnvironment(exerciseId);
+	}
+
+	async matchInfo(): Promise<PlatformMatchInfo> {
+		if (this.primary.matchInfo === undefined) unsupported("matchInfo");
+		return this.primary.matchInfo();
+	}
+
+	async overview(): Promise<PlatformOverview> {
+		if (this.primary.overview === undefined) unsupported("overview");
+		return this.primary.overview();
+	}
+
+	async noticeDetail(id: number): Promise<PlatformNoticeDetail> {
+		if (this.primary.noticeDetail === undefined) unsupported("noticeDetail");
+		return this.primary.noticeDetail(id);
 	}
 
 	async notices(): Promise<PlatformNotice[]> {

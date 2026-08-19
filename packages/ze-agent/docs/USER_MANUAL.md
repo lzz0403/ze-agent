@@ -138,10 +138,8 @@ Default credential file: `~/.kimi-code/credentials/kimi-code.json`.
 | `maxAgentRespawns` | 2 | Same-session salvage continuations after timeout/provider failures. |
 | `maxConsecutiveAgentFailures` | 3 | Failed turns before the agent's wake circuit opens. |
 | `patrolIntervalSec` | 120 | Main-agent patrol cadence. |
-| `mainReconTimeoutSec` | 180 | Total wall time for one main-agent Scout (bounded recon) pass. |
 | `mainReconMaxToolCalls` | 12 | Maximum Scout tool executions before the Router phase. |
 | `mainReconCommandTimeoutSec` | 90 | Maximum single Scout Bash execution. |
-| `mainRouteTimeoutSec` | 60 | Router (submit-only seed turn) prompt/retry timeout. |
 
 CLI override: `--budget maxTrees=2 --budget maxTotalNodes=12` (repeatable).
 Runtime override (active run): the web **Budgets** form or
@@ -223,12 +221,12 @@ Pre-seed the intake from JSON (anything missing is still asked):
 }
 ```
 
-`flagTemplate` (also CLI `--flag-template <regex>` and the launch wizard
-field) is an optional flag format: a candidate must full-match it
+`flagTemplate` (also CLI `--flag-template <regex>`) is an optional flag
+format: a candidate must full-match it
 (`^(?:template)$`, anchored) or the deterministic gate auto-rejects it. A
 regex that does not compile is reported at intake and counts as a mismatch.
 
-`flagCount` (also CLI `--flag-count <n>` and the launch wizard field;
+`flagCount` (also CLI `--flag-count <n>`;
 integer 1–32, default 1) declares a multi-flag challenge: every tree
 collects its own `flag1..flagN` slots — agents submit each candidate with
 its target slot plus soft context (`target`/`port`/`service`/`vuln`) that
@@ -236,10 +234,10 @@ feeds the claimed-attack-surface views, every confirmation fills exactly
 one slot in the candidate's tree, and the run ends only when every tree's
 slots are operator-confirmed. A confirmed flag is a milestone, not the
 end: the engine wakes the author to keep going deeper (privilege
-escalation, root flags, lateral recon) while you decide. Picking the
-`pentest` direction in the launch wizard pre-fills 3 slots plus
-forest-scale budgets (maxTrees 6 / maxDepth 6 / concurrency 4 — all still
-editable), and pentest runs steer themselves: the Scout seeds one tree per
+escalation, root flags, lateral recon) while you decide. For `pentest`
+work the recommended posture is 3 slots plus forest-scale budgets
+(maxTrees 6 / maxDepth 6 / concurrency 4 — set via CLI `--flag-count 3`
+or the Settings budgets), and pentest runs steer themselves: the Scout seeds one tree per
 confirmed service port, tree agents follow a pentest playbook (own your
 host:port, whoami → privesc → root flag, lateral targets spawn child agents in-tree),
 and every role sees the claimed attack surface so earned ground is never
@@ -397,7 +395,7 @@ The resident supervisor hosts the web UI plus **N in-process engine runs**
 the reason). Use it to:
 
 - manage settings from the browser (no hand-editing JSON),
-- launch runs from the **Launch wizard** (the form *is* the intake),
+- launch runs from the **Chat page** in Solve mode (pick a category chip, send the description),
 - watch and steer every active run from its **Console**,
 - keep all history (`.ctf/`) browsable across restarts.
 
@@ -408,9 +406,17 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 
 ## 8. The Web UI, Page by Page
 
-Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for a Mixed Platform Campaign. The Settings page shows only the normal-model controls in normal mode and links to the dedicated **Mixed Platform** page in platform mode. Legacy files that contain `platform` but no `mode` are migrated in memory to platform mode.
+The **Chat** page (`#/chat`) is the main entrance of the control plane: a server-side multi-session list on the left (JSONL sessions persisted under `<worktree>/.ze-agent/chat-sessions/`), a centered 748px message column and a sticky composer on the right. The assistant carries `bash / read / write / edit` tools against the current worktree; thinking and tool calls collapse to single rows that expand into IN/OUT detail cards. The model resolves from `ze-agent.json` (`model`/`baseUrl`/`token`) and is re-read on every send — settings edits take effect immediately. Dangerous bash commands (`rm -rf /`, fork bombs, …) are blocked by a policy hook, and `.ze-agent/chat-sessions/` is off-limits to tools.
 
-The **Mixed Platform Campaign** page owns Platform Skill import/generation, `platform` connection settings, `platformModel`, and Campaign lifecycle controls. Configure it, restart the supervisor, and start the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags. After stop completes, the page immediately shows a primary Start Campaign button.
+The composer carries a dsh-style **mode chip** at its lower left (a pill that opens an upward popup):
+
+- **Chat**: free-form conversation with tools (default).
+- **Solve**: reveals a category chip (`web`/`pwn`/`re`/`crypto`/`misc`/`pentest`; its popup footer takes an optional target). The message body is the challenge description — sending it POSTs `/api/runs` and inserts a run card into the flow (category, run ID, "open console" link). Budgets and role models come from the Settings defaults; finer overrides (`flagTemplate`/`flagCount`/budgets/role models) remain a CLI affair.
+- **Mixed**: a **Campaign status capsule** appears above the composer (platform host, running/stopped, exercise count, sync/start/stop buttons); clicking it opens a popup with the exercise cards (pause/resume/terminate/restart/submit/open run), refreshed every 5s. When platform mode is not enabled the capsule links to the Settings "Platform" category. Sending messages in Mixed mode is still free-form chat.
+
+**Mixed Platform mode** (the former "Mixed Platform" page is folded in): enable it and fill in `platform` (Server Host, AccessKey, poll interval, Platform Skill, adapter) and `platformModel` (full Gateway URL, protocol, API Key) under the Settings "Platform" category, restart the supervisor so the Campaign registers, then switch the Chat page to Mixed mode to start/stop/sync the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags. After stop completes, the capsule immediately shows a primary Start Campaign button.
+
+Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for a Mixed Platform Campaign — the toggle lives in the Settings "Platform" category. Legacy files that contain `platform` but no `mode` are migrated in memory to platform mode.
 
 Set `platform.maxConcurrentExercises` from 1 to 32 to choose how many exercise runs may be active or paused simultaneously; the default is 2. Per-exercise **Pause** stops new engine scheduling after current in-flight turns settle and **Resume** continues the same run. **Terminate** aborts the run permanently and leaves the exercise closed so polling cannot relaunch it. **Restart** clears that closed state and creates a new run ID.
 
@@ -421,8 +427,8 @@ An existing Platform Skill can be imported from `SKILL.md`. Alternatively upload
 | Page | What it does |
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
-| **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `api` protocol dropdown, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. The user skill library is listed on the side. |
-| **Launch** | The wizard: required direction and description, optional Target, scope / constraints, an optional flag template (regex), budget overrides, and role-model overrides. Refusals (cap, missing model) include the full reason list. |
+| **Chat** | Free-form conversation plus a mode chip on the composer: Chat (tools) / Solve (category chip + optional target, the message is the description, sending launches a run and inserts a run card) / Mixed (Campaign status capsule + exercise-card popup). |
+| **Settings** | Categorized layout (General / Model & API / Budgets / Platform / Skills) editing `ze-agent.json`: model & API (`model`, `baseUrl`, `api` protocol dropdown, `token`, `credentials`), role models, all budget keys, `webPort`, `maxConcurrentRuns`, and Mixed Platform access (Platform Skill import/generation, platform connection, platform model gateway). Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. |
 | **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: free text steers globally, `steer tN/a0 <direction>` targets a tree, and `revive`, `wake`, `kill`, `flag accept/reject`, and `quit` remain commands. A pending engine question always consumes the next line before command or steering dispatch. The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept always offers the slot choice — the tree's open slots listed, defaulting to the declared one when still open), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
@@ -464,6 +470,12 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `PUT /api/settings` | Validate + atomically rewrite `ze-agent.json` (keeps `.bak`). |
 | `GET /api/skills` | The user skill index (+ diagnostics). |
 | `GET /api/skills/:name` | One skill body. |
+| `GET /api/chat/sessions` | Chat session list (title + last activity). |
+| `POST /api/chat/sessions` | Create an empty chat session → `201 { id }`. |
+| `GET /api/chat/sessions/:id/messages` | Normalized chat history. |
+| `POST /api/chat/sessions/:id/messages` | Send `{ text }` → SSE frames (`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`). |
+| `POST /api/chat/sessions/:id/stop` | Abort the session's current turn. |
+| `DELETE /api/chat/sessions/:id` | Delete the session and its JSONL file. |
 
 ---
 

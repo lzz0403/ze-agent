@@ -240,6 +240,7 @@ describe("platform campaign", () => {
 
 	it("pauses, resumes, terminates, and explicitly restarts one exercise", async () => {
 		let launchIndex = 0;
+		let recoverCalls = 0;
 		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({
 			ok: true,
 			runID: `run-control-${++launchIndex}`,
@@ -260,6 +261,10 @@ describe("platform campaign", () => {
 			if (url.endsWith("/ctf/exercise-list"))
 				return response([{ name: "Misc", corpus: [{ id: 45, name: "control", isOpen: true, hasSolved: false }] }]);
 			if (url.endsWith("/match/notice/now-list")) return response([]);
+			if (url.endsWith("/ctf/recover-exercise-env")) {
+				recoverCalls += 1;
+				return response({});
+			}
 			if (url.includes("/ctf/exercise?"))
 				return response({
 					id: 45,
@@ -296,10 +301,17 @@ describe("platform campaign", () => {
 		expect(resumePlatform).toHaveBeenCalledWith("run-control-1");
 		await expect(campaign.controlExercise(45, "close")).resolves.toEqual({ ok: true });
 		expect(terminatePlatform).toHaveBeenCalledWith("run-control-1");
+		// 关闭随解题 run 一并回收平台环境
+		expect(recoverCalls).toBe(1);
 		expect(campaign.view().exercises["45"]?.status).toBe("closed");
 		await campaign.sync();
 		expect(launchPlatform).toHaveBeenCalledTimes(1);
 		await expect(campaign.controlExercise(45, "start")).resolves.toEqual({ ok: true });
 		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-2" });
+		// restart = 终结当前 run + 回收环境 + sync 重建新 run
+		await expect(campaign.controlExercise(45, "restart")).resolves.toEqual({ ok: true });
+		expect(terminatePlatform).toHaveBeenCalledWith("run-control-2");
+		expect(recoverCalls).toBe(2);
+		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-3" });
 	});
 });

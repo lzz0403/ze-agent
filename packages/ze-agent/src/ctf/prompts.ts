@@ -30,8 +30,8 @@ function renderScopeBlock(scope: ConfirmedScope): string {
 	return [
 		`challenge direction: ${scope.category}`,
 		`challenge description: ${scope.description}`,
-		`target: ${scope.target ?? "(none — local/offline challenge)"}`,
-		`in-scope: ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(network disabled)"}`,
+		`target: ${scope.target ?? "(unspecified — derive it from the challenge description)"}`,
+		`in-scope: ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(unrestricted — whatever the description names)"}`,
 		`constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
 		// §6.1: one line in every prompt that carries the scope block (tree
 		// agent, Scout/Router, verify) — non-matching candidates die at the gate.
@@ -42,6 +42,13 @@ function renderScopeBlock(scope: ConfirmedScope): string {
 		...(scope.flagCount !== undefined && scope.flagCount > 1
 			? [
 					`flag slots: flag1..flag${scope.flagCount} — submit each flag with its "slot" field; every slot is confirmed independently by the operator.`,
+				]
+			: []),
+		// F25: auto runs collect an open-ended number of flags — free-form slot
+		// names, a confirmation never ends the run (the operator ends it).
+		...(scope.flagCount === 0
+			? [
+					`flag slots: AUTO (open-ended) — submit each flag with a "slot" field naming where it came from (e.g. the host/service, like "web-8080" or "db-root"); the operator confirms each independently; the run keeps going after every confirmation and ends only when the operator ends it, so keep hunting after a flag is accepted.`,
 				]
 			: []),
 		// F13 pentest playbook: recon first, multi-target discipline, one flag
@@ -128,11 +135,12 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
 - An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
-- Publish cross-tree collaboration only through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session), a stable subject ID, and evidence record IDs already present in your projection. Never put hypotheses, plans, or free-form reasoning in facts.
+- Publish cross-tree collaboration only through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session), a stable subject ID, and evidence: cite record IDs already present in your projection ("t4/r5" style), or inline {quote: "verbatim tool-output excerpt"} entries — the engine files each quote as an observation record on your tree and cites it for you. Never put hypotheses, plans, or free-form reasoning in facts.
 - When your own tree confirms an environment-level blocker, publish a finding fact with status "confirmed", a canonical asset, and exactly one blocker category: "target-unreachable" when every route your tree can test to the authorized target fails, "uniform-error" when your independent probes receive the same environment-level error, or "global-waf" when a WAF blocks every route your tree can test. The orchestrator escalates only after every live tree independently attests the same category and asset. Do not use these categories for a single payload or service-specific failure.
 - Never claim success without matching evidence from the category protocol's expected proof source below. Placeholder flags do not count.
 - Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
 - A submitted flag passes a deterministic gate and then waits for OPERATOR confirmation — the run keeps going; a rejected candidate bounces back to you with the operator's reason.${slotNote}
+- Flag formats are competition-specific — never assume a fixed prefix. Treat any brace-wrapped string (WORD{...}) in target output as a potential flag: when YOU judge it is the flag (challenge context, format hints), submit it immediately as action=flag with a solutionProof carrying the exact string, the command that produced it, and the quoted output. Mentioning a flag in a claim or fact is NOT a submission — the engine watches new records for flag-shaped strings and steers you with a direction until a spotted candidate is formally submitted.
 - A tool or network failure is not a failure of the idea — say which.
 - Every claim carries evidence references.
 
@@ -174,7 +182,7 @@ export function mainAgentSystemPrompt(
 
 ## Seed generation (bounded Scout, then Router)
 - Seed generation runs in two engine-enforced phases: a bounded Scout pass with the reconnaissance tools (bash/read/write/edit/save_artifact/load_skill), then a Router pass where only submit_seeds remains. The Scout pass is hard-capped in wall time, tool executions, and per-command time — probe decisively and submit early.
-- Use the Scout pass to perform initial reconnaissance before proposing seeds. Inspect relevant workspace files and, when a target is present, probe only its confirmed scope.
+- Use the Scout pass to perform initial reconnaissance before proposing seeds. Inspect relevant workspace files; when an explicit target is configured, probe only its confirmed scope — when none is configured, derive the target (URL/host:port) from the challenge description and probe it directly.
 - Choose tools appropriate to the challenge direction. Base seed proposals on actual command output and file contents, not a generic category checklist.
 - Keep reconnaissance bounded: once you can identify genuinely different investigation entries, delegate them instead of serially solving every branch yourself.
 - Carry relevant commands, paths, observed output, and hypotheses into each seed prompt. Root agents cannot see your hidden reasoning or tool transcript.
@@ -455,17 +463,17 @@ ${renderBudgets(ctx)}`;
 // ---------------------------------------------------------------------------
 
 /**
- * The §13.10.5 Scout turn: a bounded reconnaissance pass that ends in seed
- * proposals (§3.1.1). The hard bounds (wall time, tool-call count,
- * per-command time) are enforced by the controller — the prompt states them
- * so the model can budget itself. `direction` carries the user's steering
- * text when a re-seed was steered mid-run (§14.17).
+ * The §13.10.5 Scout turn: a capability-bounded reconnaissance pass that
+ * ends in seed proposals (§3.1.1). The bounds (tool-call count, per-command
+ * time) are enforced by the controller — the prompt states them so the
+ * model can budget itself. There is no wall-clock cutoff: the pass ends
+ * when the Scout submits. `direction` carries the user's steering text when
+ * a re-seed was steered mid-run (§14.17).
  */
 export function renderSeedScoutTurn(
 	scope: ConfirmedScope,
 	budgets: {
 		maxTrees: number;
-		mainReconTimeoutSec: number;
 		mainReconMaxToolCalls: number;
 		mainReconCommandTimeoutSec: number;
 	},
@@ -480,7 +488,7 @@ export function renderSeedScoutTurn(
 		`Challenge context:
 ${renderScopeBlock(scope)}`,
 		"This is a bounded reconnaissance pass, not a solve. Establish the challenge shape — what kind of target it is, which files or services matter, which attack surfaces look promising — and collect only enough evidence to choose genuinely different starting points; then submit. You are not tasked with completing an exploit: the tree agents take over from your seeds.",
-		`Hard bounds, enforced by the engine rather than by your judgment: the Scout pass ends ${budgets.mainReconTimeoutSec} seconds after it started or after ${budgets.mainReconMaxToolCalls} tool executions, whichever comes first, and every bash command is capped at ${budgets.mainReconCommandTimeoutSec} seconds. Prefer a few decisive probes over a serial checklist; submit as early as your evidence allows.`,
+		`Hard bounds, enforced by the engine rather than by your judgment: the Scout pass ends after ${budgets.mainReconMaxToolCalls} tool executions, and every bash command is capped at ${budgets.mainReconCommandTimeoutSec} seconds. There is no wall-clock cutoff — the pass ends when you submit, so prefer a few decisive probes over a serial checklist and submit as early as your evidence allows.`,
 		`Propose up to ${budgets.maxTrees * 2} genuinely different starting points ("what do we investigate first, and how"). Include relevant reconnaissance evidence in each seed prompt. Divergence lives at the starting points: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
 	);
 	// F14: pentest runs seed one tree per confirmed service port.
@@ -523,7 +531,7 @@ ${renderScopeBlock(scope)}`,
  */
 export function renderSeedRouteTurn(
 	scope: ConfirmedScope,
-	budgets: { maxTrees: number; mainRouteTimeoutSec: number },
+	budgets: { maxTrees: number },
 	options: { strict?: boolean; direction?: string } = {},
 ): string {
 	const sections: string[] = [];
@@ -541,7 +549,7 @@ export function renderSeedRouteTurn(
 		"## Reconnaissance is over — route the observed facts into seeds",
 		`Challenge context:
 ${renderScopeBlock(scope)}`,
-		`Your only tool now is submit_seeds (this routing step ends ${budgets.mainRouteTimeoutSec} seconds after it started). Work from the observations already gathered in this session; no further probing is possible.`,
+		`Your only tool now is submit_seeds. Work from the observations already gathered in this session; no further probing is possible.`,
 		`Turn those facts into up to ${budgets.maxTrees * 2} independent, priority-ordered starting points. Genuinely different entrances only: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
 		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
 	);

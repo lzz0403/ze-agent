@@ -58,6 +58,50 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		expect(result.rejected[0]?.reason).toContain("reasoning");
 		expect(isSchemaValid(raw)).toBe(false);
 	});
+
+	it("files {quote} fact evidence as observation records and cites them (loose on input)", () => {
+		const raw = {
+			action: "executed",
+			facts: [
+				{
+					factType: "finding",
+					subject: "challenge:31482",
+					asset: "asset:challenge",
+					title: "uniform 500 on every route",
+					category: "uniform-error",
+					status: "confirmed",
+					evidence: ["t1/r1", { quote: "HTTP/1.1 500 Internal Server Error", target: "http://challenge:31482/" }],
+				},
+			],
+		};
+		const result = normalizeTurnOutput(raw, ctx());
+		expect(result.ok).toBe(true);
+		expect(isSchemaValid(raw)).toBe(true);
+		const observation = result.records.find((record) => record.kind === "observation");
+		expect(observation).toMatchObject({
+			author: "t1/a1",
+			payload: { summary: "HTTP/1.1 500 Internal Server Error", source: "tool", target: "http://challenge:31482/" },
+		});
+		const factRecord = result.records.find((record) => record.kind === "fact");
+		expect(factRecord?.refs).toEqual(["t1/r1", observation?.id]);
+		// the filed observation sits right before the fact citing it
+		expect(result.records.indexOf(observation!)).toBeLessThan(result.records.indexOf(factRecord!));
+	});
+
+	it("rejects quote evidence without a verbatim excerpt", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "executed",
+				facts: [{ factType: "finding", subject: "s", evidence: [{ quote: "  " }] }],
+			},
+			ctx(),
+		);
+		expect(result.records).toHaveLength(0);
+		expect(result.rejected[0]?.reason).toContain("quote");
+		expect(
+			isSchemaValid({ action: "executed", facts: [{ factType: "finding", subject: "s", evidence: [42] }] }),
+		).toBe(false);
+	});
 	it("rejects malformed entries without dropping valid ones", () => {
 		const result = normalizeTurnOutput(
 			{

@@ -108,6 +108,16 @@ export async function mount(el, ctx) {
 					if (answer === null) return;
 					const chosen = answer.trim();
 					slot = chosen !== "" ? chosen : fallback;
+				} else if (flagCount === 0) {
+					// F25 auto: slot names are free-form; an empty answer lets the
+					// engine assign the next free flagN in the candidate's tree.
+					const answer = prompt(
+						`确认候选 ${entry.recordId} 到哪个槽位？（Auto 模式槽位名自由，建议按来源命名如 web-8080；候选声明${entry.slot ? ` ${entry.slot}` : "（未声明）"}；留空 = 自动分配；取消 = 不操作）:`,
+						entry.slot ?? "",
+					);
+					if (answer === null) return;
+					const chosen = answer.trim();
+					slot = chosen !== "" ? chosen : undefined;
 				}
 				await post(`${flagsUrl}/accept`, slot ? { recordId: entry.recordId, slot } : { recordId: entry.recordId });
 				toast(`已确认 flag：${entry.candidateFlag}`);
@@ -128,6 +138,7 @@ export async function mount(el, ctx) {
 		const rejected = data?.rejected ?? [];
 		const slots = data?.slots ?? [];
 		const flagCount = data?.flagCount ?? 1;
+		const auto = flagCount === 0; // F25: 开放槽位，确认不结束运行
 		const multiSlot = flagCount > 1;
 		if (!data?.flag && pending.length === 0 && rejected.length === 0 && slots.length === 0) {
 			patch(flagSlot);
@@ -151,8 +162,43 @@ export async function mount(el, ctx) {
 		const treeNames = [
 			...new Set([...(data?.trees ?? []), ...slots.map((entry) => entry.tree), ...pending.map((entry) => entry.tree)]),
 		];
-		const slotGrid = multiSlot
+		const slotGrid = auto
 			? h(
+					"div",
+					{ class: "flag-slots" },
+					h(
+						"div",
+						{ class: "muted small" },
+						"Auto 模式 —— 槽位开放、数量不限：确认候选不会结束运行；收集够了请到「森林」页点「中止运行」收尾：",
+					),
+					...treeNames.map((tree) => {
+						const filled = filledByTree.get(tree);
+						const entries = filled ? [...filled.entries()] : [];
+						return h(
+							"div",
+							{ class: "flag-tree", key: tree },
+							h("div", { class: "muted small mono" }, `${tree} — 已确认 ${entries.length} 个`),
+							entries.length === 0
+								? h("div", { class: "flag-slot-line mono small" }, h("span", { class: "muted" }, "（尚无已确认槽位）"))
+								: entries.map(([name, entry]) => {
+										const context = contextOf(entry);
+										return h(
+											"div",
+											{ class: "flag-slot-line mono small confirmed", key: name },
+											h(
+												"span",
+												{},
+												h("strong", {}, name),
+												`：已确认 — ${entry.flag}`,
+												context ? h("span", { class: "muted" }, ` (${context})`) : null,
+											),
+										);
+									}),
+						);
+					}),
+				)
+			: multiSlot
+				? h(
 					"div",
 					{ class: "flag-slots" },
 					h(

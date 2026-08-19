@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { access, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { basename, join, resolve, sep } from "node:path";
 import type { ChallengeCategory } from "../challenge.ts";
 import type { PlatformModelSettings, PlatformSettings } from "../config.ts";
 import type { EngineControls } from "../web/api.ts";
@@ -13,7 +13,16 @@ import type {
 	PlatformExerciseDetail,
 	PlatformExerciseState,
 	PlatformExerciseSummary,
+	PlatformMatchInfo,
+	PlatformNoticeDetail,
+	PlatformOverview,
 } from "./types.ts";
+
+export interface PlatformAttachmentFile {
+	readonly name: string;
+	readonly size: number;
+	readonly updatedAt: number;
+}
 
 export interface PlatformCampaignApi {
 	view(): PlatformCampaignState;
@@ -22,9 +31,18 @@ export interface PlatformCampaignApi {
 	sync(): Promise<{ ok: boolean; error?: string }>;
 	controlExercise(
 		exerciseId: number,
-		action: "start" | "pause" | "resume" | "close",
+		action: "start" | "pause" | "resume" | "close" | "restart",
 	): Promise<{ ok: boolean; error?: string }>;
 	submitReviewed(exerciseId: number): Promise<{ ok: boolean; error?: string }>;
+	/** Live reads straight from the platform API (the 混合赛题 console page). */
+	matchInfo(): Promise<PlatformMatchInfo>;
+	overview(): Promise<PlatformOverview>;
+	noticeDetail(id: number): Promise<PlatformNoticeDetail>;
+	exerciseDetail(exerciseId: number): Promise<PlatformExerciseDetail>;
+	/** Attachments cached under .ze-agent/platform/exercises/<id>/attachments/. */
+	listAttachments(exerciseId: number): Promise<readonly PlatformAttachmentFile[]>;
+	downloadAttachments(exerciseId: number): Promise<readonly PlatformAttachmentFile[]>;
+	attachmentPath(exerciseId: number, name: string): Promise<string | undefined>;
 }
 
 export interface PlatformCampaignOptions {
@@ -204,15 +222,70 @@ export class PlatformCampaign implements PlatformCampaignApi {
 		await this.save();
 	}
 
-	private async downloadAttachments(detail: PlatformExerciseDetail): Promise<string[]> {
-		const directory = join(
-			this.options.worktree,
-			".ze-agent",
-			"platform",
-			"exercises",
-			String(detail.id),
-			"attachments",
-		);
+	private attachmentsDir(exerciseId: number): string {
+		return join(this.options.worktree, ".ze-agent", "platform", "exercises", String(exerciseId), "attachments");
+	}
+
+	private unsupportedClient(name: string): never {
+		throw new Error(`当前平台适配器不支持 ${name}（需要 DASCTF 适配器）`);
+	}
+
+	async matchInfo(): Promise<PlatformMatchInfo> {
+		if (this.client.matchInfo === undefined) this.unsupportedClient("matchInfo");
+		return this.client.matchInfo();
+	}
+
+	async overview(): Promise<PlatformOverview> {
+		if (this.client.overview === undefined) this.unsupportedClient("overview");
+		return this.client.overview();
+	}
+
+	async noticeDetail(id: number): Promise<PlatformNoticeDetail> {
+		if (this.client.noticeDetail === undefined) this.unsupportedClient("noticeDetail");
+		return this.client.noticeDetail(id);
+	}
+
+	async exerciseDetail(exerciseId: number): Promise<PlatformExerciseDetail> {
+		return this.client.exercise(exerciseId);
+	}
+
+	async listAttachments(exerciseId: number): Promise<readonly PlatformAttachmentFile[]> {
+		let entries: string[];
+		try {
+			entries = await readdir(this.attachmentsDir(exerciseId));
+		} catch (cause) {
+			if ((cause as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw cause;
+		}
+		const files: PlatformAttachmentFile[] = [];
+		for (const entry of entries) {
+			if (entry.endsWith(".sha256")) continue;
+			const info = await stat(join(this.attachmentsDir(exerciseId), entry));
+			if (info.isFile()) files.push({ name: entry, size: info.size, updatedAt: info.mtimeMs });
+		}
+		return files.sort((left, right) => left.name.localeCompare(right.name));
+	}
+
+	async downloadAttachments(exerciseId: number): Promise<readonly PlatformAttachmentFile[]> {
+		const detail = await this.client.exercise(exerciseId);
+		await this.storeAttachments(detail);
+		return this.listAttachments(exerciseId);
+	}
+
+	async attachmentPath(exerciseId: number, name: string): Promise<string | undefined> {
+		if (!/^[^/\\]+$/.test(name) || name.includes("..")) return undefined;
+		const root = resolve(this.attachmentsDir(exerciseId));
+		const candidate = resolve(root, name);
+		if (!candidate.startsWith(`${root}${sep}`)) return undefined;
+		try {
+			await access(candidate);
+			return candidate;
+		} catch {
+			return undefined;
+		}
+	}
+	private async storeAttachments(detail: PlatformExerciseDetail): Promise<string[]> {
+		const directory = this.attachmentsDir(detail.id);
 		await mkdir(directory, { recursive: true });
 		const paths: string[] = [];
 		for (const attachment of detail.attachments) {
@@ -265,7 +338,7 @@ export class PlatformCampaign implements PlatformCampaignApi {
 				this.updateExercise(summary.id, { status: "discovered", lastError: undefined });
 				return;
 			}
-			const attachments = await this.downloadAttachments(detail);
+			const attachments = await this.storeAttachments(detail);
 			const target = targetFrom(detail, summary.category);
 			const launched = await this.options.manager.launchPlatform(
 				{
@@ -322,7 +395,7 @@ export class PlatformCampaign implements PlatformCampaignApi {
 
 	async controlExercise(
 		exerciseId: number,
-		action: "start" | "pause" | "resume" | "close",
+		action: "start" | "pause" | "resume" | "close" | "restart",
 	): Promise<{ ok: boolean; error?: string }> {
 		const exercise = this.state.exercises[String(exerciseId)];
 		if (exercise === undefined) return { ok: false, error: `unknown platform exercise ${exerciseId}` };
@@ -345,11 +418,28 @@ export class PlatformCampaign implements PlatformCampaignApi {
 				const result = await this.options.manager.terminatePlatform(exercise.runID);
 				if (!result.ok) return result;
 			}
+			// 关闭随解题 run 一并回收平台靶机环境（best-effort：环境可能已过期或从未启动）。
+			await this.recoverEnvironment(exerciseId);
 			this.updateExercise(exerciseId, {
 				status: "closed",
 				review: undefined,
 				lastError: "exercise was terminated by the operator; start it to create a new run",
 			});
+		} else if (action === "restart") {
+			// 重启 = 终结当前解题 run + 回收平台环境，然后回到 discovered 由 sync 重建环境并起新 run。
+			if (exercise.runID !== undefined) {
+				const result = await this.options.manager.terminatePlatform(exercise.runID);
+				if (!result.ok) return result;
+			}
+			await this.recoverEnvironment(exerciseId);
+			this.updateExercise(exerciseId, {
+				status: "discovered",
+				runID: undefined,
+				review: undefined,
+				lastError: undefined,
+			});
+			const result = await this.sync();
+			if (!result.ok) return result;
 		} else {
 			if (exercise.status === "running" || exercise.status === "preparing") return { ok: true };
 			this.updateExercise(exerciseId, {
@@ -363,6 +453,15 @@ export class PlatformCampaign implements PlatformCampaignApi {
 		}
 		await this.save();
 		return { ok: true };
+	}
+
+	/** Best-effort /ctf/recover-exercise-env — absent on generic skill adapters, tolerated failures. */
+	private async recoverEnvironment(exerciseId: number): Promise<void> {
+		try {
+			await this.client.recoverEnvironment?.(exerciseId);
+		} catch {
+			// The environment may not exist (expired or never built); lifecycle control must not fail on it.
+		}
 	}
 
 	private async persistedFinalFlag(runID: string): Promise<string | undefined> {

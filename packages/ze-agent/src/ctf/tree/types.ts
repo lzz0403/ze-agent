@@ -358,6 +358,12 @@ export interface Forest {
 	readonly trees: Record<string, Tree>;
 	readonly budgets: Budgets;
 	readonly flag?: string;
+	/**
+	 * F25: the run's flag-slot mode as launched (absent/1 = single slot, N>1 =
+	 * fixed per-tree slots, 0 = auto open-ended). Persisted so the flag queue
+	 * of an ENDED run still renders its real slot mode.
+	 */
+	readonly flagCount?: number;
 	/** Epoch ms when the run was created (F12 run timing; absent on older runs). */
 	readonly startedAt?: number;
 	/** Epoch ms when runForest ended (flag/finished/aborted); written once, never overwritten. */
@@ -399,10 +405,10 @@ export interface Budgets {
 	readonly maxAgentRespawns: number; // harness respawns for infrastructure failures
 	readonly maxConsecutiveAgentFailures: number; // failed turns before the wake circuit opens
 	readonly patrolIntervalSec: number; // main agent patrol cadence
-	readonly mainReconTimeoutSec: number; // F11 total wall time for one main-agent Scout pass
+	readonly mainReconTimeoutSec: number; // F11 DEPRECATED: kept for config compatibility; Scout is capability-bounded (tool calls + per-command cap), no wall-clock cutoff
 	readonly mainReconMaxToolCalls: number; // F11 maximum Scout tool executions
 	readonly mainReconCommandTimeoutSec: number; // F11 maximum one Scout bash execution
-	readonly mainRouteTimeoutSec: number; // F11 submit-only Router prompt timeout
+	readonly mainRouteTimeoutSec: number; // F11 DEPRECATED: kept for config compatibility; the Router turn is submit-only and ends when it submits
 }
 
 export const DEFAULT_BUDGETS: Budgets = {

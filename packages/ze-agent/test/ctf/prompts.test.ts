@@ -184,7 +184,6 @@ describe("renderProjection", () => {
 describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	const SCOUT_BUDGETS = {
 		maxTrees: 6,
-		mainReconTimeoutSec: 180,
 		mainReconMaxToolCalls: 12,
 		mainReconCommandTimeoutSec: 90,
 	};
@@ -197,7 +196,7 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 		expect(text).toContain("10.10.10.0/24");
 		expect(text).toContain("no brute force on /login");
 		expect(text).toContain("bounded reconnaissance pass, not a solve");
-		expect(text).toContain("180 seconds"); // wall clock
+		expect(text).toContain("no wall-clock cutoff"); // capability-bounded, not time-bounded
 		expect(text).toContain("12 tool executions"); // tool-call cap
 		expect(text).toContain("90 seconds"); // per-command cap
 		expect(text).toContain("payload wording are one seed"); // diversity contract
@@ -214,10 +213,9 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	});
 
 	it("renderSeedRouteTurn forbids probing and keeps the diversity/truncation contract", () => {
-		const text = renderSeedRouteTurn(SCOPE, { maxTrees: 6, mainRouteTimeoutSec: 60 });
+		const text = renderSeedRouteTurn(SCOPE, { maxTrees: 6 });
 		expect(text).toContain("Reconnaissance is over");
 		expect(text).toContain("only tool now is submit_seeds");
-		expect(text).toContain("60 seconds");
 		expect(text).toContain("no further probing is possible");
 		expect(text).toContain("payload wording are one seed");
 		expect(text).toContain("top 6 unique seeds");
@@ -228,7 +226,7 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	it("renderSeedRouteTurn strict variant re-asks without restoring tools; direction is carried", () => {
 		const text = renderSeedRouteTurn(
 			SCOPE,
-			{ maxTrees: 6, mainRouteTimeoutSec: 60 },
+			{ maxTrees: 6 },
 			{ strict: true, direction: "d" },
 		);
 		expect(text).toContain("previous answer produced no valid seeds");
@@ -248,7 +246,6 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 	};
 	const SCOUT_BUDGETS = {
 		maxTrees: 6,
-		mainReconTimeoutSec: 180,
 		mainReconMaxToolCalls: 12,
 		mainReconCommandTimeoutSec: 90,
 	};
@@ -328,7 +325,6 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 describe("F17 forest hygiene + scratch directories", () => {
 	const SCOUT_BUDGETS = {
 		maxTrees: 6,
-		mainReconTimeoutSec: 180,
 		mainReconMaxToolCalls: 12,
 		mainReconCommandTimeoutSec: 90,
 	};

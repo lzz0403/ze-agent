@@ -40,6 +40,7 @@ import { renderRefillTurn, renderRevivalResumeTurn, renderTaskTurn, renderWakeTu
 import { childrenDead, ideaDead, killIdea, ownerOfIdea, reviveIdea } from "./tree/death.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { flagProofProblem } from "./tree/flag.ts";
+import { findFlagSightings, knownFlagCandidates, synthesizeSightingRecords } from "./tree/flag-sighting.ts";
 import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
 import { mergeRecords, validateRecord } from "./tree/merge.ts";
 import { projectionFor, wakeTarget } from "./tree/projection.ts";
@@ -696,12 +697,14 @@ export class Engine {
 		// multi-slot: an exhausted finish is still allowed with open slots; the
 		// emit notes the per-tree confirmation progress.
 		const operatorPending = (this.forest.pendingFlags ?? []).length > 0;
-		const slotNote =
-			this.flagCount() > 1
-				? ` — flag slots by tree: ${Object.keys(this.forest.trees)
-						.map((root) => `${root} ${this.filledSlotNames(root).length}/${this.flagCount()}`)
-						.join(", ")}`
-				: "";
+		const slotNote = this.multiSlotMode()
+			? ` — flag slots by tree: ${Object.keys(this.forest.trees)
+					.map(
+						(root) =>
+							`${root} ${this.filledSlotNames(root).length}/${this.flagAuto() ? "auto" : this.flagCount()}`,
+					)
+					.join(", ")}`
+			: "";
 		if (decision.finish) {
 			if (operatorPending) {
 				this.emit("finish", "finish refused: a flag candidate awaits operator confirmation (§14.9/F12)");
@@ -956,6 +959,20 @@ export class Engine {
 		return this.deps.scope.flagCount ?? 1;
 	}
 
+	/**
+	 * F25: flagCount 0 = auto — open-ended per-tree slots (free-form names,
+	 * engine-assigned flagN when undeclared); a confirmation never halts the
+	 * run, the operator ends it (abort) when enough flags are collected.
+	 */
+	private flagAuto(): boolean {
+		return this.flagCount() === 0;
+	}
+
+	/** F13/F14/F25: multi-slot behavior — fixed flag1..flagN per tree, or auto open-ended. */
+	private multiSlotMode(): boolean {
+		return this.flagAuto() || this.flagCount() > 1;
+	}
+
 	/** The slot names for this run: ["flag1", …, "flagN"] (same namespace per tree). */
 	private slotNames(): string[] {
 		return Array.from({ length: this.flagCount() }, (_, index) => `flag${index + 1}`);
@@ -972,14 +989,15 @@ export class Engine {
 		return this.slotNames().filter((slot) => !filled.has(slot));
 	}
 
-	/** F14 multi-slot mode only: every slot of one tree is operator-confirmed. */
+	/** F14 multi-slot mode only: every slot of one tree is operator-confirmed. F25 auto: never complete. */
 	private treeSlotsComplete(tree: string): boolean {
+		if (this.flagAuto()) return false;
 		return this.flagCount() > 1 && this.openSlots(tree).length === 0;
 	}
 
-	/** F14: every tree in the forest has all of its slots operator-confirmed. */
+	/** F14: every tree in the forest has all of its slots operator-confirmed. F25 auto: never complete. */
 	private allTreesSlotsComplete(): boolean {
-		if (this.flagCount() <= 1) return false;
+		if (this.flagAuto() || this.flagCount() <= 1) return false;
 		const roots = Object.keys(this.forest.trees);
 		return roots.length > 0 && roots.every((root) => this.treeSlotsComplete(root));
 	}
@@ -993,6 +1011,33 @@ export class Engine {
 				{ recordId, tree, status, ...(reason !== undefined ? { reason } : {}), at: this.now() },
 			],
 		};
+	}
+
+	/** F20: true when some direction already names this candidate (anti-spam). */
+	private directionMentions(candidate: string): boolean {
+		return (this.forest.directions ?? []).some((entry) => entry.text.includes(candidate));
+	}
+
+	/**
+	 * F20: append an engine-authored steering direction to one tree and wake
+	 * it. Runs INSIDE applyOutcome's apply() critical section, so this never
+	 * goes through steer() (which would re-enter apply and deadlock); the
+	 * direction carries seededAt so the main agent's reseeding pass (which
+	 * only picks up directions with seededAt undefined) leaves it alone. The
+	 * forest is persisted by applyOutcome's persist call right after.
+	 */
+	private appendSightingDirection(tree: Tree, text: string): void {
+		const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
+		this.forest = {
+			...this.forest,
+			directions: [
+				...(this.forest.directions ?? []),
+				{ id, text, tree: tree.root, at: this.now(), seededAt: this.now() },
+			],
+		};
+		if (tree.dead) return;
+		const target = wakeTarget(tree, this.budgets.maxConsecutiveAgentFailures);
+		if (target !== undefined) this.schedule(tree.root, target, "wake", `flag sighting ${id}`);
 	}
 
 	/** Read-only view of the §14.9/F12 operator queue for the input layer/API. */
@@ -1022,8 +1067,9 @@ export class Engine {
 	 * the candidate's declared slot) is filled for that tree and the run KEEPS
 	 * GOING; rival pendings for the same (tree, slot) are superseded (dequeued,
 	 * not rejected). Only when every tree's slots are complete AND the operator
-	 * queue is empty does the confirmation halt the run. Unknown records and an
-	 * ended run are refused.
+	 * queue is empty does the confirmation halt the run. F25 auto (flagCount 0):
+	 * slots are open-ended, the halt block below is unreachable — the operator
+	 * ends the run. Unknown records and an ended run are refused.
 	 */
 	async confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }> {
 		if (this.halted) return { ok: false, error: "the run has ended — confirmation is no longer possible" };
@@ -1031,7 +1077,7 @@ export class Engine {
 		if (pending === undefined) {
 			return { ok: false, error: `no pending flag candidate for record "${recordId}"` };
 		}
-		if (this.flagCount() <= 1) {
+		if (!this.multiSlotMode()) {
 			// single-slot mode: unchanged — a declared slot on the candidate is ignored
 			await this.apply(async () => {
 				this.forest = {
@@ -1051,16 +1097,23 @@ export class Engine {
 		}
 
 		// F14 multi-slot mode: fill exactly one slot in the candidate's tree
-		// namespace, keep the run alive.
-		const target = (slot !== undefined && slot.trim() !== "" ? slot.trim() : pending.slot) ?? "";
+		// namespace, keep the run alive. F25 auto: slot names are free-form; an
+		// undeclared candidate lands on the next free flagN of its tree.
+		let target = (slot !== undefined && slot.trim() !== "" ? slot.trim() : pending.slot) ?? "";
 		const treeOpen = this.openSlots(pending.tree);
+		if (this.flagAuto() && target === "") {
+			const taken = new Set(this.filledSlotNames(pending.tree));
+			let next = 1;
+			while (taken.has(`flag${next}`)) next++;
+			target = `flag${next}`;
+		}
 		if (target === "") {
 			return {
 				ok: false,
 				error: `no flag slot given and the candidate declares none — open slots for ${pending.tree}: ${treeOpen.join(", ")}`,
 			};
 		}
-		if (!this.slotNames().includes(target)) {
+		if (!this.flagAuto() && !this.slotNames().includes(target)) {
 			return {
 				ok: false,
 				error: `unknown flag slot "${target}" — open slots for ${pending.tree}: ${treeOpen.join(", ")}`,
@@ -1117,7 +1170,9 @@ export class Engine {
 		const completeTrees = trees.filter((root) => this.treeSlotsComplete(root)).length;
 		this.emit(
 			"flag",
-			`${pending.tree} slot ${target} confirmed — tree ${this.filledSlotNames(pending.tree).length}/${this.flagCount()} slots filled; forest ${completeTrees}/${trees.length} trees complete`,
+			this.flagAuto()
+				? `${pending.tree} slot ${target} confirmed (${this.filledSlotNames(pending.tree).length} filled in this tree) — auto mode: the run keeps going until you end it`
+				: `${pending.tree} slot ${target} confirmed — tree ${this.filledSlotNames(pending.tree).length}/${this.flagCount()} slots filled; forest ${completeTrees}/${trees.length} trees complete`,
 		);
 		const queueLeft = (this.forest.pendingFlags ?? []).length;
 		if (!this.allTreesSlotsComplete() || queueLeft > 0) {
@@ -1229,7 +1284,7 @@ export class Engine {
 		// F14: multi-slot turns carry the forest's claimed attack surface so
 		// agents steer away from earned ground; single-slot prompts stay
 		// byte-identical to the pre-F14 shape.
-		const claimed = this.flagCount() > 1 ? claimedSurfaceLines(this.forest) : [];
+		const claimed = this.multiSlotMode() ? claimedSurfaceLines(this.forest) : [];
 		const ctx = {
 			agent,
 			stepTitle: step?.title ?? agent.ideaRecord,
@@ -1270,17 +1325,22 @@ export class Engine {
 				rejections.push("synthesis turn may submit at most one idea");
 			}
 			const batchFingerprints = new Set<string>();
+			// Records accepted earlier in this submission resolve as evidence for
+			// later ones — output.ts files {quote} evidence as fresh observation
+			// records positioned just before the fact that cites them.
+			const batchRecords = new Map<string, BlackboardRecord>();
 			for (const record of normalized.records) {
 				if (record.kind === "exhaustion") continue;
 				if (record.kind === "flag" && record.payload.source !== expectedProofSource) {
 					rejections.push(`flag ${record.id}: proof source must be "${expectedProofSource}" for this challenge`);
 					continue;
 				}
-				const problem = validateRecord(currentTree, record, batchFingerprints);
+				const problem = validateRecord(currentTree, record, batchFingerprints, batchRecords);
 				if (problem) {
 					rejections.push(`${record.kind} ${record.id}: ${problem}`);
 					continue;
 				}
+				batchRecords.set(record.id, record);
 				if (record.kind === "idea") {
 					if (turn.kind === "refill" && record.refs.length === 0) {
 						rejections.push(`idea ${record.id}: synthesis idea must cite descendant-chain evidence`);
@@ -1492,10 +1552,68 @@ export class Engine {
 		// and a candidate VALUE already confirmed (any tree/slot) or already
 		// queued is auto-passed (no queue entry, no gate failure, no rejection,
 		// no continuation wake).
-		const multiSlot = this.flagCount() > 1;
+		const multiSlot = this.multiSlotMode();
 		if (multiSlot ? !this.allTreesSlotsComplete() : !this.forest.flag) {
 			const expectedSource = categoryProtocol(this.deps.scope).proofSource;
 			const flagTemplate = this.flagTemplate();
+
+			// F20 flag sighting: scan the records merged THIS turn for
+			// flag-shaped strings (competition formats vary — the scope template
+			// wins when set, otherwise the generic WORD{...} shape). MARKED
+			// sightings (template match or flag talk around the match) are
+			// synthesized into §6 candidate records the gate below evaluates in
+			// this same pass; BARE sightings (shape only) never enter the gate —
+			// the tree is steered with a direction so the agent, who can judge
+			// the challenge context, formally submits what it believes is the
+			// flag. That split keeps shape-only false positives out of the
+			// operator queue. Candidates already known (records/queue/rejected/
+			// slots) or already named in a direction are never re-raised.
+			const knownCandidates = knownFlagCandidates(this.forest);
+			// a candidate formally filed in THIS batch (action=flag) is not a
+			// sighting — the gate evaluates the agent's own record directly
+			const batchCandidates = new Set(
+				records.filter((record) => record.kind === "flag").map((record) => String(record.payload.candidateFlag)),
+			);
+			const sightings = findFlagSightings(records, next.records, {
+				...(flagTemplate !== undefined ? { flagTemplate } : {}),
+				...(this.deps.scope.target !== undefined ? { target: this.deps.scope.target } : {}),
+			}).filter((sighting) => !knownCandidates.has(sighting.candidate) && !batchCandidates.has(sighting.candidate));
+			const synthesized = new Map<string, string>(); // flag record ID -> candidate
+			let synthesizedCount = 0;
+			let nudgedCount = 0;
+			for (const sighting of sightings) {
+				if (!sighting.marked) {
+					if (nudgedCount >= 2 || this.directionMentions(sighting.candidate)) continue;
+					nudgedCount++;
+					this.emit(
+						"flag",
+						`flag-shaped string "${sighting.candidate}" sighted in ${sighting.carrierId} (no flag context — steering ${sighting.tree} to judge it)`,
+					);
+					this.appendSightingDirection(
+						next,
+						`A flag-shaped string "${sighting.candidate}" was sighted in record ${sighting.carrierId}, but nothing around it marks it as the flag. Flag formats vary per competition; if YOU judge this is the flag, submit it now with action=flag and a solutionProof carrying the exact candidate string, the command that produced it, and the quoted output (expected proof source: ${expectedSource}). If it is not the flag, ignore this direction.`,
+					);
+					continue;
+				}
+				if (synthesizedCount >= 2) continue;
+				synthesizedCount++;
+				const pair = synthesizeSightingRecords(
+					sighting,
+					() => recordId(parseAgentId(next.root)?.treeSeq ?? 0, ++nextRecordSeq),
+					this.now(),
+				);
+				next = mergeRecords(next, pair);
+				const flagRecordId = pair[1]?.id;
+				if (flagRecordId !== undefined && next.records[flagRecordId] !== undefined) {
+					synthesized.set(flagRecordId, sighting.candidate);
+					this.emit(
+						"flag",
+						`flag "${sighting.candidate}" sighted in ${sighting.carrierId} — auto-filed as candidate ${flagRecordId} for the deterministic gate`,
+					);
+				}
+			}
+
+			const followUps: { candidate: string; problem: string }[] = [];
 			for (const record of Object.values(next.records)) {
 				if (record.kind !== "flag" || before.records[record.id] !== undefined) continue;
 				const observation = next.records[record.refs[0] ?? ""];
@@ -1504,6 +1622,8 @@ export class Engine {
 					this.recordFlagVerification(record.id, next.root, "failed", problem);
 					// previously silent: a gate failure is operator-visible now (F12)
 					this.emit("flag", `${record.id} failed the deterministic ${expectedSource} flag gate: ${problem}`);
+					const candidate = synthesized.get(record.id);
+					if (candidate !== undefined) followUps.push({ candidate, problem });
 					continue;
 				}
 				const declaredSlot = typeof record.payload.slot === "string" ? record.payload.slot.trim() : "";
@@ -1523,7 +1643,8 @@ export class Engine {
 					}
 					// F16: only an ILLEGAL slot name fails the gate here — an
 					// occupied declaration queues and the operator reassigns.
-					if (declaredSlot !== "" && !this.slotNames().includes(declaredSlot)) {
+					// F25 auto: slot names are free-form, nothing is illegal.
+					if (declaredSlot !== "" && !this.flagAuto() && !this.slotNames().includes(declaredSlot)) {
 						this.recordFlagVerification(record.id, next.root, "failed", `illegal slot ${declaredSlot}`);
 						this.emit(
 							"flag",
@@ -1583,6 +1704,17 @@ export class Engine {
 					`${record.id} passed the deterministic ${expectedSource} flag gate — candidate "${candidateFlag}" pending operator confirmation`,
 				);
 				if (multiSlot) this.scheduleContinuation(next, record, pending);
+			}
+
+			// F20: an auto-filed candidate that failed the gate bounces back to
+			// the tree as a steering direction naming the exact problem — the
+			// agent formally submits with a solutionProof instead of leaving
+			// the sighting stranded in a claim/observation.
+			for (const followUp of followUps) {
+				this.appendSightingDirection(
+					next,
+					`The engine auto-filed the flag "${followUp.candidate}" it sighted in your records, but the deterministic gate rejected it: ${followUp.problem}. If this IS the flag, submit it now with action=flag and a solutionProof that fixes exactly that — expected proof source "${expectedSource}", the exact candidate string, the command that produced it, and an observation quoting the output verbatim. A claim or fact mentioning the flag is NOT a submission.`,
+				);
 			}
 		}
 

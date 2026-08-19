@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
+import type { PlatformCampaignApi } from "../../src/ctf/platform/campaign.ts";
 import type { Budgets, Forest } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import { parseRunIDTimestamp } from "../../src/ctf/web/api.ts";
@@ -27,6 +28,46 @@ async function fixtureRun(): Promise<{ runID: string; forest: Forest; store: Bla
 	const store = await BlackboardStore.createRun(worktree, runID, DEFAULT_BUDGETS);
 	await store.addTree(makeTree());
 	return { runID, forest: await store.loadForest(), store };
+}
+
+/** Full PlatformCampaignApi stub for the 混合赛题 console routes (web/api.ts). */
+function platformStub({
+	controlExercise,
+	attachmentPath,
+}: {
+	controlExercise?: PlatformCampaignApi["controlExercise"];
+	attachmentPath?: PlatformCampaignApi["attachmentPath"];
+}): PlatformCampaignApi {
+	return {
+		view: () => ({ version: 1, serverHost: "https://ctf.example", running: true, notices: [], exercises: {} }),
+		start: async () => ({ ok: true }),
+		stop: async () => ({ ok: true }),
+		sync: async () => ({ ok: true }),
+		controlExercise: controlExercise ?? (async () => ({ ok: true })),
+		submitReviewed: async () => ({ ok: true }),
+		matchInfo: async () => ({ note: "注意", rule: "规则" }),
+		overview: async () => ({ stagePoint: 88.5, stageRank: 7 }),
+		noticeDetail: async (id: number) => ({
+			id,
+			title: "公告",
+			content: "",
+			files: [{ name: "notice.pdf", url: "https://ctf.example/notice.pdf" }],
+		}),
+		exerciseDetail: async (id: number) => ({
+			id,
+			name: "ex",
+			description: "",
+			hasSolved: false,
+			attachments: [],
+			endpoints: [],
+			isNeedInit: false,
+			isNeedCheck: false,
+			score: "100",
+		}),
+		listAttachments: async () => [{ name: "handout.zip", size: 3, updatedAt: 1 }],
+		downloadAttachments: async () => [{ name: "handout.zip", size: 3, updatedAt: 1 }],
+		attachmentPath: attachmentPath ?? (async () => undefined),
+	};
 }
 
 describe("F6 web control plane", () => {
@@ -354,15 +395,8 @@ describe("F6 web control plane", () => {
 	it("routes per-exercise platform lifecycle controls", async () => {
 		const controlExercise = vi.fn(async () => ({ ok: true }));
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
-		controlPlane.registerPlatform({
-			view: () => ({ version: 1, serverHost: "https://ctf.example", running: true, notices: [], exercises: {} }),
-			start: async () => ({ ok: true }),
-			stop: async () => ({ ok: true }),
-			sync: async () => ({ ok: true }),
-			controlExercise,
-			submitReviewed: async () => ({ ok: true }),
-		});
-		for (const action of ["start", "pause", "resume", "close"] as const) {
+		controlPlane.registerPlatform(platformStub({ controlExercise }));
+		for (const action of ["start", "pause", "resume", "close", "restart"] as const) {
 			const response = await fetch(`${controlPlane.url}/api/platform/exercises/7/${action}`, {
 				method: "POST",
 			});
@@ -373,7 +407,49 @@ describe("F6 web control plane", () => {
 			[7, "pause"],
 			[7, "resume"],
 			[7, "close"],
+			[7, "restart"],
 		]);
+	});
+
+	it("serves the 混合赛题 console reads (match-info / overview / notice + exercise detail)", async () => {
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		controlPlane.registerPlatform(platformStub({}));
+		const matchInfo = await fetch(`${controlPlane.url}/api/platform/match-info`);
+		expect(matchInfo.status).toBe(200);
+		expect(await matchInfo.json()).toEqual({ note: "注意", rule: "规则" });
+		const overview = await fetch(`${controlPlane.url}/api/platform/overview`);
+		expect(overview.status).toBe(200);
+		expect(await overview.json()).toEqual({ stagePoint: 88.5, stageRank: 7 });
+		const notice = await fetch(`${controlPlane.url}/api/platform/notices/501`);
+		expect(notice.status).toBe(200);
+		expect(await notice.json()).toMatchObject({ id: 501, title: "公告", files: [{ name: "notice.pdf" }] });
+		const detail = await fetch(`${controlPlane.url}/api/platform/exercises/7`);
+		expect(detail.status).toBe(200);
+		expect(await detail.json()).toMatchObject({ id: 7, name: "ex", score: "100" });
+	});
+
+	it("serves cached exercise attachments and re-downloads them", async () => {
+		const cached = join(worktree, "handout.zip");
+		await writeFile(cached, "zip");
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		controlPlane.registerPlatform(
+			platformStub({
+				attachmentPath: async (_exerciseId, name) => (name === "handout.zip" ? cached : undefined),
+			}),
+		);
+		const download = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments`, { method: "POST" });
+		expect(download.status).toBe(200);
+		expect(await download.json()).toEqual({ files: [{ name: "handout.zip", size: 3, updatedAt: 1 }] });
+		const list = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments`);
+		expect(list.status).toBe(200);
+		const file = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments/handout.zip`);
+		expect(file.status).toBe(200);
+		expect(file.headers.get("content-disposition")).toContain("handout.zip");
+		expect(await file.text()).toBe("zip");
+		const missing = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments/missing.bin`);
+		expect(missing.status).toBe(404);
+		const traversal = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments/..%2Fsecret`);
+		expect(traversal.status).toBe(404);
 	});
 
 	it("rejects non-localhost binding without explicit remote mode and token", async () => {

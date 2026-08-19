@@ -43,6 +43,21 @@ export const ObservationInputSchema = Type.Object({
 	target: Type.Optional(Type.String()),
 });
 
+/**
+ * Fact evidence entry (loose on input, strict on storage): either a record ID
+ * already on this tree ("t4/r5" style, visible in the projection), or an
+ * inline {quote} carrying a verbatim tool-output excerpt — the engine files
+ * each quote as an observation record on the author's tree and cites that
+ * fresh record, so stored facts always reference real records.
+ */
+export const EvidenceRefSchema = Type.Union([
+	Type.String({ description: "Record ID already on this tree, e.g. t4/r5 (see the projection)" }),
+	Type.Object({
+		quote: Type.String({ description: "Verbatim excerpt of the raw tool output that proves the fact" }),
+		target: Type.Optional(Type.String({ description: "Optional host:port/URL the quote came from" })),
+	}),
+]);
+
 export const ClaimInputSchema = Type.Object({
 	statement: Type.String(),
 	status: Type.Union([
@@ -99,7 +114,7 @@ export const SubmitTurnResultSchema = Type.Object({
 				{
 					factType: Type.String(),
 					subject: Type.String(),
-					evidence: Type.Array(Type.String()),
+					evidence: Type.Array(EvidenceRefSchema),
 					asset: Type.Optional(Type.String()),
 					address: Type.Optional(Type.String()),
 					assetType: Type.Optional(Type.String()),
@@ -377,8 +392,48 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 					return;
 				}
 				const fact = entry as Record<string, unknown>;
-				if (!stringArray(fact.evidence) || fact.evidence.length === 0) {
-					rejected.push({ collection: "facts", index, reason: "fact requires evidence record IDs" });
+				if (!Array.isArray(fact.evidence) || fact.evidence.length === 0) {
+					rejected.push({
+						collection: "facts",
+						index,
+						reason: "fact requires evidence (record IDs or {quote} entries)",
+					});
+					return;
+				}
+				// Loose on input: resolve each entry to a record ID. Strings pass
+				// through (merge.ts checks they exist on the tree); {quote} entries
+				// are filed as observation records right here — the fact then cites
+				// the fresh record, so stored evidence is always a real record.
+				const refs: string[] = [];
+				let badEvidence: string | undefined;
+				for (const item of fact.evidence) {
+					if (typeof item === "string") {
+						if (!nonEmpty(item)) {
+							badEvidence = "evidence record IDs must be non-empty strings";
+							break;
+						}
+						refs.push(item);
+						continue;
+					}
+					if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+						const quote = (item as Record<string, unknown>).quote;
+						const quoteTarget = (item as Record<string, unknown>).target;
+						if (!nonEmpty(quote)) {
+							badEvidence = 'quote evidence needs a non-empty "quote" string (verbatim tool output)';
+							break;
+						}
+						const payload: Record<string, unknown> = { summary: quote, source: "tool" };
+						if (nonEmpty(quoteTarget)) payload.target = quoteTarget;
+						const observation = makeRecord("observation", payload);
+						records.push(observation);
+						refs.push(observation.id);
+						continue;
+					}
+					badEvidence = "evidence entries must be record IDs (strings) or {quote} objects";
+					break;
+				}
+				if (badEvidence !== undefined) {
+					rejected.push({ collection: "facts", index, reason: badEvidence });
 					return;
 				}
 				const allowed = new Set<string>(["evidence", ...SHARED_FACT_PAYLOAD_FIELDS]);
@@ -395,7 +450,7 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 				for (const key of SHARED_FACT_PAYLOAD_FIELDS) {
 					if (fact[key] !== undefined) payload[key] = fact[key];
 				}
-				records.push(makeRecord("fact", payload, fact.evidence));
+				records.push(makeRecord("fact", payload, refs));
 			});
 		}
 	}

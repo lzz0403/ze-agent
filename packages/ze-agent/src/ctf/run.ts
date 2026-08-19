@@ -34,6 +34,7 @@ import { Engine, type EngineResult } from "./engine.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { MainAgent } from "./main-agent.ts";
 import {
+	type AgentHarness,
 	type Api,
 	anthropicMessagesApi,
 	createModels,
@@ -47,8 +48,10 @@ import {
 } from "./pi.ts";
 import { renderProgress } from "./progress.ts";
 import { runTerminalPhase } from "./terminal.ts";
+import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import type { Budgets, FlagSlot, PendingFlag, RejectedFlag } from "./tree/types.ts";
 import { isWebSocketTarget, scopeViaTunnel, startWsrxTunnel, type TunnelHandle } from "./tunnel.ts";
+import type { LiveAgentRef } from "./web/live.ts";
 import type { WebControlPlane } from "./web/server.ts";
 
 // ---------------------------------------------------------------------------
@@ -159,8 +162,37 @@ export function renderFlagQueue(queue: {
 	trees?: readonly string[];
 }): string {
 	const multiSlot = queue.flagCount > 1;
+	const auto = queue.flagCount === 0; // F25: open-ended free-form slots
 	const lines: string[] = [];
-	if (multiSlot) {
+	if (auto) {
+		// F25: auto mode never self-terminates — the operator ends the run.
+		lines.push("flag slots by tree (auto — open-ended; confirmations never end the run, end it with quit):");
+		const byTree = new Map<string, Map<string, FlagSlot>>();
+		for (const entry of queue.slots) {
+			const slots = byTree.get(entry.tree) ?? new Map<string, FlagSlot>();
+			slots.set(entry.slot, entry);
+			byTree.set(entry.tree, slots);
+		}
+		const trees = [
+			...new Set([
+				...(queue.trees ?? []),
+				...queue.slots.map((entry) => entry.tree),
+				...queue.pending.map((entry) => entry.tree),
+			]),
+		];
+		for (const tree of trees) {
+			const filled = byTree.get(tree);
+			if (filled === undefined || filled.size === 0) {
+				lines.push(`  ${tree}: (none confirmed yet)`);
+				continue;
+			}
+			const parts = [...filled.entries()].map(([slot, entry]) => {
+				const context = flagContext(entry);
+				return `${slot}: confirmed — ${entry.flag.slice(0, 40)}${context !== "" ? ` (${context})` : ""}`;
+			});
+			lines.push(`  ${tree}: ${parts.join("; ")}`);
+		}
+	} else if (multiSlot) {
 		// F14: slots live in a PER-TREE namespace — group occupancy by tree;
 		// trees with nothing confirmed yet still show their open slots.
 		lines.push("flag slots by tree (the run ends when every tree's slots are confirmed):");
@@ -322,9 +354,11 @@ export class InteractiveConsole {
 						const queue = this.engine.flagQueue();
 						const filled = queue.slots.length;
 						this.print(
-							queue.flagCount > 1 && filled < queue.flagCount
-								? `slot confirmed — ${filled}/${queue.flagCount} flag slots filled; the run continues.`
-								: `flag confirmed — the run halts and enters the terminal phase.`,
+							queue.flagCount === 0
+								? `slot confirmed — ${filled} slot(s) confirmed; auto mode: the run continues until you end it (quit).`
+								: queue.flagCount > 1 && filled < queue.flagCount
+									? `slot confirmed — ${filled}/${queue.flagCount} flag slots filled; the run continues.`
+									: `flag confirmed — the run halts and enters the terminal phase.`,
 						);
 					} else {
 						this.print(`candidate rejected — the author resumes with your reason.`);
@@ -569,6 +603,22 @@ export interface ExecuteRunOptions {
 	readonly handleSigint?: boolean;
 	/** External abort signal (the supervisor's per-run AbortController, §13.9). */
 	readonly signal?: AbortSignal;
+	/**
+	 * Tool-worker layer (docker-worker-plan): when set, run bash goes through
+	 * the resolved worker (docker container when enabled) instead of the host.
+	 */
+	readonly workers?: ToolWorkerManager;
+	/** Live agent stream taps (the web 实况 view); both are observer-only. */
+	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
+	readonly onAgentHarnessClosed?: (agentID: string) => void;
+	/**
+	 * F23: the execution workspace — chat-launched runs inherit the session's
+	 * bound workspace so the tools' cwd and the docker worker's /workspace
+	 * mount are the selected folder (old runs under the supervisor worktree
+	 * stay out of reach). Defaults to run.worktree. The run directory and the
+	 * run registry stay under the supervisor worktree unchanged.
+	 */
+	readonly execWorktree?: string;
 }
 
 function normalizeLiveModels(live: ExecuteRunOptions["live"]): LiveRoleModels | undefined {
@@ -644,23 +694,32 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	}
 
 	const store = BlackboardStore.open(run.runDir);
+	// F23: chat-launched runs execute in the chat session's bound workspace;
+	// wizard/CLI runs keep the supervisor worktree.
+	const execWorktree = options.execWorktree ?? run.worktree;
 	const runner = new AgentRunner({
-		worktree: run.worktree,
+		worktree: execWorktree,
 		runDir: run.runDir,
 		scope: effectiveScope,
 		skills,
 		models: live.models,
 		model: live.treeModel,
 		budgets,
+		...(options.workers !== undefined ? { workers: options.workers } : {}),
+		...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
+		...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
 	});
 	const mainAgent = new MainAgent({
-		worktree: run.worktree,
+		worktree: execWorktree,
 		runDir: run.runDir,
 		scope: effectiveScope,
 		skills,
 		models: live.models,
 		model: live.mainModel,
 		budgets,
+		...(options.workers !== undefined ? { workers: options.workers } : {}),
+		...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
+		...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
 	});
 	let engine: Engine;
 	engine = await Engine.open({
@@ -694,7 +753,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		await engine.enterTerminalPhase(result.end ?? "forest execution ended");
 		print("terminal phase: verifying evidence and writing the final report…");
 		const terminal = await runTerminalPhase({
-			worktree: run.worktree,
+			worktree: execWorktree,
 			runDir: run.runDir,
 			scope: effectiveScope,
 			skills,
@@ -702,6 +761,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			model: live.verifyModel,
 			budgets,
 			forest: engine.state,
+			...(options.workers !== undefined ? { workers: options.workers } : {}),
 		});
 		print(`terminal verdict: ${terminal.verification.verdict}; writeup: ${terminal.writeupPath}`);
 		await engine.completeCampaign(result.end === "aborted");

@@ -84,7 +84,7 @@ export async function mount(el) {
 					h("h2", {}, "运行控制台"),
 					h("p", { class: "subtitle" }, "查看历史运行，或进入当前森林进行实时控制。"),
 				),
-				h("div", { class: "actions" }, h("a", { class: "btn primary", href: "#/launch" }, "+ 新建运行")),
+				h("div", { class: "actions" }, h("a", { class: "btn primary", href: "#/chat" }, "+ 新建运行")),
 			),
 			banner,
 			h("div", { class: "toolbar" }, search, slots),

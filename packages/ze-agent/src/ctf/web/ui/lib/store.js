@@ -7,6 +7,7 @@ const state = {
 	runs: [], // RunSummary[] from /api/runs
 	intake: null, // IntakeView | null
 	settings: null, // settings GET payload | null
+	chatSessions: [], // ChatSessionSummary[] from /api/chat/sessions (sidebar history)
 	loading: false,
 };
 

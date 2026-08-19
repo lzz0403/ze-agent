@@ -387,32 +387,25 @@ describe("MainAgent harness (§14.12 mechanics, §13.10.5 phases)", () => {
 		await mainAgent.shutdown();
 	});
 
-	it("the Scout wall clock bounds a still-running tool, then the Router completes", async () => {
-		// `sleep` works in Git Bash and PowerShell alike (same pattern as the
-		// engine concurrency tests). The 5s sleep carries no timeout of its
-		// own, so only the Scout bounds (bash clamp to the remaining wall time
-		// + the abort backstop) can end it: without them this pass takes ≥5s.
+	it("the Scout pass has no wall-clock cutoff: a slow command finishes, then the Scout submits", async () => {
+		// `sleep` works in Git Bash and PowerShell alike. mainReconTimeoutSec is
+		// deprecated and ignored: with the old wall clock this 2s sleep would
+		// have been aborted at 1s; now the pass waits for the tool and ends
+		// only when the Scout submits (or the tool-call cap trips).
 		const sleepOnce: ScriptStep = () =>
-			fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 5" }, { id: "sleep-1" }), {
+			fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 2" }, { id: "sleep-1" }), {
 				stopReason: "toolUse",
 			});
-		// Works under either abort semantic: if the aborted turn's loop
-		// continues, the scripted model answers prose (ending the Scout clean);
-		// if the turn ended at the abort, this is already the Router call.
-		const proseOrSubmit: ScriptStep = (ctx) =>
-			toolNames(ctx).includes("bash") ? prose()(ctx) : submit(VALID_SEEDS, "submit_seeds")(ctx);
 		const { mainAgent, calls } = makeMainAgent(
-			{ main: [sleepOnce, proseOrSubmit, submit(VALID_SEEDS, "submit_seeds")] },
-			{ mainReconTimeoutSec: 1 }, // 1s Scout wall clock; the sleep can never finish
+			{ main: [sleepOnce, submit(VALID_SEEDS, "submit_seeds")] },
+			{ mainReconTimeoutSec: 1 }, // ignored — no wall clock anymore
 		);
 		const startedAt = performance.now();
 		const result = await mainAgent.generateSeeds();
 		const elapsedMs = performance.now() - startedAt;
 		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
-		expect(elapsedMs).toBeLessThan(4000); // an unbounded sleep would take ≥5s
-		const mainCalls = calls.get("main")!;
-		expect(toolNames(mainCalls[0])).toEqual(SCOUT_TOOL_NAMES);
-		expect(toolNames(mainCalls[mainCalls.length - 1])).toEqual(["submit_seeds"]);
+		expect(elapsedMs).toBeGreaterThanOrEqual(1900); // the sleep actually finished
+		expect(calls.get("main")).toHaveLength(2); // Scout bash turn, then the submit turn
 		await mainAgent.shutdown();
 	});
 

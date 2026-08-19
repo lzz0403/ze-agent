@@ -56,13 +56,19 @@ export type {
 	AgentToolResult,
 	ContextEvent,
 	ContextResult,
+	// ExecutionEnv/Shell + Result plumbing — the tool-worker layer (ctf/tool-worker/)
+	// wraps NodeExecutionEnv and needs these exact shapes to stay drop-in.
+	ExecutionEnv,
+	FileError,
 	InMemorySessionCreateOptions,
 	JsonlSessionStoreFileSystem,
 	JsonlSessionStoreOptions,
 	// turn mechanics
 	QueueMode,
+	Result,
 	Session,
 	SessionStore,
+	ShellExecOptions,
 	Skill,
 	SkillDiagnostic,
 	ThinkingLevel,
@@ -85,7 +91,12 @@ export {
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	// ExecutionError + ok/err — the Result constructors the tool-worker layer
+	// returns from its Shell.exec adaptation.
+	err,
+	ExecutionError,
 	loadSourcedSkills,
+	ok,
 } from "@earendil-works/pi-agent-core";
 // Node execution environment — implements both ExecutionEnv (tool cwd/env)
 // and FileSystem (jsonl session store backend). Published on the ./node

@@ -17,7 +17,11 @@
  *     "token": "…",                         // direct token (prefer "credentials")
  *     "credentials": "<path-to-json>",      // credentials file with access_token
  *     "webPort": 4317,
- *     "maxConcurrentRuns": 2                // supervisor run cap (§13.9, F7)
+ *     "maxConcurrentRuns": 2,               // supervisor run cap (§13.9, F7)
+ *     "toolWorker": { "mode": "auto", "image": "ze-agent-attack:latest" }
+ *                                         // tool worker: "auto" (docker when
+ *                                         // available, else local), "local",
+ *                                         // or "docker" (docker-worker-plan §3.2)
  *   }
  *
  * Model/API precedence (§14.18): CLI `--model` > config > ZE_* env > built-in
@@ -50,6 +54,15 @@ export interface ZeAgentConfig {
 	readonly maxConcurrentRuns?: number;
 	readonly platform?: PlatformSettings;
 	readonly platformModel?: PlatformModelSettings;
+	readonly toolWorker?: ToolWorkerSettings;
+}
+
+/** Tool-worker settings (docker-worker-plan §3.2): bash execution surface. */
+export interface ToolWorkerSettings {
+	/** "auto": docker when the daemon+image are reachable, else local. */
+	readonly mode?: "auto" | "local" | "docker";
+	/** Worker image; defaults to ze-agent-attack:latest. */
+	readonly image?: string;
 }
 
 export interface PlatformSettings {
@@ -128,6 +141,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		maxConcurrentRuns?: number;
 		platform?: PlatformSettings;
 		platformModel?: PlatformModelSettings;
+		toolWorker?: ToolWorkerSettings;
 	} = {};
 
 	if (doc.mode !== undefined && doc.mode !== "normal" && doc.mode !== "platform")
@@ -219,6 +233,29 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			problems.push(`${origin}: "maxConcurrentRuns" must be a positive integer`);
 		} else {
 			config.maxConcurrentRuns = doc.maxConcurrentRuns;
+		}
+	}
+	if (doc.toolWorker !== undefined) {
+		if (typeof doc.toolWorker !== "object" || doc.toolWorker === null || Array.isArray(doc.toolWorker)) {
+			problems.push(`${origin}: "toolWorker" must be an object ({ mode?, image? })`);
+		} else {
+			const toolWorker = doc.toolWorker as Record<string, unknown>;
+			const parsed: { mode?: "auto" | "local" | "docker"; image?: string } = {};
+			if (toolWorker.mode !== undefined) {
+				if (toolWorker.mode !== "auto" && toolWorker.mode !== "local" && toolWorker.mode !== "docker") {
+					problems.push(`${origin}: "toolWorker.mode" must be "auto", "local", or "docker"`);
+				} else {
+					parsed.mode = toolWorker.mode;
+				}
+			}
+			if (toolWorker.image !== undefined) {
+				if (typeof toolWorker.image !== "string" || toolWorker.image.trim() === "") {
+					problems.push(`${origin}: "toolWorker.image" must be a non-empty string`);
+				} else {
+					parsed.image = toolWorker.image.trim();
+				}
+			}
+			if (parsed.mode !== undefined || parsed.image !== undefined) config.toolWorker = parsed;
 		}
 	}
 	if (doc.platform !== undefined) {

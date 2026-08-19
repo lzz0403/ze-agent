@@ -80,6 +80,26 @@ describe("global structured facts and asset graph", () => {
 		expect(projection.observations).toHaveLength(0);
 	});
 
+	it("resolves fact evidence against records filed earlier in the same batch", () => {
+		const base = makeTree();
+		const observation = makeObservation("t1/r10", "t1/a1", ["t1/a0", "t1/a1"], "500 on every route");
+		const record = fact("t1/r11", {
+			factType: "finding",
+			subject: "finding:uniform-500",
+			asset: "asset:target",
+			title: "uniform 500",
+			category: "uniform-error",
+			status: "confirmed",
+		});
+		// without the overlay the in-batch citation is rejected…
+		expect(validateRecord(base, record)).toContain("not on this tree");
+		// …but mergeRecords threads accepted records through, so one batch lands both
+		const merged = mergeRecords(base, [observation, record]);
+		expect(merged.records["t1/r10"]).toBeDefined();
+		expect(merged.records["t1/r11"]).toBeDefined();
+		expect(merged.records["t1/r11"].refs).toEqual(["t1/r10"]);
+	});
+
 	it("projects assets, services, findings, access, and routes into a graph", () => {
 		const facts = [
 			{

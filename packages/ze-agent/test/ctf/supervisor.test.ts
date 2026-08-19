@@ -619,3 +619,170 @@ describe("skills API (§13.9, §13.7)", () => {
 		expect(await api.body("nope")).toBeUndefined();
 	});
 });
+
+describe("target derivation (F21)", () => {
+	it("derives an empty wizard target from the description URL", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				category: "web",
+				description: "Attack http://challenge.imxbt.cn:31482/ and grab the flag",
+			});
+			expect(response.status).toBe(201);
+			const { runID } = (await response.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { scope: { target?: string } }> }).runs;
+			expect(runs.get(runID)?.scope.target).toBe("http://challenge.imxbt.cn:31482/");
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	it("an explicit target always wins over the description", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				category: "web",
+				description: "Attack http://challenge.imxbt.cn:31482/ and grab the flag",
+				target: "https://explicit.htb",
+			});
+			expect(response.status).toBe(201);
+			const { runID } = (await response.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { scope: { target?: string } }> }).runs;
+			expect(runs.get(runID)?.scope.target).toBe("https://explicit.htb");
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	it("stays description-driven when nothing target-shaped appears", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				category: "re",
+				description: "Reverse the attached ./chall binary",
+			});
+			expect(response.status).toBe(201);
+			const { runID } = (await response.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { scope: { target?: string } }> }).runs;
+			expect(runs.get(runID)?.scope.target).toBeUndefined();
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+});
+
+describe("chat-launched runs (F23)", () => {
+	it("validates the optional workdir field", () => {
+		const ok = validateWizardPayload({ category: "re", description: "Reverse ./chall", workdir: " C:/ws " });
+		expect(ok.problems).toEqual([]);
+		expect(ok.spec?.workdir).toBe("C:/ws");
+
+		for (const value of ["  ", 42]) {
+			const bad = validateWizardPayload({ category: "re", description: "x", workdir: value });
+			expect(bad.spec).toBeUndefined();
+			expect(bad.problems.join("\n")).toMatch(/"workdir" must be a non-empty string/);
+		}
+	});
+
+	it("refuses a launch whose workdir is not an existing directory", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				target: "https://target.htb",
+				workdir: join(worktree, "no-such-dir"),
+			});
+			expect(response.status).toBe(409);
+			const body = (await response.json()) as { problems: string[] };
+			expect(body.problems.join("\n")).toMatch(/"workdir" must be an existing directory/);
+			expect(manager.activeCount).toBe(0);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	/** A run that finishes on its own: the only seed exhausts, deterministic finish. */
+	function finishingScripts(): Record<string, ScriptStep[]> {
+		return {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [exhausted],
+		};
+	}
+
+	function fakeWorkerManager(disposeFor: (workdir: string) => Promise<void>) {
+		// The run path only touches forWorkdir (per-agent bash) and disposeFor.
+		return { forWorkdir: async () => undefined, disposeFor } as never;
+	}
+
+	it("executes in the session workdir and stops its workspace worker when the run ends", async () => {
+		const sessionWs = await mkdtemp(join(tmpdir(), "ze-f23-ws-"));
+		const { models, model } = createScriptedModels(finishingScripts());
+		const disposeFor = vi.fn(async (_workdir: string) => {});
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			live: { models, model },
+			workers: fakeWorkerManager(disposeFor),
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const launched = await post(plane, "/api/runs", {
+				target: "https://target.htb",
+				workdir: sessionWs,
+			});
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { workdir?: string; task: Promise<void> }> }).runs;
+			expect(runs.get(runID)?.workdir).toBe(sessionWs);
+			await runs.get(runID)!.task;
+			expect(disposeFor).toHaveBeenCalledTimes(1);
+			expect(disposeFor).toHaveBeenCalledWith(sessionWs);
+			const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as {
+				active: boolean;
+				result?: { end?: string };
+			};
+			expect(view.active).toBe(false);
+			expect(view.result?.end).toBe("finished");
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+			await rm(sessionWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		}
+	}, 90_000);
+
+	it("leaves workspace workers alone when a wizard run has no workdir", async () => {
+		const { models, model } = createScriptedModels(finishingScripts());
+		const disposeFor = vi.fn(async (_workdir: string) => {});
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			live: { models, model },
+			workers: fakeWorkerManager(disposeFor),
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { workdir?: string; task: Promise<void> }> }).runs;
+			expect(runs.get(runID)?.workdir).toBeUndefined();
+			await runs.get(runID)!.task;
+			expect(disposeFor).not.toHaveBeenCalled();
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 90_000);
+});

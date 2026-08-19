@@ -59,4 +59,55 @@ describe("platform client", () => {
 		await expect(client.submitFlag(7, "flag{answer}")).resolves.toEqual({ accepted: true });
 		expect(fetch).toHaveBeenCalledTimes(2);
 	});
+
+	it("covers the console extras: match-info, overview, notice detail, recover env", async () => {
+		const calls: { url: string; method?: string }[] = [];
+		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(
+			async (input, init) => {
+				const url = String(input);
+				calls.push({ url, ...(init?.method !== undefined ? { method: init.method } : {}) });
+				if (url.endsWith("/match/notice/match-info")) return response({ note: "注意", rule: "规则" });
+				if (url.endsWith("/answer-panel/overview")) return response({ stagePoint: 88.5, stageRank: 7 });
+				if (url.includes("/match/notice/detail?id=501"))
+					return response({
+						id: 501,
+						title: "公告标题",
+						content: "公告内容",
+						isFile: true,
+						file: { files: [{ name: "notice.pdf", url: "https://ctf.example/notice.pdf", ext: "pdf" }] },
+						createdTime: 1780000000000,
+						url: "https://ctf.example/notice.pdf",
+					});
+				if (url.endsWith("/ctf/recover-exercise-env")) return response({});
+				if (url.includes("/ctf/exercise?"))
+					return response({
+						id: 7,
+						name: "demo",
+						description: "d",
+						hasSolved: false,
+						attachment: null,
+						endpoints: [],
+						isNeedInit: false,
+						isNeedCheck: false,
+						score: "100",
+						difficulty: "EASY",
+					});
+				throw new Error(`unexpected request ${url}`);
+			},
+		);
+		const client = new PlatformClient(config, fetch);
+		await expect(client.matchInfo()).resolves.toEqual({ note: "注意", rule: "规则" });
+		await expect(client.overview()).resolves.toEqual({ stagePoint: 88.5, stageRank: 7 });
+		await expect(client.noticeDetail(501)).resolves.toEqual({
+			id: 501,
+			title: "公告标题",
+			content: "公告内容",
+			files: [{ name: "notice.pdf", url: "https://ctf.example/notice.pdf", extension: "pdf" }],
+			createdTime: 1780000000000,
+			url: "https://ctf.example/notice.pdf",
+		});
+		await expect(client.recoverEnvironment(7)).resolves.toBeUndefined();
+		await expect(client.exercise(7)).resolves.toMatchObject({ id: 7, score: "100", difficulty: "EASY" });
+		expect(calls.find((call) => call.url.endsWith("/ctf/recover-exercise-env"))?.method).toBe("POST");
+	});
 });

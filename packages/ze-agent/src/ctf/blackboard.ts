@@ -221,6 +221,7 @@ export class BlackboardStore {
 		runID: string,
 		budgets: Budgets = DEFAULT_BUDGETS,
 		startedAt: number = Date.now(),
+		flagCount?: number,
 	): Promise<BlackboardStore> {
 		assertValidRunID(runID);
 		const ctfRoot = resolve(worktree, RUN_DIR_NAME);
@@ -237,6 +238,7 @@ export class BlackboardStore {
 			trees: {},
 			budgets,
 			startedAt,
+			...(flagCount !== undefined ? { flagCount } : {}),
 			campaign: { phase: "seeding", changedAt: startedAt },
 		};
 		await store.saveForest(forest);

@@ -6,7 +6,10 @@ import type {
 	PlatformEndpoint,
 	PlatformExerciseDetail,
 	PlatformExerciseSummary,
+	PlatformMatchInfo,
 	PlatformNotice,
+	PlatformNoticeDetail,
+	PlatformOverview,
 } from "./types.ts";
 
 type FetchFunction = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -198,11 +201,45 @@ export class PlatformClient {
 			endpoints: Array.isArray(doc.endpoints) ? doc.endpoints.map(parseEndpoint) : [],
 			isNeedInit: booleanValue(doc.isNeedInit),
 			isNeedCheck: booleanValue(doc.isNeedCheck),
+			...(typeof doc.score === "string" || typeof doc.score === "number" ? { score: String(doc.score) } : {}),
+			...(typeof doc.difficulty === "string" ? { difficulty: doc.difficulty } : {}),
 		};
 	}
 
 	async buildEnvironment(exerciseId: number): Promise<void> {
 		await this.request("/ctf/build-exercise-env", { method: "POST", body: JSON.stringify({ exerciseId }) });
+	}
+
+	async recoverEnvironment(exerciseId: number): Promise<void> {
+		await this.request("/ctf/recover-exercise-env", { method: "POST", body: JSON.stringify({ exerciseId }) });
+	}
+
+	async matchInfo(): Promise<PlatformMatchInfo> {
+		const doc = object(await this.request("/match/notice/match-info"), "match info");
+		return {
+			note: typeof doc.note === "string" ? doc.note : "",
+			rule: typeof doc.rule === "string" ? doc.rule : "",
+		};
+	}
+
+	async overview(): Promise<PlatformOverview> {
+		const doc = object(await this.request("/answer-panel/overview"), "answer panel overview");
+		return {
+			stagePoint: numberValue(doc.stagePoint, "overview.stagePoint"),
+			stageRank: numberValue(doc.stageRank, "overview.stageRank"),
+		};
+	}
+
+	async noticeDetail(id: number): Promise<PlatformNoticeDetail> {
+		const doc = object(await this.request(`/match/notice/detail?id=${encodeURIComponent(id)}`), "notice detail");
+		return {
+			id: numberValue(doc.id, "notice.id"),
+			title: stringValue(doc.title, "notice.title"),
+			content: typeof doc.content === "string" ? doc.content : "",
+			files: parseAttachments(doc.file),
+			...(typeof doc.url === "string" ? { url: doc.url } : {}),
+			...(typeof doc.createdTime === "number" ? { createdTime: doc.createdTime } : {}),
+		};
 	}
 
 	async notices(): Promise<PlatformNotice[]> {

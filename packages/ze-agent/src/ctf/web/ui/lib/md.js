@@ -21,7 +21,7 @@ function inline(text) {
 	return out;
 }
 
-export function renderMarkdown(source) {
+export function renderMarkdown(source, options = {}) {
 	const lines = String(source ?? "").replace(/\r\n?/g, "\n").split("\n");
 	const html = [];
 	let i = 0;
@@ -51,11 +51,22 @@ export function renderMarkdown(source) {
 		// fenced code block
 		if (/^\s*```/.test(line)) {
 			closeAll();
+			const lang = (/^\s*```([^\s`]*)/.exec(line)?.[1] ?? "").trim();
 			const buf = [];
 			i++;
 			while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
 			i++; // closing fence
-			html.push(`<pre class="md-code"><code>${esc(buf.join("\n"))}</code></pre>`);
+			const code = esc(buf.join("\n"));
+			if (options.codeHeader) {
+				// The chat page's dsh-style code card: sticky banner with the
+				// language tag and a copy button (click is delegated in chat.js).
+				html.push(
+					`<div class="md-codeblock"><div class="md-codehead"><span class="md-codelang">${esc(lang) || "code"}</span>` +
+						`<button type="button" class="md-copy">复制</button></div><pre class="md-code"><code>${code}</code></pre></div>`,
+				);
+			} else {
+				html.push(`<pre class="md-code"><code>${code}</code></pre>`);
+			}
 			continue;
 		}
 

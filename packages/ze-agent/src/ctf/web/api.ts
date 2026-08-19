@@ -8,9 +8,12 @@ import type { ConfirmedScope } from "../intake.ts";
 import type { PlatformCampaignApi } from "../platform/campaign.ts";
 import type { PlatformSkillGenerator } from "../platform/generator.ts";
 import { progressSnapshot } from "../progress.ts";
+import type { ToolWorkerManager } from "../tool-worker/manager.ts";
 import { buildAssetGraph } from "../tree/asset-graph.ts";
 import type { Budgets, FlagSlot, Forest, PendingFlag, RejectedFlag, Tree } from "../tree/types.ts";
+import { type ChatApi, ChatError, type ChatStreamEvent } from "./chat.ts";
 import type { WebEventBus } from "./events.ts";
+import type { LiveHub } from "./live.ts";
 
 export interface IntakeView {
 	readonly runID: string;
@@ -107,6 +110,12 @@ export interface ApiContext {
 	readonly supervisor?: SupervisorApi;
 	readonly settings?: SettingsApi;
 	readonly skills?: SkillsApi;
+	/** Free-chat service (#/chat 对话页): multi-session tool-enabled AgentHarness chats. */
+	readonly chat?: ChatApi;
+	/** Tool-worker manager (docker-worker-plan): status + re-probe for the settings card. */
+	readonly workers?: ToolWorkerManager;
+	/** Live agent stream hub: GET /api/runs/:id/live (the 实况 view). */
+	readonly live?: LiveHub;
 	readonly platformSkillGenerator?: PlatformSkillGenerator;
 	getPlatform(): PlatformCampaignApi | undefined;
 }
@@ -170,6 +179,54 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
 	} catch (cause) {
 		throw new Error(`invalid JSON body: ${(cause as Error).message}`);
 	}
+}
+
+/**
+ * The free-chat SSE response: one `data: {json}` frame per ChatStreamEvent
+ * plus 15s heartbeat comments. sendResponse pipes the body as-is, so no
+ * server.ts dispatch change is needed; a client disconnect cancels the
+ * stream, which stops the harness turn via onCancel.
+ */
+function chatStreamResponse(events: AsyncIterable<ChatStreamEvent>, onCancel: () => void): Response {
+	const encoder = new TextEncoder();
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	const stream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			heartbeat = setInterval(() => {
+				try {
+					controller.enqueue(encoder.encode(": heartbeat\n\n"));
+				} catch {
+					// stream already closed
+				}
+			}, 15_000);
+			try {
+				for await (const event of events) {
+					controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+				}
+			} catch (cause) {
+				const message = cause instanceof Error ? cause.message : String(cause);
+				try {
+					controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", message })}\n\n`));
+				} catch {
+					// stream already closed
+				}
+			} finally {
+				if (heartbeat !== undefined) clearInterval(heartbeat);
+				controller.close();
+			}
+		},
+		cancel() {
+			if (heartbeat !== undefined) clearInterval(heartbeat);
+			onCancel();
+		},
+	});
+	return new Response(stream, {
+		headers: {
+			"content-type": "text/event-stream; charset=utf-8",
+			"cache-control": "no-cache, no-transform",
+			"x-accel-buffering": "no",
+		},
+	});
 }
 
 function safeRunDir(worktree: string, runID: string): string | undefined {
@@ -367,6 +424,72 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const platform = context.getPlatform();
 		return platform === undefined ? error("platform campaign is not configured", 409) : json(platform.view());
 	}
+	// ---- 混合赛题 console reads (api_doc.md: match-info / overview / notices) ----
+	if (request.method === "GET" && url.pathname === "/api/platform/match-info") {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		try {
+			return json(await platform.matchInfo());
+		} catch (cause) {
+			return error((cause as Error).message, 409);
+		}
+	}
+	if (request.method === "GET" && url.pathname === "/api/platform/overview") {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		try {
+			return json(await platform.overview());
+		} catch (cause) {
+			return error((cause as Error).message, 409);
+		}
+	}
+	const noticeDetail = /^\/api\/platform\/notices\/(\d+)$/.exec(url.pathname);
+	if (request.method === "GET" && noticeDetail !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		try {
+			return json(await platform.noticeDetail(Number(noticeDetail[1])));
+		} catch (cause) {
+			return error((cause as Error).message, 409);
+		}
+	}
+	const attachmentFile = /^\/api\/platform\/exercises\/(\d+)\/attachments\/(.+)$/.exec(url.pathname);
+	if (request.method === "GET" && attachmentFile !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		const path = await platform.attachmentPath(Number(attachmentFile[1]), decodeURIComponent(attachmentFile[2]!));
+		if (path === undefined) return error("attachment not found", 404);
+		return new Response(await readFile(path), {
+			headers: {
+				"content-type": "application/octet-stream",
+				"content-disposition": `attachment; filename="${basename(path)}"`,
+			},
+		});
+	}
+	const attachmentList = /^\/api\/platform\/exercises\/(\d+)\/attachments$/.exec(url.pathname);
+	if (attachmentList !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		const exerciseId = Number(attachmentList[1]);
+		try {
+			if (request.method === "GET") return json({ files: await platform.listAttachments(exerciseId) });
+			// POST …/attachments re-downloads the exercise's attachments from the platform.
+			if (request.method === "POST") return json({ files: await platform.downloadAttachments(exerciseId) });
+			return error("not found", 404);
+		} catch (cause) {
+			return error((cause as Error).message, 409);
+		}
+	}
+	const exerciseDetail = /^\/api\/platform\/exercises\/(\d+)$/.exec(url.pathname);
+	if (request.method === "GET" && exerciseDetail !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform campaign is not configured", 409);
+		try {
+			return json(await platform.exerciseDetail(Number(exerciseDetail[1])));
+		} catch (cause) {
+			return error((cause as Error).message, 409);
+		}
+	}
 	if (request.method === "POST" && url.pathname === "/api/platform/skills/generate") {
 		if (context.platformSkillGenerator === undefined) return error("platform model generator is not configured", 409);
 		const body = await request.json();
@@ -390,13 +513,13 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const result = await platform.submitReviewed(exerciseId);
 		return result.ok ? json(result) : error(result.error ?? "reviewed flag submission failed", 409);
 	}
-	const exerciseControl = /^\/api\/platform\/exercises\/(\d+)\/(start|pause|resume|close)$/.exec(url.pathname);
+	const exerciseControl = /^\/api\/platform\/exercises\/(\d+)\/(start|pause|resume|close|restart)$/.exec(url.pathname);
 	if (request.method === "POST" && exerciseControl !== null) {
 		const platform = context.getPlatform();
 		if (platform === undefined) return error("platform campaign is not configured", 409);
 		const result = await platform.controlExercise(
 			Number(exerciseControl[1]),
-			exerciseControl[2] as "start" | "pause" | "resume" | "close",
+			exerciseControl[2] as "start" | "pause" | "resume" | "close" | "restart",
 		);
 		return result.ok ? json(result) : error(result.error ?? "exercise control failed", 409);
 	}
@@ -463,6 +586,152 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const result = await context.skills.install((body as { content: string }).content);
 		return result.ok ? json(result, 201) : error(result.error ?? "skill import failed", 400);
 	}
+
+	// ---- 对话页 (free chat) routes — backed by ChatService (web/chat.ts) ------
+	// Tool-worker status (settings page card): GET reads, POST re-probes docker.
+	if (url.pathname === "/api/worker" && request.method === "GET") {
+		if (context.workers === undefined) return error("tool worker is not configured", 409);
+		return json(await context.workers.status());
+	}
+	if (url.pathname === "/api/worker/reprobe" && request.method === "POST") {
+		if (context.workers === undefined) return error("tool worker is not configured", 409);
+		return json(await context.workers.reprobe());
+	}
+	// The settings card's 启动/关闭/重启: start/stop also persist
+	// toolWorker.mode ("docker"/"local") into ze-agent.json so the switch
+	// survives restarts; restart only cycles the runtime containers.
+	if (url.pathname === "/api/worker/control" && request.method === "POST") {
+		if (context.workers === undefined) return error("tool worker is not configured", 409);
+		const body = await readBody(request).catch(() => ({}) as Record<string, unknown>);
+		const action = typeof body.action === "string" ? body.action : "";
+		if (action !== "start" && action !== "stop" && action !== "restart") {
+			return error('action must be "start", "stop", or "restart"');
+		}
+		const workers = context.workers;
+		const persistMode = async (mode: "docker" | "local"): Promise<Response | undefined> => {
+			if (context.settings === undefined) return undefined;
+			const view = (await context.settings.get()) as { config?: unknown };
+			const doc = { ...((view.config ?? {}) as Record<string, unknown>) };
+			doc.toolWorker = { ...((doc.toolWorker as Record<string, unknown> | undefined) ?? {}), mode };
+			const put = await context.settings.put(doc);
+			return put.ok ? undefined : json({ error: "settings rejected", problems: put.problems }, 400);
+		};
+		if (action === "stop") {
+			const status = await workers.setMode("local");
+			const failed = await persistMode("local");
+			return failed ?? json(status);
+		}
+		if (action === "start") await workers.setMode("docker");
+		else await workers.restart(); // dispose containers + drop the probe cache
+		const probed = await workers.reprobe();
+		if (!probed.enabled || probed.effective !== "docker") {
+			return error(`docker worker 不可用：${probed.detail}`, 409);
+		}
+		if (action === "start") {
+			const failed = await persistMode("docker");
+			if (failed !== undefined) return failed;
+		}
+		try {
+			return json(await workers.warm(context.worktree));
+		} catch (cause) {
+			return error(`worker 容器启动失败：${cause instanceof Error ? cause.message : String(cause)}`, 409);
+		}
+	}
+	if (request.method === "POST" && url.pathname === "/api/chat/browse") {
+		if (context.chat === undefined) return error("chat is not configured", 409);
+		const body = await readBody(request).catch(() => ({}) as Record<string, unknown>);
+		try {
+			return json(await context.chat.browse(typeof body.path === "string" ? body.path : undefined));
+		} catch (cause) {
+			if (cause instanceof ChatError) return error(cause.message, 400);
+			throw cause;
+		}
+	}
+	const chatMatch = /^\/api\/chat\/sessions(?:\/([^/]+))?(?:\/(messages|stop|launches|workdir))?$/.exec(url.pathname);
+	if (chatMatch !== null) {
+		if (context.chat === undefined) return error("chat is not configured", 409);
+		const chatID = chatMatch[1] !== undefined ? decodeURIComponent(chatMatch[1]) : undefined;
+		const action = chatMatch[2];
+		if (chatID === undefined) {
+			if (request.method === "GET") return json({ sessions: await context.chat.list() });
+			if (request.method === "POST") {
+				// Body is optional: { workdir } binds the session's workspace.
+				const body = await readBody(request).catch(() => ({}) as Record<string, unknown>);
+				try {
+					return json(
+						await context.chat.create(typeof body.workdir === "string" ? { workdir: body.workdir } : undefined),
+						201,
+					);
+				} catch (cause) {
+					if (cause instanceof ChatError)
+						return error(cause.message, cause.code === "invalid_workdir" ? 400 : 409);
+					throw cause;
+				}
+			}
+			return error("not found", 404);
+		}
+		if (action === undefined) {
+			if (request.method === "DELETE") {
+				return (await context.chat.remove(chatID))
+					? json({ ok: true })
+					: error(`chat session not found: ${chatID}`, 404);
+			}
+			return error("not found", 404);
+		}
+		if (action === "messages" && request.method === "GET") {
+			const items = await context.chat.history(chatID);
+			return items === undefined ? error(`chat session not found: ${chatID}`, 404) : json({ messages: items });
+		}
+		if (action === "stop" && request.method === "POST") return json({ ok: await context.chat.stop(chatID) });
+		if (action === "launches" && request.method === "POST") {
+			// Persist a solve-run launch so the conversation survives reloads.
+			const body = await readBody(request);
+			if (typeof body.text !== "string" || body.text.trim() === "") return error("text is required");
+			if (typeof body.runID !== "string" || body.runID.trim() === "") return error("runID is required");
+			if (Buffer.byteLength(body.text, "utf8") > 64 * 1024) return error("text exceeds 64 KiB");
+			const recorded = await context.chat.recordLaunch(chatID, {
+				text: body.text,
+				runID: body.runID.trim(),
+				...(typeof body.category === "string" && body.category.trim() !== ""
+					? { category: body.category.trim() }
+					: {}),
+			});
+			return recorded ? json({ ok: true }, 201) : error(`chat session not found: ${chatID}`, 404);
+		}
+		if (action === "workdir" && request.method === "POST") {
+			// Rebind an empty session's workspace; returns the replacement id.
+			const body = await readBody(request);
+			if (typeof body.workdir !== "string" || body.workdir.trim() === "") return error("workdir is required");
+			try {
+				return json(await context.chat.setWorkdir(chatID, body.workdir));
+			} catch (cause) {
+				if (cause instanceof ChatError) {
+					return error(
+						cause.message,
+						cause.code === "not_found" ? 404 : cause.code === "invalid_workdir" ? 400 : 409,
+					);
+				}
+				throw cause;
+			}
+		}
+		if (action === "messages" && request.method === "POST") {
+			const body = await readBody(request);
+			if (typeof body.text !== "string" || body.text.trim() === "") return error("text is required");
+			if (Buffer.byteLength(body.text, "utf8") > 64 * 1024) return error("text exceeds 64 KiB");
+			let events: AsyncIterable<ChatStreamEvent>;
+			try {
+				events = await context.chat.prompt(chatID, body.text);
+			} catch (cause) {
+				if (cause instanceof ChatError) {
+					return error(cause.message, cause.code === "not_found" ? 404 : 409);
+				}
+				throw cause;
+			}
+			return chatStreamResponse(events, () => void context.chat?.stop(chatID));
+		}
+		return error("not found", 404);
+	}
+
 	if (request.method === "POST" && url.pathname === "/api/runs") {
 		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
 		const outcome = await context.supervisor.launch(await readBody(request));
@@ -499,16 +768,17 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const controls = context.getRun(runID);
 
 	if (request.method === "GET" && rest.length === 1 && rest[0] === "forest")
-		return json(forestView(forest, controls?.scope.flagCount ?? 1));
+		return json(forestView(forest, forest.flagCount ?? controls?.scope.flagCount ?? 1));
 	// §14.9/F12: the operator flag queue — readable for active and ended runs.
 	// F13: flagCount comes from the run's scope (default 1); slots are the
-	// operator-confirmed flag slots so far.
+	// operator-confirmed flag slots so far. F25: the forest carries the
+	// launched slot mode so ended runs still report it (0 = auto).
 	if (request.method === "GET" && rest.length === 1 && rest[0] === "flags") {
 		return json({
 			...(forest.flag !== undefined ? { flag: forest.flag } : {}),
 			pending: forest.pendingFlags ?? [],
 			rejected: forest.rejectedFlags ?? [],
-			flagCount: controls?.scope.flagCount ?? 1,
+			flagCount: forest.flagCount ?? controls?.scope.flagCount ?? 1,
 			slots: forest.flagSlots ?? [],
 			// F14: tree roots — the console groups slot occupancy per tree.
 			trees: Object.keys(forest.trees),

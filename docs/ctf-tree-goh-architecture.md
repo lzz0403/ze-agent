@@ -1409,6 +1409,31 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
    slot at confirm time (`confirmFlag` unchanged: argument ?? declared
    slot; an occupied target errors with the tree's open slots named); only
    an illegal slot name still fails the gate.
+   F20 closes the "spotted but never submitted" gap: the engine scans every
+   newly merged claim/observation/tool-evidence record for flag-shaped
+   strings (`tree/flag-sighting.ts`). The matcher is never a hardcoded
+   prefix — the §6.1 scope template wins when set, otherwise the generic
+   `WORD{...}` brace shape — and placeholder vocabulary is filtered by the
+   same `isLocalPlaceholderFlag` the gate uses. A sighting is MARKED when
+   the template matched, the brace prefix itself is flag vocabulary
+   (`LILCTF{...}`, `FLAG{...}`), or flag talk surrounds the match; marked
+   sightings are synthesized into a §6 observation+flag record pair
+   (carrying the tool command when the carrier is tool-evidence) that the
+   deterministic gate evaluates in the same turn — a pass queues the
+   candidate for the operator with no agent involvement. A gate failure or
+   a BARE sighting (shape only, nothing marks it as a flag) steers the
+   tree with an engine-authored direction (`seededAt` preset, so the main
+   agent's reseeding pass ignores it) telling the agent to submit formally
+   with a solutionProof — the agent, who can judge the challenge context,
+   stays the arbiter of what IS the flag, which keeps shape-only false
+   positives out of the operator queue. Candidates already known (records,
+   queue, rejections, slots, the same batch, or an existing direction) are
+   never re-raised, and at most two sightings are filed per turn.
+   F21 derives an empty launch target from the challenge description
+   (`deriveTargetFromDescription`: first absolute URL, else first
+   host:port) so remote categories get the remote proof standard and the
+   §17 scope hook a concrete allowlist; an explicit target always wins,
+   and a description with nothing target-shaped stays description-driven.
 10. **Crash recovery.** `forest.json` plus per-tree `blackboard.json` plus
     per-agent JSONL sessions are sufficient to rebuild state — agent
     sessions being durable is strictly better than the original spec's
@@ -3192,7 +3217,10 @@ sequence:
 
 1. **Structured global fact sharing:** only evidence-backed `fact` records
    cross tree boundaries; observations, claims, plans, and free reasoning stay
-   isolated.
+   isolated. Fact evidence input is loose-on-input/strict-on-storage: entries
+   are record IDs already on the tree, or inline `{quote}` excerpts that the
+   engine files as `observation` records on the author's tree and cites in
+   their place — stored facts always reference real records.
 2. **Asset graph + execution tree:** `buildAssetGraph` projects shared facts;
    the recursive forest remains the single-parent execution model.
 3. **Cross-chain synthesis:** death barriers expose bounded descendant evidence

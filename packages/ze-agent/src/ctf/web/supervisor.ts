@@ -14,11 +14,12 @@
  * before it, mirroring how the CLI input layer intercepts `revive`).
  */
 
+import { stat } from "node:fs/promises";
 import { BlackboardStore, type RunInfo } from "../blackboard.ts";
 import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../challenge.ts";
 import { parseBudgetOverrides, resolveBudgets } from "../config.ts";
-import { type ConfirmedScope, generateRunID } from "../intake.ts";
-import type { Api, Model, Models, Skill } from "../pi.ts";
+import { type ConfirmedScope, deriveTargetFromDescription, generateRunID } from "../intake.ts";
+import type { AgentHarness, Api, Model, Models, Skill } from "../pi.ts";
 import {
 	createLiveModelsFromEnv,
 	executeRun,
@@ -26,6 +27,7 @@ import {
 	type LiveRoleModels,
 	type RoleModelNames,
 } from "../run.ts";
+import type { ToolWorkerManager } from "../tool-worker/manager.ts";
 import type { Budgets } from "../tree/types.ts";
 import {
 	parseRunIDTimestamp,
@@ -34,6 +36,7 @@ import {
 	type SupervisorApi,
 	type SupervisorLaunchOutcome,
 } from "./api.ts";
+import type { LiveAgentRef, LiveHub } from "./live.ts";
 import type { WebControlPlane } from "./server.ts";
 
 // ---------------------------------------------------------------------------
@@ -44,6 +47,8 @@ export interface WizardSpec {
 	readonly category: ChallengeCategory;
 	readonly description: string;
 	readonly target?: string;
+	/** F23: chat session workspace — the run executes there when provided. */
+	readonly workdir?: string;
 	readonly scope: readonly string[];
 	readonly constraints: readonly string[];
 	/** §6.1: optional flag format regex; non-matching candidates fail the gate. */
@@ -95,6 +100,13 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		else if (doc.target.trim() !== "") target = doc.target.trim();
 	}
 
+	let workdir: string | undefined;
+	if (doc.workdir !== undefined) {
+		if (typeof doc.workdir !== "string" || doc.workdir.trim() === "")
+			problems.push(`"workdir" must be a non-empty string when provided`);
+		else workdir = doc.workdir.trim();
+	}
+
 	let scope: string[] = [];
 	if (doc.scope !== undefined) {
 		const problem = stringListProblem("scope", doc.scope);
@@ -128,10 +140,10 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		if (
 			typeof doc.flagCount !== "number" ||
 			!Number.isInteger(doc.flagCount) ||
-			doc.flagCount < 1 ||
+			doc.flagCount < 0 ||
 			doc.flagCount > 32
 		) {
-			problems.push(`"flagCount" must be an integer between 1 and 32 when provided`);
+			problems.push(`"flagCount" must be an integer between 0 and 32 when provided (0 = auto: open-ended slots)`);
 		} else {
 			flagCount = doc.flagCount;
 		}
@@ -170,6 +182,7 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 			category,
 			description,
 			...(target !== undefined ? { target } : {}),
+			...(workdir !== undefined ? { workdir } : {}),
 			scope,
 			constraints,
 			...(flagTemplate !== undefined ? { flagTemplate } : {}),
@@ -188,6 +201,8 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 interface ManagedRun {
 	readonly run: RunInfo;
 	readonly scope: ConfirmedScope;
+	/** F23: the chat session workspace this run executes in (when chat-launched). */
+	readonly workdir?: string;
 	readonly ctl: AbortController;
 	readonly lines: string[];
 	readonly waiters: ((line: string | undefined) => void)[];
@@ -210,6 +225,10 @@ export interface RunManagerOptions {
 	/** Preserve the supervisor's config source and CLI precedence on hot reload. */
 	readonly configPath?: string;
 	readonly cliBudgets?: readonly string[];
+	/** Tool-worker layer: run bash routes through it when docker is enabled. */
+	readonly workers?: ToolWorkerManager;
+	/** Live agent stream hub (the 实况 view); absent → runs are not tapped. */
+	readonly liveHub?: LiveHub;
 	/** runID clock / suffix (tests). */
 	readonly now?: () => Date;
 	readonly random?: () => string;
@@ -282,6 +301,26 @@ export class RunManager implements SupervisorApi {
 		return this.runs.size;
 	}
 
+	/**
+	 * The live model registry for non-run consumers (the chat service): when a
+	 * settings file is in play, rebuild from disk so model edits apply without
+	 * a restart; otherwise fall back to the boot-time shared registry. Unlike
+	 * the launch path there are no wizard overrides here, so a fresh build is
+	 * always preferred over the sticky boot registry.
+	 */
+	async resolveLiveModels(): Promise<LiveRoleModels | undefined> {
+		const launchConfig = await this.resolveLaunchConfig();
+		if (launchConfig !== undefined) {
+			const live = createLiveModelsFromEnv(launchConfig.roleModels, launchConfig.liveApi);
+			if (live !== undefined) return live;
+		}
+		const boot = this.options.live;
+		if (boot === undefined) return undefined;
+		if ("mainModel" in boot) return boot;
+		// The {models, model} test seam: one model fills every role.
+		return { models: boot.models, mainModel: boot.model, treeModel: boot.model, verifyModel: boot.model };
+	}
+
 	private publish(runID: string, type: string, message: string): void {
 		this.plane?.events.publish({ type, message, runID });
 	}
@@ -304,6 +343,16 @@ export class RunManager implements SupervisorApi {
 	): Promise<SupervisorLaunchOutcome> {
 		const { spec, problems } = validateWizardPayload(payload);
 		if (spec === undefined) return { ok: false, problems };
+
+		// F23: a chat-launched run names its session workspace as the execution
+		// worktree; it must be an existing directory (the docker worker
+		// bind-mounts it, and the run's bash cwd lives there).
+		if (spec.workdir !== undefined) {
+			const workdirStat = await stat(spec.workdir).catch(() => undefined);
+			if (workdirStat === undefined || !workdirStat.isDirectory()) {
+				return { ok: false, problems: [`"workdir" must be an existing directory: ${spec.workdir}`] };
+			}
+		}
 
 		// Settings are re-resolved from disk on every launch, so resource edits
 		// made via PUT /api/settings affect subsequent runs without a restart.
@@ -364,10 +413,16 @@ export class RunManager implements SupervisorApi {
 		this.pendingLaunches++;
 		try {
 			const budgets: Budgets = { ...baseBudgets, ...spec.budgets };
+			// §13.9/F21: an empty wizard target is derived from the description
+			// (first URL or host:port wins) so remote categories get the remote
+			// proof standard and the §17 scope hook a concrete allowlist; an
+			// explicit target always wins over the derivation.
+			const derivedTarget = spec.target === undefined ? deriveTargetFromDescription(spec.description) : undefined;
+			const target = spec.target ?? derivedTarget;
 			const scope: ConfirmedScope = {
 				category: spec.category,
 				description: spec.description,
-				...(spec.target !== undefined ? { target: spec.target } : {}),
+				...(target !== undefined ? { target } : {}),
 				allowed: spec.scope,
 				constraints: spec.constraints,
 				...(spec.flagTemplate !== undefined ? { flagTemplate: spec.flagTemplate } : {}),
@@ -376,12 +431,19 @@ export class RunManager implements SupervisorApi {
 			const now = this.options.now ?? (() => new Date());
 			const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
 			const runID = generateRunID(now(), random);
-			const store = await BlackboardStore.createRun(this.options.worktree, runID, budgets);
+			const store = await BlackboardStore.createRun(
+				this.options.worktree,
+				runID,
+				budgets,
+				undefined,
+				spec.flagCount,
+			);
 
 			const ctl = new AbortController();
 			const managed: ManagedRun = {
 				run: store.run,
 				scope,
+				...(spec.workdir !== undefined ? { workdir: spec.workdir } : {}),
 				ctl,
 				lines: [],
 				waiters: [],
@@ -402,6 +464,8 @@ export class RunManager implements SupervisorApi {
 						scope,
 						budgets,
 						skills: this.options.skills,
+						...(spec.workdir !== undefined ? { execWorktree: spec.workdir } : {}),
+						...(this.options.workers !== undefined ? { workers: this.options.workers } : {}),
 						nextLine: () => {
 							const line = managed.lines.shift();
 							if (line !== undefined) return Promise.resolve(line);
@@ -413,6 +477,13 @@ export class RunManager implements SupervisorApi {
 						liveApi,
 						live,
 						...(this.plane !== undefined ? { controlPlane: this.plane } : {}),
+						...(this.options.liveHub !== undefined
+							? {
+									onAgentHarness: (ref: LiveAgentRef, harness: AgentHarness<any>) =>
+										this.options.liveHub!.attach(runID, ref, harness),
+									onAgentHarnessClosed: (agentID: string) => this.options.liveHub!.detach(runID, agentID),
+								}
+							: {}),
 						onAsk: (question) => {
 							managed.pendingQuestion = question;
 							this.publish(runID, question !== undefined ? "ask" : "console", question ?? "question answered");
@@ -431,12 +502,35 @@ export class RunManager implements SupervisorApi {
 					this.publish(runID, "error", `run failed: ${message}`);
 				} finally {
 					if (managed.result !== undefined) this.finished.set(runID, managed.result);
+					this.options.liveHub?.finish(runID);
 					this.runs.delete(runID);
+					// F23: a chat-launched run owned its workspace container — stop it
+					// once no other active run shares the workdir. A later chat or run
+					// on the same workspace lazily boots a fresh one.
+					if (managed.workdir !== undefined && this.options.workers !== undefined) {
+						const workdir = managed.workdir;
+						const shared = [...this.runs.values()].some((other) => other.workdir === workdir);
+						if (!shared) {
+							try {
+								await this.options.workers.disposeFor(workdir);
+								this.publish(runID, "console", `workspace container stopped for ${workdir}`);
+							} catch {
+								// best-effort: worker teardown must not fail the run
+							}
+						}
+					}
 					this.publish(runID, "run", `run ${runID} finished (${managed.result?.end ?? "unknown"})`);
 				}
 			})();
 			managed.task = task;
 			this.runs.set(runID, managed);
+			if (derivedTarget !== undefined) {
+				this.publish(
+					runID,
+					"console",
+					`target derived from the description: ${derivedTarget} (launch with an explicit target to override)`,
+				);
+			}
 			this.publish(runID, "run", `run ${runID} launched from the wizard`);
 			return { ok: true, runID };
 		} finally {

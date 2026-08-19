@@ -104,8 +104,11 @@ export function parseArgs(argv: readonly string[]): Args {
 				}
 			} else if (arg === "--flag-count") {
 				const parsed = Number(value);
-				if (!Number.isInteger(parsed) || parsed < 1 || parsed > 32) {
-					diagnostics.push({ type: "error", message: "--flag-count must be an integer between 1 and 32" });
+				if (!Number.isInteger(parsed) || parsed < 0 || parsed > 32) {
+					diagnostics.push({
+						type: "error",
+						message: "--flag-count must be an integer between 0 and 32 (0 = auto: open-ended slots)",
+					});
 				} else {
 					flagCount = parsed;
 				}

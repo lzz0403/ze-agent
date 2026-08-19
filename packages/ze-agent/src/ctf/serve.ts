@@ -8,6 +8,7 @@
  * the control plane.
  */
 
+import { join } from "node:path";
 import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
 import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
@@ -21,6 +22,9 @@ import { parsePlatformSkill } from "./platform/skill.ts";
 import type { PlatformApiClient } from "./platform/types.ts";
 import { createLiveModelsFromEnv, type LiveApiConfig, type RoleModelNames } from "./run.ts";
 import { discoverSkills } from "./skills.ts";
+import { ToolWorkerManager } from "./tool-worker/manager.ts";
+import { ChatService } from "./web/chat.ts";
+import { LiveHub } from "./web/live.ts";
 import { startWebControlPlane } from "./web/server.ts";
 import { createSettingsStore, createSkillsApi } from "./web/settings.ts";
 import { RunManager } from "./web/supervisor.ts";
@@ -75,10 +79,23 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		console.error(chalk.yellow(`skill warning (${diagnostic.path}): ${diagnostic.message}`));
 	}
 
+	// The 实况 live hub: taps every run harness (main + tree agents) and serves
+	// the token-level SSE stream; shared by the manager (attach) and the
+	// control plane (GET /api/runs/:id/live). F22: frames persist to
+	// <worktree>/.ctf/<runID>/live.jsonl so history survives restarts.
+	const liveHub = new LiveHub({ runDirFor: (runID) => join(worktree, ".ctf", runID) });
+
 	const maxConcurrentRuns =
 		resolved.mode === "platform"
 			? (resolved.platform?.maxConcurrentExercises ?? resolved.maxConcurrentRuns ?? 2)
 			: (resolved.maxConcurrentRuns ?? 2);
+	// The tool-worker layer (docker-worker-plan): bash execution goes through a
+	// local or docker worker; mode/image come from toolWorker.* in ze-agent.json.
+	// Runs (tree agents, scout, terminal) and free chat all route through it.
+	const toolWorkers = new ToolWorkerManager({
+		...(resolved.file?.toolWorker?.mode !== undefined ? { mode: resolved.file.toolWorker.mode } : {}),
+		...(resolved.file?.toolWorker?.image !== undefined ? { image: resolved.file.toolWorker.image } : {}),
+	});
 	const manager = new RunManager({
 		worktree,
 		budgets: resolved.budgets,
@@ -87,6 +104,8 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		...(live !== undefined ? { live } : {}),
 		liveApi,
 		roleModels,
+		workers: toolWorkers,
+		liveHub,
 		...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
 		...(parsed.budget !== undefined ? { cliBudgets: parsed.budget } : {}),
 	});
@@ -117,6 +136,13 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 			...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
 		}),
 		skills: createSkillsApi(),
+		chat: new ChatService({
+			worktree,
+			resolveLive: () => manager.resolveLiveModels(),
+			workers: toolWorkers,
+		}),
+		workers: toolWorkers,
+		live: liveHub,
 		...(platformLive !== undefined
 			? { platformSkillGenerator: createPlatformSkillGenerator(platformLive.models, platformLive.mainModel) }
 			: {}),
@@ -175,5 +201,6 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 	console.log(chalk.dim("\nshutting down — aborting all runs…"));
 	if (platform !== undefined) await platform.stop();
 	await manager.shutdown();
+	await toolWorkers.dispose();
 	await controlPlane.close();
 }

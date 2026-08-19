@@ -47,12 +47,29 @@ export interface PlatformExerciseDetail {
 	readonly endpoints: readonly PlatformEndpoint[];
 	readonly isNeedInit: boolean;
 	readonly isNeedCheck: boolean;
+	/** Display-only fields surfaced by the DASCTF adapter for the console page. */
+	readonly score?: string;
+	readonly difficulty?: string;
 }
 export interface PlatformNotice {
 	readonly id: number;
 	readonly title: string;
 	readonly content: string;
 	readonly createdTime?: number;
+}
+export interface PlatformNoticeDetail extends PlatformNotice {
+	readonly files: readonly PlatformAttachment[];
+	readonly url?: string;
+}
+/** 竞赛注意事项和竞赛规则 (GET /match/notice/match-info). */
+export interface PlatformMatchInfo {
+	readonly note: string;
+	readonly rule: string;
+}
+/** 得分与排名 (GET /answer-panel/overview). */
+export interface PlatformOverview {
+	readonly stagePoint: number;
+	readonly stageRank: number;
 }
 export type PlatformExerciseStatus =
 	| "discovered"
@@ -110,4 +127,9 @@ export interface PlatformApiClient {
 		exerciseId: number,
 		candidate: string,
 	): Promise<{ accepted: boolean; message?: string; remainingAttempts?: number }>;
+	/** DASCTF-adapter extras (api_doc.md); generic skill adapters may omit them. */
+	matchInfo?(): Promise<PlatformMatchInfo>;
+	overview?(): Promise<PlatformOverview>;
+	noticeDetail?(id: number): Promise<PlatformNoticeDetail>;
+	recoverEnvironment?(exerciseId: number): Promise<void>;
 }

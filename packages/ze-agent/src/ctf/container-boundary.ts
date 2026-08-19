@@ -32,7 +32,7 @@ export function containerBoundaryForScope(
 	return {
 		mode,
 		image: env.ZE_CONTAINER_IMAGE?.trim() || "ze-agent-attack:latest",
-		network: scope.target === undefined ? "none" : "bridge",
+		network: "bridge",
 		capabilities: scope.category === "pentest" && scope.target !== undefined ? ["NET_RAW", "NET_ADMIN"] : [],
 		memoryMb: positiveNumber(env.ZE_CONTAINER_MEMORY_MB, 1024),
 		cpus: positiveNumber(env.ZE_CONTAINER_CPUS, 2),

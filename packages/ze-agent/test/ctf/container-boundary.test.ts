@@ -44,13 +44,13 @@ describe("container-level execution boundary", () => {
 		expect(command).not.toContain("docker.sock");
 	});
 
-	it("uses no network for targetless analysis and honors explicit resource limits", () => {
+	it("keeps bridge network for targetless (description-driven) scopes and honors explicit resource limits", () => {
 		expect(
 			containerBoundaryForScope(scope("pentest"), {
 				ZE_CONTAINER_MEMORY_MB: "2048",
 				ZE_CONTAINER_CPUS: "3",
 				ZE_CONTAINER_PIDS: "64",
 			}),
-		).toMatchObject({ network: "none", capabilities: [], memoryMb: 2048, cpus: 3, pids: 64 });
+		).toMatchObject({ network: "bridge", capabilities: [], memoryMb: 2048, cpus: 3, pids: 64 });
 	});
 });

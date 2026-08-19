@@ -76,10 +76,8 @@ and role models:
     "maxAgentRespawns": 2,
     "maxConsecutiveAgentFailures": 3,
     "patrolIntervalSec": 120,
-    "mainReconTimeoutSec": 180,
     "mainReconMaxToolCalls": 12,
-    "mainReconCommandTimeoutSec": 90,
-    "mainRouteTimeoutSec": 60
+    "mainReconCommandTimeoutSec": 90
   },
   "mainModel": "kimi/k3",
   "treeModel": "kimi/k3",

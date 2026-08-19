@@ -241,7 +241,7 @@ describe("policy hooks (§13.6, §14.4)", () => {
 });
 
 describe("scope parsing", () => {
-	it("denies networking but permits local analysis when no target is authorized", () => {
+	it("does not gate networking when no target is configured (description-driven scope)", () => {
 		const local: ConfirmedScope = {
 			category: "re",
 			description: "Reverse the local chall binary",
@@ -250,10 +250,10 @@ describe("scope parsing", () => {
 		};
 		expect(scopeViolation("file ./chall", local)).toBeUndefined();
 		expect(scopeViolation("strings ./chall", local)).toBeUndefined();
-		expect(scopeViolation("curl https://example.com", local)).toContain("network access denied");
-		expect(createPolicyHook(local)({ toolName: "bash", input: { command: "nmap 127.0.0.1" } })).toMatchObject({
-			block: true,
-		});
+		// §17 gates only DEFINED scopes: with no explicit target the agent
+		// derives it from the challenge description, so network stays open.
+		expect(scopeViolation("curl https://example.com", local)).toBeUndefined();
+		expect(createPolicyHook(local)({ toolName: "bash", input: { command: "nmap 127.0.0.1" } })).toBeUndefined();
 	});
 
 	it("extracts URL hosts, IPv4 literals, and bare domains for network tools", () => {

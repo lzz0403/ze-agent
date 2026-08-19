@@ -1122,6 +1122,41 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 		// F14: single-slot turn prompts stay byte-clean of the claimed-surface section
 		expect(lastPromptText(calls.get("t1/a0")![0])).not.toContain("Claimed attack surface");
 	});
+
+	it("F25 auto (flagCount 0): free-form slots pass the gate, confirmation never halts, undeclared candidates get an engine-assigned flagN", async () => {
+		const { engine, events } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("web-8080", "flag{one}") }),
+					submit({ action: "flag", solutionProof: slotProof(undefined, "flag{two}") }), // the continuation wake turn
+					executedStep, // the trailing continuation wake turn
+				],
+			},
+			{},
+			{ flagCount: 0 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		// the gate accepts free-form slot names; both candidates queue
+		expect(engine.state.pendingFlags).toHaveLength(2);
+		expect(engine.state.pendingFlags![0].slot).toBe("web-8080");
+		expect(engine.state.pendingFlags![1].slot).toBeUndefined();
+
+		// confirming the declared-slot candidate fills it — and the run KEEPS GOING
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("auto mode: the run keeps going"))).toBe(true);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("the run ends"))).toBe(false);
+		expect(engine.state.flag).toBeUndefined(); // auto never writes the single-slot flag
+
+		// the undeclared candidate lands on the engine-assigned flag1 — still no halt
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+		expect(engine.state.flagSlots).toEqual([
+			expect.objectContaining({ slot: "web-8080", tree: "t1/a0", flag: "flag{one}" }),
+			expect.objectContaining({ slot: "flag1", tree: "t1/a0", flag: "flag{two}" }),
+		]);
+		expect(events.some((e) => e.type === "flag" && e.message.includes("the run ends"))).toBe(false);
+	});
 });
 
 describe("scheduler concurrency (§7)", () => {
@@ -1171,5 +1206,100 @@ describe("scheduler concurrency (§7)", () => {
 		expect(events.indexOf("t3-call1")).toBeGreaterThanOrEqual(0);
 		expect(events.indexOf("t1-call2")).toBeGreaterThanOrEqual(0);
 		expect(events.indexOf("t3-call1")).toBeLessThan(events.indexOf("t1-call2"));
+	});
+});
+
+describe("flag sighting (F20)", () => {
+	it("a flag-shaped claim is auto-filed, gate-bounced, and steered back with a seeded direction", async () => {
+		const candidate = "LILCTF{4a9c6450-610a-4b2e-b034-17776ae4047f}";
+		const { engine, events } = await makeEngine({
+			"t1/a0": [
+				submit({
+					action: "executed",
+					claims: [
+						{
+							statement: `The flag is ${candidate} — returned by https://target.htb/api/token.`,
+							status: "verified",
+						},
+					],
+				}),
+				submit({ action: "executed" }), // the sighting direction's wake turn
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		const tree = engine.state.trees["t1/a0"];
+		const flagRecords = Object.values(tree.records).filter((record) => record.kind === "flag");
+		expect(flagRecords).toHaveLength(1);
+		expect(flagRecords[0].payload.candidateFlag).toBe(candidate);
+		// claim-carried: no command — the deterministic gate bounces it
+		expect(engine.state.flagVerifications).toEqual([
+			expect.objectContaining({
+				recordId: flagRecords[0].id,
+				status: "failed",
+				reason: "the executed command is missing",
+			}),
+		]);
+		// never queued for the operator
+		expect(engine.state.pendingFlags ?? []).toHaveLength(0);
+		// the tree got a seeded steering direction naming the candidate (no reseeding loop)
+		const direction = (engine.state.directions ?? []).find((entry) => entry.text.includes(candidate));
+		expect(direction).toBeDefined();
+		expect(direction?.seededAt).toBeDefined();
+		expect(direction?.tree).toBe("t1/a0");
+		expect(events.some((e) => e.type === "flag" && e.message.includes(`sighted in`))).toBe(true);
+	});
+
+	it("a shape-only match stays out of the gate — direction nudge only", async () => {
+		const { engine, events } = await makeEngine({
+			"t1/a0": [
+				submit({
+					action: "executed",
+					observations: [{ summary: "config block: session{a1b2c3d4e5f6} loaded", source: "remote" }],
+				}),
+				submit({ action: "executed" }), // the nudge's wake turn
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		const tree = engine.state.trees["t1/a0"];
+		expect(Object.values(tree.records).some((record) => record.kind === "flag")).toBe(false);
+		expect(engine.state.flagVerifications ?? []).toHaveLength(0);
+		const direction = (engine.state.directions ?? []).find((entry) => entry.text.includes("session{a1b2c3d4e5f6}"));
+		expect(direction).toBeDefined();
+		expect(direction?.seededAt).toBeDefined();
+		expect(events.some((e) => e.type === "flag" && e.message.includes("no flag context"))).toBe(true);
+	});
+
+	it("a candidate already pending is never re-filed", async () => {
+		const candidate = "flag{real-flag-123}";
+		const { engine } = await makeEngine({
+			"t1/a0": [
+				submit({
+					action: "flag",
+					solutionProof: {
+						source: "remote",
+						target: "https://target.htb",
+						command: "curl https://target.htb/admin",
+						candidateFlag: candidate,
+						observation: `server answered ${candidate}`,
+					},
+				}),
+				submit({
+					action: "executed",
+					claims: [{ statement: `confirmed again: the flag is ${candidate}`, status: "verified" }],
+				}),
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		// one agent-submitted flag record, no sighting-synthesized duplicate
+		const tree = engine.state.trees["t1/a0"];
+		expect(Object.values(tree.records).filter((record) => record.kind === "flag")).toHaveLength(1);
+		expect(engine.state.pendingFlags).toHaveLength(1);
+		expect(engine.state.directions ?? []).toHaveLength(0);
 	});
 });

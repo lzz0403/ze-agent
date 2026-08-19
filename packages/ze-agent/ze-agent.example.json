@@ -16,10 +16,8 @@
 		"agentTurnTimeoutSec": 600,
 		"maxAgentRespawns": 2,
 		"patrolIntervalSec": 120,
-		"mainReconTimeoutSec": 180,
 		"mainReconMaxToolCalls": 12,
-		"mainReconCommandTimeoutSec": 90,
-		"mainRouteTimeoutSec": 60
+		"mainReconCommandTimeoutSec": 90
 	},
 	"maxConcurrentRuns": 2,
 	"webPort": 4317

@@ -129,10 +129,8 @@ CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
 | `maxAgentRespawns` | 2 | 超时/供应商失败后,在同一会话内续跑的次数。 |
 | `maxConsecutiveAgentFailures` | 3 | 连续失败达到此值后打开唤醒熔断。 |
 | `patrolIntervalSec` | 120 | main agent 巡逻周期。 |
-| `mainReconTimeoutSec` | 180 | main agent 一轮 Scout(有界侦察)的总墙钟时间。 |
 | `mainReconMaxToolCalls` | 12 | Scout 工具执行次数上限,到顶进入 Router 阶段。 |
 | `mainReconCommandTimeoutSec` | 90 | Scout 单条 Bash 命令上限。 |
-| `mainRouteTimeoutSec` | 60 | Router(仅提交种子)提示/重试超时。 |
 
 CLI 覆盖:`--budget maxTrees=2 --budget maxTotalNodes=12`(可重复)。
 运行中覆盖(活跃 run):web 的 **Budgets** 表单或 `POST /api/runs/:id/budgets`。
@@ -189,17 +187,18 @@ Target 留空即可运行 RE、Crypto、Misc 等本地题。Main Agent 会先用
 }
 ```
 
-`flagTemplate`(也可用 CLI `--flag-template <regex>` 或启动向导的输入框)
+`flagTemplate`(也可用 CLI `--flag-template <regex>`)
 是可选的 flag 格式:候选必须**全串匹配**该正则(自动加 `^(?:…)$` 锚定),
 否则确定性闸门直接拒绝。编译不通过的正则会在 intake 报错,并按不匹配处理。
 
-`flagCount`(也可用 CLI `--flag-count <n>` 或启动向导的输入框;整数
+`flagCount`(也可用 CLI `--flag-count <n>`;整数
 1–32,默认 1)声明一个多 flag 题目:每棵树各自维护 `flag1..flagN` 槽位——agent
 提交候选时声明目标槽位,并附带软上下文(`target`/`port`/`service`/`vuln`,
 汇入"已认领攻击面"视图),每次确认只填候选所在树的一槽,全部树的槽位都经你
 确认后 run 才结束。确认只是里程碑不是终点:引擎会自动唤醒提交者继续深挖
-(提权、root flag、横向侦察)。启动向导里选 `pentest` 方向会预填 3 个槽位和
-森林级预算(maxTrees 6 / maxDepth 6 / 并发 4,均可改);pentest run 自带打法:
+(提权、root flag、横向侦察)。pentest 题目的推荐姿势是 3 个槽位加
+森林级预算(maxTrees 6 / maxDepth 6 / 并发 4),用 CLI `--flag-count 3`
+或在设置页预算里配好;pentest run 自带打法:
 Scout 按确认的服务端口一端口一种子,树 agent 遵循 pentest playbook(认领自己的
 host:port、whoami→提权→root flag、横向新目标由父 agent 分解子 agent 负责(留在本树,flag 进本树槽位)),
 且每个角色都看得到已认领攻击面,不会重走已拿下的地盘。flag 值层面也
@@ -323,7 +322,7 @@ ze-agent --serve
 常驻 supervisor 宿主 web UI 和 **N 个进程内引擎 run**(默认上限 `maxConcurrentRuns: 2`;超限的启动会被拒绝并给出原因)。用它:
 
 - 在浏览器里管理设置(不用手改 JSON);
-- 用**启动向导**发起 run(表单即 intake);
+- 在**对话页**发起 run（输入卡左侧切到「解题」模式，选方向、发描述即启动）;
 - 在每个 run 的**控制台**观察和操控;
 - 重启后照样浏览全部历史(`.ctf/`)。
 
@@ -333,7 +332,15 @@ ze-agent --serve
 
 ## 8. Web 界面逐页说明
 
-“混合赛题”页用于平台全自动模式。先在设置页填写 `platform`（Server Host、AccessKey、轮询间隔）和 `platformModel`（完整 Gateway URL、协议、API Key），重启 supervisor 后启动 Campaign。协调器自动获取题目与公告、按需启动环境、下载附件，并为每题创建一个 `maxTrees: 1` 的隔离运行。题目 Agent 不持有 AccessKey，Flag 只由协调器通过平台接口提交。
+**“对话”页**（`#/chat`）是整个控制面的主入口：左侧会话列表（服务端多会话，JSONL 持久化在 `<worktree>/.ze-agent/chat-sessions/`），右侧 748px 消息列 + 吸底输入卡。助手默认挂载 `bash / read / write / edit` 工具直接操作当前工作目录，思考过程与工具调用默认折叠成单行，点击展开 IN/OUT 详情。模型按 ze-agent.json 的 `model`/`baseUrl`/`token` 解析，每次发送重新读取——设置页改模型立即生效。bash 有危险命令拦截（`rm -rf /`、fork bomb 等），`.ze-agent/chat-sessions/` 对工具封闭。
+
+输入卡左下角是**模式 chip**（dsh 风格胶囊，点开上开弹层选择）：
+
+- **对话**：自由聊天 + 工具操作（默认）。
+- **解题**：选后出现方向 chip（web/pwn/re/crypto/misc/pentest，弹层底部可填可选 target）；消息正文即题目描述，发送 = `POST /api/runs` 启动一次完整运行，消息流里插入 run 卡片（方向、run ID、「打开控制台」链接）。预算与角色模型用设置页默认值；更细的覆盖（flagTemplate/flagCount/预算/角色模型）仍走 CLI 启动。
+- **混合**：输入卡上方出现 **Campaign 状态胶囊**（平台 host、运行/停止、题目数、同步/启动/停止按钮）；点开胶囊的弹层是题目卡片列表（暂停/恢复/终结/重新启动/提交候选/打开运行），每 5 秒自动刷新。平台模式未启用时胶囊给出前往设置页「平台」分类的引导。混合模式下发送消息仍是自由对话。
+
+**混合平台模式**（原“混合赛题”页已并入）：先在设置页「平台」分类勾选启用并填写 `platform`（Server Host、AccessKey、轮询间隔、Platform Skill、适配方式）和 `platformModel`（完整 Gateway URL、协议、API Key），重启 supervisor 后 Campaign 注册；之后在对话页切到「混合」模式即可启动/停止/同步 Campaign。协调器自动获取题目与公告、按需启动环境、下载附件，并为每题创建一个 `maxTrees: 1` 的隔离运行。题目 Agent 不持有 AccessKey，Flag 只由协调器通过平台接口提交。
 
 平台模式的 main/tree/verify 使用设置中的 `platformModel.model`，不再限制具体模型；`baseUrlMode` 可选择 `base` 或 `exact`。持久化状态只记录题目 ID、run ID、候选哈希和提交结果，不保存 AccessKey、模型 API Key 或 Flag 明文。
 
@@ -380,8 +387,8 @@ ze-agent --serve
 | 页面 | 功能 |
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
-| **设置** | `ze-agent.json` 的表单:模型与 API(`model`、`baseUrl`、`api` 协议下拉、`token`、`credentials`)、角色模型、全部十个预算、`webPort`、`maxConcurrentRuns`。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。侧边栏展示技能库。 |
-| **启动** | 启动向导:方向与描述(必填)、Target(可空)、scope / 约束、Flag 模板(regex,可选)、预算覆盖、角色模型覆盖。拒绝(超上限、无可用模型)会逐条列出原因。 |
+| **对话** | 自由对话 + 输入卡上的模式 chip:对话(工具聊天) / 解题(方向 chip + 可选 target,消息即描述,发送即启动 run 并插入 run 卡片) / 混合(Campaign 状态胶囊 + 题目卡片弹层)。 |
+| **设置** | 分类布局(通用 / 模型与 API / 预算 / 平台 / 技能库)编辑 `ze-agent.json`:模型与 API(`model`、`baseUrl`、`api` 协议下拉、`token`、`credentials`)、角色模型、全部预算键、`webPort`、`maxConcurrentRuns`,以及混合平台接入(Platform Skill 导入与生成、平台连接、平台专用模型网关)。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。 |
 | **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:自由文本用于全局引导，`steer tN/a0 <方向>` 定向一棵树，另支持 `revive`、`wake`、`kill`、`flag accept/reject`、`quit`。若有待答问题，下一行始终优先作为回答，不会被 steer 命令截走。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
@@ -419,6 +426,12 @@ ze-agent --serve
 | `PUT /api/settings` | 校验并原子重写 `ze-agent.json`(留 `.bak`)。 |
 | `GET /api/skills` | 用户技能索引(含诊断)。 |
 | `GET /api/skills/:name` | 单个技能正文。 |
+| `GET /api/chat/sessions` | 对话页会话列表（标题 + 更新时间）。 |
+| `POST /api/chat/sessions` | 新建空会话 → `201 { id }`。 |
+| `GET /api/chat/sessions/:id/messages` | 会话历史（规整后的消息数组）。 |
+| `POST /api/chat/sessions/:id/messages` | 发送消息（`{ text }`）→ SSE 流式回帧（`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`）。 |
+| `POST /api/chat/sessions/:id/stop` | 中断该会话当前轮次。 |
+| `DELETE /api/chat/sessions/:id` | 删除会话及其 JSONL 文件。 |
 | `GET /api/platform` | 当前 Campaign、公告、题目状态、剩余次数和待人工确认候选。 |
 | `POST /api/platform/start` | 启动平台同步、环境准备、题目 run 调度和自动交 Flag。 |
 | `POST /api/platform/stop` | 停止后续平台轮询与调度，不删除已有 run。 |
@@ -426,7 +439,7 @@ ze-agent --serve
 | `POST /api/platform/exercises/:id/submit` | 人工确认并提交 `awaiting-review` 候选。 |
 | `POST /api/platform/skills/generate` | 使用平台专用模型把上传的 API 文档转换为待预览、待校验的 Platform Skill 草稿。 |
 
-配置文件支持 `mode: "normal" | "platform"`。普通模式只显示单题/渗透所需的模型与普通技能设置；混合平台模式把 Platform Skill、平台连接、平台专用模型网关和 Campaign 控制集中到“混合赛题”页面。旧配置只要含有 `platform`，即使没有 `mode` 也会按混合平台模式读取。
+配置文件支持 `mode: "normal" | "platform"`。普通模式只需模型与普通技能设置；混合平台模式把 Platform Skill、平台连接、平台专用模型网关集中到设置页「平台」分类，Campaign 控制在对话页的「混合」模式胶囊里。旧配置只要含有 `platform`，即使没有 `mode` 也会按混合平台模式读取。
 
 混合平台页面既可导入现有 `SKILL.md`，也可上传 Markdown、文本或 JSON API 文档，由用户配置的平台模型生成可编辑草稿。文档按不可信数据处理，AccessKey 和模型密钥不会进入提示词。安装前会确定性校验字段白名单、相对路径、模板变量、映射类型、重试/限速范围和 Flag 正则；模型报告的未解决字段必须由操作员明确确认。Campaign 停止后页面立即显示“启动 Campaign”按钮。
 

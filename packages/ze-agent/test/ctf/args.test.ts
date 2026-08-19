@@ -67,18 +67,21 @@ describe("--flag-template (§6.1)", () => {
 	});
 });
 
-describe("--flag-count (F13)", () => {
-	it("parses a 1-32 integer", () => {
+describe("--flag-count (F13/F25)", () => {
+	it("parses a 0-32 integer (0 = auto)", () => {
 		const args = parseArgs(["--flag-count", "3"]);
 		expect(args.flagCount).toBe(3);
 		expect(args.diagnostics).toEqual([]);
+		const auto = parseArgs(["--flag-count", "0"]);
+		expect(auto.flagCount).toBe(0);
+		expect(auto.diagnostics).toEqual([]);
 	});
 
 	it("rejects out-of-range and non-integer values with a diagnostic", () => {
-		for (const bad of ["0", "33", "1.5", "three"]) {
+		for (const bad of ["0.5", "33", "1.5", "three"]) {
 			const args = parseArgs(["--flag-count", bad]);
 			expect(args.flagCount).toBeUndefined();
-			expect(args.diagnostics[0]?.message).toContain("--flag-count must be an integer between 1 and 32");
+			expect(args.diagnostics[0]?.message).toContain("--flag-count must be an integer between 0 and 32");
 		}
 	});
 });

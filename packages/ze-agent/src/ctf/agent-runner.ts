@@ -25,11 +25,13 @@ import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
+	createBashTool,
 	createEditTool,
 	createJsonlSessionStore,
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	type ExecutionEnv,
 	type Model,
 	type Models,
 	NodeExecutionEnv,
@@ -39,15 +41,19 @@ import {
 	type Usage,
 } from "./pi.ts";
 import { treeAgentSystemPrompt } from "./prompts.ts";
+import { WorkerExecutionEnv } from "./tool-worker/env.ts";
+import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import { safeArtifactPath } from "./tree/paths.ts";
 import type { Budgets, TreeAgent } from "./tree/types.ts";
+import type { LiveAgentRef } from "./web/live.ts";
 
 // ---------------------------------------------------------------------------
 // toolContext shared by every engine tool (§13.6)
 // ---------------------------------------------------------------------------
 
 export interface RunnerToolContext {
-	readonly env: NodeExecutionEnv;
+	/** ExecutionEnv: bash may route to a docker worker; FS always stays on host. */
+	readonly env: ExecutionEnv;
 	readonly agentID: string;
 	readonly lineage: readonly string[];
 	readonly runDir: string;
@@ -284,16 +290,11 @@ export function extractHosts(command: string): string[] {
 	return [...hosts];
 }
 
-function commandName(command: string): string {
-	return (command.trim().split(/\s+/, 1)[0] ?? "").replace(/^.*\//, "").toLowerCase();
-}
-
 /** Out-of-scope block reason, or undefined when every host is in scope. */
 export function scopeViolation(command: string, scope: ConfirmedScope): string | undefined {
 	if (scope.target === undefined) {
-		if (NETWORK_TOOLS.has(commandName(command)) || extractHosts(command).length > 0) {
-			return "network access denied — this local/offline challenge has no authorized target (§17)";
-		}
+		// No explicit target: the challenge description is the scope document —
+		// the agent derives the target from it. §17 only gates DEFINED scopes.
 		return undefined;
 	}
 	const matchers = scopeMatchers(scope);
@@ -393,10 +394,15 @@ export interface AgentRunnerDeps {
 	readonly models: Models;
 	readonly model: Model<any>;
 	readonly budgets: Budgets;
+	/** Tool-worker layer; docker workers replace the per-command container boundary. */
+	readonly workers?: ToolWorkerManager;
 	/** System prompt override (tests); defaults to treeAgentSystemPrompt. */
 	readonly systemPromptFor?: (agent: TreeAgent) => string;
 	/** Role tool gating (§6); defaults to every tool. */
 	readonly activeToolNames?: readonly string[];
+	/** Live stream tap (web 实况 view): fired when an agent harness is created/discarded. */
+	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
+	readonly onAgentHarnessClosed?: (agentID: string) => void;
 }
 
 export class AgentRunner {
@@ -418,13 +424,19 @@ export class AgentRunner {
 
 	private async createHarness(agent: TreeAgent, sessionId: string): Promise<AgentHandle> {
 		const { deps } = this;
-		const env = new NodeExecutionEnv({ cwd: deps.worktree });
+		const host = new NodeExecutionEnv({ cwd: deps.worktree });
+		// Tool-worker layer: when a docker worker is enabled, bash executes inside
+		// the long-lived tool container (workspace mounted at /workspace) and the
+		// per-command container boundary is skipped — the worker IS the boundary.
+		const worker = await deps.workers?.forWorkdir(deps.worktree);
+		const viaWorker = worker?.kind === "docker" ? worker : undefined;
+		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "trees", agent.tree, "sessions");
 		// F17: the agent's scratch directory — created idempotently here and
 		// re-ensured by the engine every turn.
 		const workDir = agentWorkDir(deps.runDir, agent.id);
 		await mkdir(workDir, { recursive: true });
-		const store = createJsonlSessionStore({ fs: env, sessionsRoot });
+		const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: sessionId,
 			cwd: deps.worktree,
@@ -441,7 +453,7 @@ export class AgentRunner {
 		// Mixed context types across built-in and engine tools: the harness
 		// binds `toolContext` per turn; the union collapses to any here.
 		const tools: AgentHarnessTool<any, any, any>[] = [
-			createIsolatedBashTool(deps.scope, deps.worktree, workDir),
+			viaWorker === undefined ? createIsolatedBashTool(deps.scope, deps.worktree, workDir) : createBashTool(),
 			createReadTool(),
 			createWriteTool(),
 			createEditTool(),
@@ -460,7 +472,7 @@ export class AgentRunner {
 					lineage: agent.lineage,
 					scope: deps.scope,
 					skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
-					workDir: executionWorkDir(deps.scope, workDir),
+					workDir: viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : "/workspace",
 				});
 
 		const handle: AgentHandle = {
@@ -524,6 +536,7 @@ export class AgentRunner {
 				terminate: false,
 			};
 		});
+		deps.onAgentHarness?.({ id: agent.id, tree: agent.tree, role: "tree" }, handle.harness);
 		return handle;
 	}
 
@@ -623,6 +636,7 @@ export class AgentRunner {
 	private discardHandle(agentID: string): void {
 		const handle = this.handles.get(agentID);
 		if (!handle) return;
+		this.deps.onAgentHarnessClosed?.(agentID);
 		handle.harness.requestShutdown();
 		this.handles.delete(agentID);
 	}
@@ -634,10 +648,9 @@ export class AgentRunner {
 
 	/** §7/§14.16: abort every in-flight turn; sessions stay on disk. */
 	async shutdownAll(): Promise<void> {
-		for (const handle of this.handles.values()) {
-			handle.harness.requestShutdown();
+		for (const agentID of [...this.handles.keys()]) {
+			this.discardHandle(agentID);
 		}
-		this.handles.clear();
 		await Promise.resolve();
 	}
 }

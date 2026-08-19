@@ -6,7 +6,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { generateRunID, type IntakeIo, type IntakeOptions, parseScopeFile, runIntake } from "../../src/ctf/intake.ts";
+import {
+	deriveTargetFromDescription,
+	generateRunID,
+	type IntakeIo,
+	type IntakeOptions,
+	parseScopeFile,
+	runIntake,
+} from "../../src/ctf/intake.ts";
 
 let worktree: string;
 let skillsDir: string;
@@ -145,13 +152,13 @@ describe("runIntake state machine (§16/F2)", () => {
 		expect(result.reason).toContain("target");
 	});
 
-	it("an empty target creates a local/offline challenge", async () => {
+	it("an empty target leaves the scope description-driven (no network gate)", async () => {
 		const io = scriptedIo(["", "", "yes"]);
 		const result = await runIntake(io, baseOptions());
 		expect(result.outcome).toBe("run");
 		expect(result.scope!.target).toBeUndefined();
 		expect(result.scope!.category).toBe("web");
-		expect(io.output).toContain("network disabled");
+		expect(io.output).toContain("unrestricted");
 	});
 
 	it("treats a blank CLI description as missing and trims supplied values", async () => {
@@ -276,16 +283,20 @@ describe("scope file parser", () => {
 		expect(empty.problems[0]).toContain('"flagTemplate" must be a non-empty regex string');
 	});
 
-	it("accepts the pentest category and a 1-32 integer flagCount (F13)", () => {
+	it("accepts the pentest category and a 0-32 integer flagCount (F13/F25: 0 = auto)", () => {
 		const ok = parseScopeFile(JSON.stringify({ category: "pentest", flagCount: 3 }), "f");
 		expect(ok.problems).toEqual([]);
 		expect(ok.scope?.category).toBe("pentest");
 		expect(ok.scope?.flagCount).toBe(3);
 
-		for (const bad of [0, 33, 1.5, "3", true]) {
+		const auto = parseScopeFile(JSON.stringify({ flagCount: 0 }), "f");
+		expect(auto.problems).toEqual([]);
+		expect(auto.scope?.flagCount).toBe(0);
+
+		for (const bad of [-1, 33, 1.5, "3", true]) {
 			const parsed = parseScopeFile(JSON.stringify({ flagCount: bad }), "f");
 			expect(parsed.scope).toBeUndefined();
-			expect(parsed.problems[0]).toContain('"flagCount" must be an integer between 1 and 32');
+			expect(parsed.problems[0]).toContain('"flagCount" must be an integer between 0 and 32');
 		}
 	});
 
@@ -315,5 +326,30 @@ describe("generateRunID", () => {
 		const id = generateRunID(new Date(2026, 0, 2, 3, 4, 5), () => "zz99");
 		expect(id).toBe("run-20260102-030405-zz99");
 		expect(id).toMatch(/^[a-z0-9-]+$/);
+	});
+});
+
+describe("deriveTargetFromDescription (F21)", () => {
+	it("takes the first absolute URL, stripped of trailing punctuation", () => {
+		expect(deriveTargetFromDescription("Attack http://challenge.imxbt.cn:31482/ and win.")).toBe(
+			"http://challenge.imxbt.cn:31482/",
+		);
+		expect(deriveTargetFromDescription("目标是 https://ctf.example.com:8443/login。")).toBe(
+			"https://ctf.example.com:8443/login",
+		);
+	});
+
+	it("falls back to the first host:port or IPv4:port pair", () => {
+		expect(deriveTargetFromDescription("service at ctf.lab:31337, binary attached")).toBe("ctf.lab:31337");
+		expect(deriveTargetFromDescription("nc 10.10.11.42:1337 to start")).toBe("10.10.11.42:1337");
+	});
+
+	it("returns undefined when the description names no target", () => {
+		expect(deriveTargetFromDescription("Reverse the attached ./chall binary")).toBeUndefined();
+		expect(deriveTargetFromDescription("")).toBeUndefined();
+	});
+
+	it("ignores a bare scheme with no host", () => {
+		expect(deriveTargetFromDescription("see http://。 then host ctf.lab:9000")).toBe("ctf.lab:9000");
 	});
 });

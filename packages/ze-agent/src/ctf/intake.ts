@@ -79,9 +79,27 @@ export interface ConfirmedScope {
 	/**
 	 * F13 number of operator-confirmed flag slots (default 1). Above 1 the
 	 * forest keeps flag1..flagN slots: one confirmation fills a slot and the
-	 * run ends only when every slot is confirmed.
+	 * run ends only when every slot is confirmed. F25: 0 = auto — open-ended
+	 * slots, a confirmation never ends the run (the operator ends it).
 	 */
 	readonly flagCount?: number;
+}
+
+/**
+ * §13.9/F21: derive the primary target from the challenge description when
+ * the launch leaves `target` empty — the first absolute http(s) URL wins
+ * (kept verbatim), else the first host:port or IPv4:port pair. Returns
+ * undefined when the description names nothing target-shaped (the run stays
+ * description-driven); an explicit target always wins over this derivation.
+ * The derived value feeds both the §6 proof-source decision
+ * (category-protocol) and the §17 scope-hook allowlist.
+ */
+export function deriveTargetFromDescription(description: string): string | undefined {
+	const url = /https?:\/\/[^\s)"'<>]+/i.exec(description)?.[0].replace(/[.,;:!?。，；：！？、\]}）】」]+$/u, "");
+	if (url !== undefined && /^https?:\/\/[^\s/]/i.test(url)) return url;
+	return /\b(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}\b|\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}:\d{1,5}\b/i.exec(
+		description,
+	)?.[0];
 }
 
 /** I/O the state machine drives — readline in the CLI, scripted in tests. */
@@ -100,7 +118,7 @@ export interface IntakeOptions {
 	readonly scopeFile?: string;
 	/** §6.1: --flag-template, an optional flag format regex. */
 	readonly flagTemplate?: string;
-	/** F13: --flag-count, the number of flag slots (default 1, max 32). */
+	/** F13: --flag-count, the number of flag slots (default 1, max 32; F25: 0 = auto/open-ended). */
 	readonly flagCount?: number;
 	readonly budgetFlags?: readonly string[];
 	readonly configPath?: string;
@@ -192,10 +210,10 @@ export function parseScopeFile(text: string, origin: string): { scope?: ScopeFil
 		if (
 			typeof doc.flagCount !== "number" ||
 			!Number.isInteger(doc.flagCount) ||
-			doc.flagCount < 1 ||
+			doc.flagCount < 0 ||
 			doc.flagCount > 32
 		) {
-			problems.push(`${origin}: "flagCount" must be an integer between 1 and 32`);
+			problems.push(`${origin}: "flagCount" must be an integer between 0 and 32 (0 = auto: open-ended slots)`);
 		} else {
 			scope.flagCount = doc.flagCount;
 		}
@@ -245,11 +263,12 @@ function renderScope(scope: ConfirmedScope, budgets: Budgets): string {
 		"──────────────── challenge ────────────────",
 		`  direction:   ${scope.category}`,
 		`  description: ${scope.description}`,
-		`  target:      ${scope.target ?? "(none — local/offline challenge)"}`,
-		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(network disabled)"}`,
+		`  target:      ${scope.target ?? "(unspecified — description-driven)"}`,
+		`  in-scope:    ${scope.allowed.length > 0 ? scope.allowed.join(", ") : scope.target ? "(only the target)" : "(unrestricted — whatever the description names)"}`,
 		`  constraints: ${scope.constraints.length > 0 ? scope.constraints.join("; ") : "(none)"}`,
 		`  flag format: ${scope.flagTemplate ?? "(any non-placeholder string)"}`,
 		...(scope.flagCount !== undefined && scope.flagCount > 1 ? [`  flag slots:  ${scope.flagCount}`] : []),
+		...(scope.flagCount === 0 ? ["  flag slots:  auto (open-ended — the operator ends the run)"] : []),
 		"────────────────── budgets ─────────────────",
 		...Object.entries(budgets).map(([key, value]) => `  ${key.padEnd(22)} ${value}`),
 		"───────────────────────────────────────────",
@@ -299,10 +318,12 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 			if (answer.trim() !== "") description = answer.trim();
 		}
 
-		// target: --target > scope file > ask; empty means an offline challenge
+		// target: --target > scope file > ask; empty means the description decides
 		let target = options.target !== undefined ? options.target.trim() || undefined : fileScope.target;
 		if (target === undefined) {
-			const answer = await io.ask("Authorized target (URL or host, empty for local/offline, 'q' to abort):");
+			const answer = await io.ask(
+				"Authorized target (URL or host, empty = derive from the description, 'q' to abort):",
+			);
 			if (isQuit(answer)) return { outcome: "aborted", reason: "aborted by user at target prompt" };
 			if (answer.trim() !== "") target = answer.trim();
 		}
@@ -372,7 +393,13 @@ export async function runIntake(io: IntakeIo, options: IntakeOptions): Promise<I
 			for (let attempt = 0; ; attempt++) {
 				const runID = generateRunID(now(), random);
 				try {
-					const store = await BlackboardStore.createRun(options.worktree, runID, budgets);
+					const store = await BlackboardStore.createRun(
+						options.worktree,
+						runID,
+						budgets,
+						undefined,
+						scope.flagCount,
+					);
 					return { outcome: "run", scope, budgets, run: store.run, skills: skills.skills, config: resolvedConfig };
 				} catch (error) {
 					// Same-second collision on the run directory: mint a new ID and retry.

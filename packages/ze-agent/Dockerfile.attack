@@ -41,6 +41,12 @@ RUN cd /opt/ze-agent && \
 # (`--serve`, `--target`, …); debug with `--entrypoint bash`.
 ENTRYPOINT ["ze-agent"]
 
+# Tool-worker RPC daemon (docker-worker-plan §3.3): when this image runs as a
+# long-lived tool worker, the host starts it with
+#   --entrypoint node … /opt/ze-agent/tool-worker-daemon.mjs --port 8787
+# and drives bash execution over loopback HTTP (NDJSON streaming). Stdlib only.
+COPY scripts/tool-worker-daemon.mjs /opt/ze-agent/tool-worker-daemon.mjs
+
 # wsrx (WebSocketReflectorX) — the ws(s):// target tunnel client (F9,
 # §14.28). Vendored like the npm tarballs (attack-deps/ is gitignored;
 # fetch with `sh packages/ze-agent/scripts/fetch-wsrx.sh`). The sha256 is

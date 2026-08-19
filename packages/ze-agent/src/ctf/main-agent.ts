@@ -8,10 +8,11 @@
  *
  * - Scout (seed generation, §3.1.1/§13.10.5): one bounded reconnaissance
  *   pass with bash/read/write/edit/save_artifact/load_skill/submit_seeds
- *   active, hard-bounded by wall time (mainReconTimeoutSec), tool
- *   executions (mainReconMaxToolCalls, enforced in the tool_result hook),
- *   and per-command time (mainReconCommandTimeoutSec, enforced by wrapping
- *   the bash tool). A valid submit_seeds ends seed generation directly.
+ *   active, bounded by capability — tool executions (mainReconMaxToolCalls,
+ *   enforced in the tool_result hook) and per-command time
+ *   (mainReconCommandTimeoutSec, enforced by wrapping the bash tool) — never
+ *   by a wall clock: the agent reports via submit_seeds when its recon is
+ *   done. A valid submit_seeds ends seed generation directly.
  * - Router: when Scout ends without valid seeds, the same session continues
  *   with only submit_seeds active and must route the observed facts into
  *   independent, priority-ordered seeds. The §14.17 strict retry is another
@@ -46,11 +47,13 @@ import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
+	createBashTool,
 	createEditTool,
 	createJsonlSessionStore,
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	type ExecutionEnv,
 	type Model,
 	type Models,
 	NodeExecutionEnv,
@@ -58,10 +61,13 @@ import {
 	Type,
 } from "./pi.ts";
 import { mainAgentSystemPrompt, renderPatrolTurn, renderSeedRouteTurn, renderSeedScoutTurn } from "./prompts.ts";
+import { WorkerExecutionEnv } from "./tool-worker/env.ts";
+import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { ideaPayloadOf } from "./tree/merge.ts";
 import { stalledTrees, wakeTarget } from "./tree/projection.ts";
 import type { Budgets, Forest, SeedProposal } from "./tree/types.ts";
+import type { LiveAgentRef } from "./web/live.ts";
 
 // ---------------------------------------------------------------------------
 // The main-agent output contracts (submit_seeds / patrol_decision)
@@ -130,9 +136,9 @@ function createPatrolDecisionTool(): AgentHarnessTool<RunnerToolContext, typeof 
 // §13.10.5 phases: Scout (bounded recon) → Router (submit-only) / patrol
 // ---------------------------------------------------------------------------
 
-/** The phase state the hooks and the bash clamp read between/within turns. */
+/** The phase state the hooks read between/within turns. */
 export type MainPhase =
-	| { readonly kind: "scout"; readonly deadlineAt: number; toolCalls: number }
+	| { readonly kind: "scout"; toolCalls: number }
 	| { readonly kind: "router" }
 	| { readonly kind: "patrol" };
 
@@ -141,12 +147,11 @@ const ROUTER_TOOLS = ["submit_seeds"];
 const PATROL_TOOLS = ["patrol_decision"];
 
 /**
- * §13.10.5: a Scout bash command never outlives the Scout deadline. An
+ * §13.10.5: one Scout bash command never outlives the per-command cap. An
  * absent or excessive requested timeout is clamped down to
- * min(mainReconCommandTimeoutSec, Scout time remaining); a reasonable
- * request passes through untouched. The remaining time is clamped to at
- * least one second so the result is always a finite positive number (the
- * bash tool's validateTimeout rejects non-positive/non-finite values).
+ * mainReconCommandTimeoutSec; a reasonable request passes through untouched.
+ * (Phases are capability-bounded, not time-bounded: there is no Scout wall
+ * clock to clamp against anymore — the cap is per command only.)
  */
 export function clampScoutBashTimeout(
 	requestedSec: number | undefined,
@@ -160,23 +165,19 @@ export function clampScoutBashTimeout(
 
 /**
  * The main-agent bash tool with the §13.10.5 Scout clamp: every execution
- * gets its timeout capped by the command budget and the remaining Scout
- * wall time, so no command can outlive the Scout deadline.
+ * gets its timeout capped by the per-command budget.
  */
 function createMainBashTool(
-	getPhase: () => MainPhase | undefined,
 	commandCapSec: number,
 	inner: AgentHarnessTool<any, any, any>,
 ): AgentHarnessTool<any, any, any> {
 	return {
 		...inner,
 		execute: (toolCallId, params, signal, onUpdate, context) => {
-			const phase = getPhase();
-			const remainingSec = phase?.kind === "scout" ? (phase.deadlineAt - Date.now()) / 1000 : undefined;
 			const input = params as { command: string; timeout?: number };
 			return inner.execute(
 				toolCallId,
-				{ ...input, timeout: clampScoutBashTimeout(input.timeout, commandCapSec, remainingSec) },
+				{ ...input, timeout: clampScoutBashTimeout(input.timeout, commandCapSec) },
 				signal,
 				onUpdate,
 				context,
@@ -408,7 +409,7 @@ export function claimedSurfaceLines(forest: Forest): string[] {
  * the leftover seeds with their planting indices, and the §14.9/F12 operator
  * flag queue (pending/rejected candidates, informational only). F13/F14: in
  * multi-slot mode (flagCount > 1) the PER-TREE flag1..flagN slot occupancy
- * leads, followed by the claimed attack surface (confirmed + pending flags
+ * leads (F25 auto, flagCount 0: open-ended per-tree slot list instead), followed by the claimed attack surface (confirmed + pending flags
  * with their soft context) so decisions steer away from earned ground.
  */
 export function forestDigest(forest: Forest, now: number, windowSec: number, flagCount = 1): string {
@@ -421,8 +422,19 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 	);
 
 	// F13/F14 multi-slot mode: per-tree slot occupancy — every tree fills its
-	// own flag1..flagN; the run ends when every tree is complete.
-	if (flagCount > 1) {
+	// own flag1..flagN; the run ends when every tree is complete. F25 auto
+	// (flagCount 0): open-ended free-form slots; the run never self-terminates.
+	if (flagCount === 0) {
+		lines.push(
+			"flag slots: AUTO — open-ended per-tree slots; confirmations never end the run (the operator ends it):",
+		);
+		for (const tree of trees) {
+			const filled = (forest.flagSlots ?? []).filter((entry) => entry.tree === tree.root);
+			lines.push(
+				`  ${tree.root}: ${filled.length === 0 ? "(none confirmed yet)" : filled.map((entry) => `${entry.slot}: "${entry.flag}"`).join("; ")}`,
+			);
+		}
+	} else if (flagCount > 1) {
 		lines.push("flag slots (per-tree namespaces — the run ends when every tree's slots are operator-confirmed):");
 		for (const tree of trees) {
 			const filled = new Map(
@@ -561,6 +573,11 @@ export interface MainAgentDeps {
 	readonly models: Models;
 	readonly model: Model<any>;
 	readonly budgets: Budgets;
+	/** Tool-worker layer; docker workers replace the per-command container boundary. */
+	readonly workers?: ToolWorkerManager;
+	/** Live stream tap (web 实况 view): fired when the main harness is created/discarded. */
+	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
+	readonly onAgentHarnessClosed?: (agentID: string) => void;
 }
 
 interface MainHandle {
@@ -581,12 +598,17 @@ export class MainAgent {
 	private async harness(): Promise<MainHandle> {
 		if (this.handle) return this.handle;
 		const { deps } = this;
-		const env = new NodeExecutionEnv({ cwd: deps.worktree });
+		const host = new NodeExecutionEnv({ cwd: deps.worktree });
+		// Tool-worker layer (same rule as the tree agents): a docker worker
+		// takes over bash; the per-command container boundary is skipped.
+		const worker = await deps.workers?.forWorkdir(deps.worktree);
+		const viaWorker = worker?.kind === "docker" ? worker : undefined;
+		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "main", "sessions");
 		// F17: the Scout's scratch directory, created idempotently.
 		const workDir = agentWorkDir(deps.runDir, "scout");
 		await mkdir(workDir, { recursive: true });
-		const store = createJsonlSessionStore({ fs: env, sessionsRoot });
+		const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: "main",
 			cwd: deps.worktree,
@@ -606,9 +628,8 @@ export class MainAgent {
 		// active allowlist (§13.10.5). The bash tool carries the Scout clamp.
 		const tools: AgentHarnessTool<any, any, any>[] = [
 			createMainBashTool(
-				() => this.handle?.phase,
 				deps.budgets.mainReconCommandTimeoutSec,
-				createIsolatedBashTool(deps.scope, deps.worktree, workDir),
+				viaWorker === undefined ? createIsolatedBashTool(deps.scope, deps.worktree, workDir) : createBashTool(),
 			),
 			createReadTool(),
 			createWriteTool(),
@@ -632,7 +653,7 @@ export class MainAgent {
 				systemPrompt: mainAgentSystemPrompt(
 					deps.scope,
 					deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
-					executionWorkDir(deps.scope, workDir),
+					viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : "/workspace",
 				),
 				streamOptions,
 				activeToolNames: [
@@ -665,6 +686,7 @@ export class MainAgent {
 			}
 			return undefined;
 		});
+		deps.onAgentHarness?.({ id: "main", role: "main" }, handle.harness);
 		this.handle = handle;
 		return handle;
 	}
@@ -682,21 +704,16 @@ export class MainAgent {
 
 	/**
 	 * One main-agent turn: resolves with the captured tool details, or
-	 * undefined on provider error, timeout, abort, or a turn that ended
-	 * without the expected tool call (the engine treats it as a failed turn,
-	 * never as evidence — §5.5). The wall-clock timer aborts the turn after
-	 * `timeoutSec` — the phase budget, not always agentTurnTimeoutSec.
+	 * undefined on provider error, abort, or a turn that ended without the
+	 * expected tool call (the engine treats it as a failed turn, never as
+	 * evidence — §5.5). Phases are capability-bounded, not time-bounded: the
+	 * phase contract is enforced by the tool allowlist (and the Scout tool-call
+	 * counter), never by a wall clock — the agent is expected to report the
+	 * moment its phase task is done. The harness streamOptions timeout remains
+	 * as the provider-level backstop.
 	 */
-	private async turn(
-		handle: MainHandle,
-		promptText: string,
-		expectedTool: string,
-		timeoutSec: number,
-	): Promise<unknown | undefined> {
+	private async turn(handle: MainHandle, promptText: string, expectedTool: string): Promise<unknown | undefined> {
 		handle.captured = undefined;
-		const timer = setTimeout(() => {
-			void handle.harness.abort();
-		}, timeoutSec * 1000);
 		try {
 			await handle.harness.prompt(promptText);
 			// The hook mutates `captured` out of band; TS narrowed it to undefined
@@ -706,34 +723,23 @@ export class MainAgent {
 			return undefined;
 		} catch {
 			return undefined;
-		} finally {
-			clearTimeout(timer);
 		}
 	}
 
 	/**
 	 * One bounded Scout pass (§13.10.5): the reconnaissance tools are active,
-	 * bounded by the wall clock (mainReconTimeoutSec), the hook-side tool
-	 * counter (mainReconMaxToolCalls), and the per-command bash clamp
-	 * (mainReconCommandTimeoutSec). Resolves with the submit_seeds details,
-	 * or undefined when the pass ended without a submission.
+	 * bounded by capability — the hook-side tool counter
+	 * (mainReconMaxToolCalls) and the per-command bash clamp
+	 * (mainReconCommandTimeoutSec) — not by a wall clock. Resolves with the
+	 * submit_seeds details, or undefined when the pass ended without a
+	 * submission.
 	 */
 	private async runScout(
 		handle: MainHandle,
 		options: { direction?: string; claimed?: readonly string[] },
 	): Promise<unknown | undefined> {
-		const { budgets } = this.deps;
-		await this.enterPhase(
-			handle,
-			{ kind: "scout", deadlineAt: Date.now() + budgets.mainReconTimeoutSec * 1000, toolCalls: 0 },
-			SCOUT_TOOLS,
-		);
-		return this.turn(
-			handle,
-			renderSeedScoutTurn(this.deps.scope, budgets, options),
-			"submit_seeds",
-			budgets.mainReconTimeoutSec,
-		);
+		await this.enterPhase(handle, { kind: "scout", toolCalls: 0 }, SCOUT_TOOLS);
+		return this.turn(handle, renderSeedScoutTurn(this.deps.scope, this.deps.budgets, options), "submit_seeds");
 	}
 
 	/**
@@ -745,14 +751,8 @@ export class MainAgent {
 		handle: MainHandle,
 		options: { strict?: boolean; direction?: string },
 	): Promise<unknown | undefined> {
-		const { budgets } = this.deps;
 		await this.enterPhase(handle, { kind: "router" }, ROUTER_TOOLS);
-		return this.turn(
-			handle,
-			renderSeedRouteTurn(this.deps.scope, budgets, options),
-			"submit_seeds",
-			budgets.mainRouteTimeoutSec,
-		);
+		return this.turn(handle, renderSeedRouteTurn(this.deps.scope, this.deps.budgets, options), "submit_seeds");
 	}
 
 	/**
@@ -788,18 +788,14 @@ export class MainAgent {
 	async patrolDecision(digest: string): Promise<ParsedPatrolDecision | undefined> {
 		const handle = await this.harness();
 		await this.enterPhase(handle, { kind: "patrol" }, PATROL_TOOLS);
-		const details = await this.turn(
-			handle,
-			renderPatrolTurn(digest),
-			"patrol_decision",
-			this.deps.budgets.agentTurnTimeoutSec,
-		);
+		const details = await this.turn(handle, renderPatrolTurn(digest), "patrol_decision");
 		if (details === undefined) return undefined;
 		return parsePatrolDecision(details);
 	}
 
 	/** §7/§14.16: abort the main agent's harness; its session stays on disk. */
 	async shutdown(): Promise<void> {
+		if (this.handle !== undefined) this.deps.onAgentHarnessClosed?.("main");
 		this.handle?.harness.requestShutdown();
 		this.handle = undefined;
 		await Promise.resolve();

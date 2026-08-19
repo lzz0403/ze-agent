@@ -10,9 +10,11 @@ import {
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
 	type Api,
+	createBashTool,
 	createJsonlSessionStore,
 	createReadTool,
 	createSessionRepository,
+	type ExecutionEnv,
 	type Model,
 	type Models,
 	NodeExecutionEnv,
@@ -20,6 +22,8 @@ import {
 	Type,
 } from "./pi.ts";
 import { verifySystemPrompt, writeupSystemPrompt } from "./prompts.ts";
+import { WorkerExecutionEnv } from "./tool-worker/env.ts";
+import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import { verifiedFlagProof } from "./tree/flag.ts";
 import type { BlackboardRecord, Budgets, Forest, IdeaPayload, Tree } from "./tree/types.ts";
 
@@ -162,7 +166,9 @@ export function resolveVerification(
 	const candidate = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const candidateFlag = candidate === undefined ? undefined : String(candidate.record.payload.candidateFlag);
 	const requiredSlots =
-		(scope.flagCount ?? 1) > 1 ? (forest.flagSlots ?? []).map((entry) => `${entry.tree}:${entry.slot}`) : [];
+		scope.flagCount === 0 || (scope.flagCount ?? 1) > 1
+			? (forest.flagSlots ?? []).map((entry) => `${entry.tree}:${entry.slot}`)
+			: [];
 	if (raw !== undefined) {
 		const normalized = normalizeVerification(raw, candidateFlag, expectedVerdict, requiredSlots);
 		if (normalized !== undefined) return normalized;
@@ -209,7 +215,7 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 		"",
 		`- Direction: ${scope.category}`,
 		`- Description: ${scope.description}`,
-		`- Target: ${scope.target === undefined ? "none (local/offline)" : `\`${scope.target}\``}`,
+		`- Target: ${scope.target === undefined ? "unspecified (description-driven)" : `\`${scope.target}\``}`,
 		`- Additional scope: ${scope.allowed.length === 0 ? "none" : scope.allowed.map((entry) => `\`${entry}\``).join(", ")}`,
 		`- Constraints: ${scope.constraints.length === 0 ? "none" : scope.constraints.join("; ")}`,
 	];
@@ -288,6 +294,8 @@ interface TerminalDeps {
 	readonly models: Models;
 	readonly model: Model<Api>;
 	readonly budgets: Budgets;
+	/** Tool-worker layer; docker workers replace the per-command container boundary. */
+	readonly workers?: ToolWorkerManager;
 }
 
 /** F13: the confirmed slots with their proof commands for verify to reproduce. */
@@ -312,9 +320,14 @@ async function terminalTurn(
 	systemPrompt: string,
 	promptText: string,
 ): Promise<unknown | undefined> {
-	const env = new NodeExecutionEnv({ cwd: deps.runDir });
+	const host = new NodeExecutionEnv({ cwd: deps.runDir });
+	// Tool-worker layer (same rule as the tree agents): a docker worker takes
+	// over verify's proof-command reruns; the container boundary is skipped.
+	const worker = await deps.workers?.forWorkdir(deps.worktree);
+	const viaWorker = worker?.kind === "docker" ? worker : undefined;
+	const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 	const sessionsRoot = join(deps.runDir, "terminal", role, "sessions");
-	const store = createJsonlSessionStore({ fs: env, sessionsRoot });
+	const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 	const session = await createSessionRepository({ store }).create({
 		id: role,
 		cwd: deps.runDir,
@@ -325,7 +338,12 @@ async function terminalTurn(
 	// F12: verify re-RUNS the proof command — bash joins read, gated by the
 	// same §13.6 scope policy hook every tree agent's bash passes through.
 	if (role === "verify")
-		tools.unshift(createIsolatedBashTool(deps.scope, deps.runDir, agentWorkDir(deps.runDir, role)), createReadTool());
+		tools.unshift(
+			viaWorker === undefined
+				? createIsolatedBashTool(deps.scope, deps.runDir, agentWorkDir(deps.runDir, role))
+				: createBashTool(),
+			createReadTool(),
+		);
 	const toolContext: RunnerToolContext = {
 		env,
 		agentID: role,
@@ -370,7 +388,8 @@ export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: F
 	const expectedSource = categoryProtocol(deps.scope).proofSource;
 	const candidate = candidateRecord(deps.forest, expectedSource, deps.scope.flagTemplate);
 	// F13 multi-slot mode: verify reproduces every confirmed slot's proof.
-	const proofs = (deps.scope.flagCount ?? 1) > 1 ? slotProofs(deps.forest) : [];
+	// F25 auto (flagCount 0) behaves the same — every confirmed slot is replayed.
+	const proofs = deps.scope.flagCount === 0 || (deps.scope.flagCount ?? 1) > 1 ? slotProofs(deps.forest) : [];
 	const verifyInput =
 		proofs.length > 0
 			? `Independently reproduce EVERY confirmed flag slot below: re-run each proof command yourself and require each candidateFlag verbatim in its fresh output; report one slotResults entry per slot.\n${JSON.stringify(proofs, null, 2)}`
