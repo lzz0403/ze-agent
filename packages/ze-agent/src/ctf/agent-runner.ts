@@ -15,10 +15,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { agentWorkDir } from "./blackboard.ts";
-import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
+import { containerBoundaryForScope, createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { type SubmitTurnResultInput, SubmitTurnResultSchema } from "./output.ts";
 import {
@@ -36,6 +36,9 @@ import {
 	type Models,
 	NodeExecutionEnv,
 	type Skill,
+	type TextContent,
+	type ToolResultEvent,
+	type ToolResultPatch,
 	type TSchema,
 	Type,
 	type Usage,
@@ -44,7 +47,7 @@ import { treeAgentSystemPrompt } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import { safeArtifactPath } from "./tree/paths.ts";
-import type { Budgets, TreeAgent } from "./tree/types.ts";
+import type { BlackboardRecord, Budgets, Tree, TreeAgent } from "./tree/types.ts";
 import type { LiveAgentRef } from "./web/live.ts";
 
 // ---------------------------------------------------------------------------
@@ -144,12 +147,89 @@ export function createSaveArtifactTool(): CtfTool<typeof SaveArtifactSchema, { p
 	};
 }
 
+const QueryBlackboardSchema = Type.Object({
+	id: Type.Optional(Type.String({ description: 'Exact record ID (e.g. "t1/r12") — returns that one record in full' })),
+	kind: Type.Optional(
+		Type.String({ description: "Filter by kind: observation|claim|idea|exhaustion|flag|tool-evidence|fact|note" }),
+	),
+	target: Type.Optional(Type.String({ description: "Filter to records carrying this target host" })),
+	limit: Type.Optional(Type.Number({ description: "Max records, newest first (default 8, hard cap 16)" })),
+});
+
+/**
+ * F26: read-only, tree-isolated blackboard pull. The §4.3 projection carries
+ * compressed summaries; this tool fetches the full record(s) behind an ID —
+ * the escape hatch that lets the projection stay small. It reads ONLY the
+ * agent's own tree blackboard (lineage[0]); other trees stay unreachable
+ * (§2.7). The file read is mediated here because the tool policy blocks
+ * agents from reading blackboard files directly.
+ */
+export function createQueryBlackboardTool(): CtfTool<typeof QueryBlackboardSchema, { count: number }> {
+	return {
+		name: "query_blackboard",
+		label: "Query blackboard",
+		description:
+			"Read-only pull from YOUR OWN tree's blackboard: one record by exact id, or a filtered list " +
+			"(kind/target, newest first). The projection is compressed on purpose — use this to fetch full " +
+			"record payloads (ancestor idea prompts, long observations) when you truly need them.",
+		parameters: QueryBlackboardSchema,
+		execute: async (_toolCallId, params, _signal, _onUpdate, context) => {
+			const root = context.lineage[0];
+			if (root === undefined) throw new Error("query_blackboard: the agent has no lineage root");
+			const path = safeArtifactPath(join(context.runDir, "trees", root), "blackboard.json");
+			let tree: Tree;
+			try {
+				tree = JSON.parse(await readFile(path, "utf8")) as Tree;
+			} catch {
+				throw new Error(`query_blackboard: no blackboard found for tree ${root}`);
+			}
+			const limit = Math.max(1, Math.min(16, Math.floor(params.limit ?? 8)));
+			const payloadTarget = (record: BlackboardRecord): string => {
+				const value = record.payload.target;
+				return typeof value === "string" ? value : "";
+			};
+			let records: BlackboardRecord[];
+			if (params.id !== undefined && params.id.trim() !== "") {
+				const record = tree.records[params.id.trim()];
+				if (record === undefined) throw new Error(`query_blackboard: no record "${params.id}" on tree ${root}`);
+				records = [record];
+			} else {
+				records = Object.values(tree.records)
+					.filter(
+						(record) =>
+							(params.kind === undefined || record.kind === params.kind) &&
+							(params.target === undefined || payloadTarget(record).includes(params.target)),
+					)
+					.sort((a, b) => b.ts - a.ts)
+					.slice(0, limit);
+			}
+			const PER_RECORD_CAP = 2000;
+			const lines = records.map((record) => {
+				let payload = JSON.stringify(record.payload);
+				if (payload.length > PER_RECORD_CAP) payload = `${payload.slice(0, PER_RECORD_CAP)}…(truncated)`;
+				return `### ${record.id} ${record.kind} by ${record.author} at ${new Date(record.ts).toISOString()}\nrefs: ${record.refs.join(", ") || "(none)"}\n${payload}`;
+			});
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text:
+							lines.length === 0
+								? `no records match (tree ${root})`
+								: `${lines.length} record(s) from tree ${root}:\n\n${lines.join("\n\n")}`,
+					},
+				],
+				details: { count: lines.length },
+			};
+		},
+	};
+}
+
 // ---------------------------------------------------------------------------
 // Policy hooks (§13.6, §14.4, §17)
 // ---------------------------------------------------------------------------
 
 const CTF_PATH_PATTERN = /(^|[\s/\\"'`])\.ctf([/\\]|$)/;
-
 type ScopeMatcher = { kind: "host"; host: string } | { kind: "cidr"; base: number; mask: number };
 
 function ipv4ToInt(ip: string): number | undefined {
@@ -345,6 +425,69 @@ export function createPolicyHook(
 }
 
 // ---------------------------------------------------------------------------
+// Tool-result spill (context economy)
+// ---------------------------------------------------------------------------
+
+/**
+ * Large tool outputs are the biggest per-turn context grower (a single
+ * nmap/curl dump can be 10K+ chars and then stays in the session verbatim).
+ * This hook spills any over-threshold text result to `<worktree>/out/` and
+ * patches the in-context content down to a head+tail excerpt pointing at the
+ * spill file, so the agent greps the full log on demand instead of carrying
+ * it in every subsequent prompt. Register it AFTER the evidence/submit
+ * listener: every `tool_result` listener sees the pre-patch event (evidence
+ * sha256/preview stay over the full output) and emitHook's
+ * last-non-undefined-wins lets this patch apply while the submit listener's
+ * own patches (terminate/rejection) survive for submit_turn_result.
+ * `details`/`isError` are left unset so the loop keeps the originals — the
+ * bash tool's built-in 50KB truncation fullOutputPath survives too.
+ */
+const TOOL_RESULT_SPILL_THRESHOLD = 1500;
+const TOOL_RESULT_SPILL_HEAD = 500;
+const TOOL_RESULT_SPILL_TAIL = 200;
+// Errors keep a longer tail — the actionable part (stack, error line) sits at the end.
+const TOOL_RESULT_SPILL_ERROR_HEAD = 200;
+const TOOL_RESULT_SPILL_ERROR_TAIL = 800;
+/** submit_turn_result is engine protocol; load_skill is a doc the agent explicitly asked for. */
+const TOOL_RESULT_SPILL_EXEMPT = new Set(["submit_turn_result", "load_skill"]);
+
+export function createToolResultSpillHook(
+	env: ExecutionEnv,
+	worktree: string,
+	agentID: string,
+	/** Worker / per-command container: the worktree is the agent's /workspace. */
+	containerized: boolean,
+): (event: ToolResultEvent) => Promise<ToolResultPatch | undefined> {
+	const flatID = agentID.replaceAll("/", "-");
+	let seq = 0;
+	return async (event) => {
+		if (TOOL_RESULT_SPILL_EXEMPT.has(event.toolName)) return undefined;
+		if (!event.content.every((item) => item.type === "text")) return undefined;
+		const output = event.content.map((item) => (item as TextContent).text).join("\n");
+		if (output.length <= TOOL_RESULT_SPILL_THRESHOLD) return undefined;
+		const name = `${flatID}-${String(++seq).padStart(4, "0")}-${event.toolName}.log`;
+		// env.writeFile lands on the host worktree even under a docker worker
+		// (WorkerExecutionEnv delegates the FileSystem half to the host), and
+		// out/ is outside .ctf/ so the §14.4 policy lets the agent read it back.
+		const written = await env.writeFile(join(worktree, "out", name), output);
+		if (!written.ok) return undefined; // keep the full output rather than lose it
+		const agentPath = containerized ? `/workspace/out/${name}` : join(worktree, "out", name).replaceAll("\\", "/");
+		const headLen = event.isError ? TOOL_RESULT_SPILL_ERROR_HEAD : TOOL_RESULT_SPILL_HEAD;
+		const tailLen = event.isError ? TOOL_RESULT_SPILL_ERROR_TAIL : TOOL_RESULT_SPILL_TAIL;
+		const omitted = output.length - headLen - tailLen;
+		const lines = output.split("\n").length;
+		return {
+			content: [
+				{
+					type: "text" as const,
+					text: `${output.slice(0, headLen)}\n\n[${omitted} chars omitted — full output (${output.length} chars, ${lines} lines) spilled to ${agentPath}; grep/sed/tail that file for details]\n\n${output.slice(-tailLen)}`,
+				},
+			],
+		};
+	};
+}
+
+// ---------------------------------------------------------------------------
 // Turn outcomes (§14.14)
 // ---------------------------------------------------------------------------
 
@@ -460,6 +603,7 @@ export class AgentRunner {
 			createSubmitTurnResultTool(),
 			createLoadSkillTool(),
 			createSaveArtifactTool(),
+			createQueryBlackboardTool(),
 		];
 		const streamOptions: AgentHarnessStreamOptions = {
 			timeoutMs: deps.budgets.agentTurnTimeoutSec * 1000,
@@ -536,6 +680,10 @@ export class AgentRunner {
 				terminate: false,
 			};
 		});
+		// Registered after the evidence/submit listener on purpose — see the
+		// factory docblock for the ordering rationale.
+		const containerized = viaWorker !== undefined || containerBoundaryForScope(deps.scope).mode === "required";
+		handle.harness.on("tool_result", createToolResultSpillHook(env, deps.worktree, agent.id, containerized));
 		deps.onAgentHarness?.({ id: agent.id, tree: agent.tree, role: "tree" }, handle.harness);
 		return handle;
 	}

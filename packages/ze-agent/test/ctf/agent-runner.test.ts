@@ -1,6 +1,6 @@
 /**
- * agent-runner.test.ts — turn contract, respawn loop, policy hooks, load_skill
- * (§13.6, §14.4, §14.12–14.15, §18).
+ * agent-runner.test.ts — turn contract, respawn loop, policy hooks, load_skill,
+ * tool-result spill (§13.6, §14.4, §14.12–14.15, §18).
  */
 
 import { mkdtemp, rm } from "node:fs/promises";
@@ -11,6 +11,7 @@ import {
 	AgentRunner,
 	createPolicyHook,
 	createSaveArtifactTool,
+	createToolResultSpillHook,
 	extractHosts,
 	hostAllowed,
 	scopeMatchers,
@@ -18,6 +19,7 @@ import {
 } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
+import { NodeExecutionEnv, type ToolResultEvent } from "../../src/ctf/pi.ts";
 import type { TreeAgent } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import {
@@ -237,6 +239,70 @@ describe("policy hooks (§13.6, §14.4)", () => {
 	it("blocks the dangerous-command denylist", () => {
 		expect(call("bash", { command: "rm -rf / --no-preserve-root" })).toMatchObject({ block: true });
 		expect(call("bash", { command: ":(){ :|:& };:" })).toMatchObject({ block: true });
+	});
+});
+
+describe("tool-result spill (context economy)", () => {
+	// 1801 chars — over the 1500 threshold.
+	const bigOutput = `${"x".repeat(900)}\n${"y".repeat(900)}`;
+	const textEvent = (toolName: string, text: string, isError = false): ToolResultEvent => ({
+		type: "tool_result",
+		toolCallId: "c1",
+		toolName,
+		input: {},
+		content: [{ type: "text", text }],
+		details: undefined,
+		isError,
+	});
+	const makeHook = (containerized = false) =>
+		createToolResultSpillHook(new NodeExecutionEnv({ cwd: worktree }), worktree, "t3/a6", containerized);
+
+	it("leaves at-threshold results untouched", async () => {
+		const hook = makeHook();
+		expect(await hook(textEvent("bash", "short output"))).toBeUndefined();
+		expect(await hook(textEvent("bash", "z".repeat(1500)))).toBeUndefined();
+	});
+
+	it("spills big results to out/ and patches content down to an excerpt", async () => {
+		const hook = makeHook(true);
+		const patch = await hook(textEvent("bash", bigOutput));
+		const text = (patch?.content?.[0] as { text: string }).text;
+		expect(text.length).toBeLessThan(1000);
+		expect(text.startsWith("x".repeat(500))).toBe(true); // head preserved
+		expect(text.endsWith("y".repeat(200))).toBe(true); // tail preserved
+		expect(text).toContain("chars omitted");
+		expect(text).toContain("/workspace/out/t3-a6-0001-bash.log"); // containerized path form
+		expect(patch?.details).toBeUndefined(); // loop keeps the original details
+		const { readFile } = await import("node:fs/promises");
+		expect(await readFile(join(worktree, "out", "t3-a6-0001-bash.log"), "utf8")).toBe(bigOutput);
+	});
+
+	it("keeps a longer tail for errors and leaves isError unset", async () => {
+		const hook = makeHook();
+		const errOutput = `${"n".repeat(2000)}\nError: boom at the very end`;
+		const patch = await hook(textEvent("bash", errOutput, true));
+		const text = (patch?.content?.[0] as { text: string }).text;
+		expect(text).toContain("Error: boom at the very end");
+		expect(patch?.isError).toBeUndefined(); // loop keeps the original flag
+	});
+
+	it("never spills submit_turn_result / load_skill or non-text content", async () => {
+		const hook = makeHook();
+		expect(await hook(textEvent("submit_turn_result", bigOutput))).toBeUndefined();
+		expect(await hook(textEvent("load_skill", bigOutput))).toBeUndefined();
+		const imageEvent: ToolResultEvent = {
+			...textEvent("read", ""),
+			content: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
+		};
+		expect(await hook(imageEvent)).toBeUndefined();
+	});
+
+	it("keeps the full output when the spill write fails", async () => {
+		const { writeFile } = await import("node:fs/promises");
+		const blocker = join(worktree, "blocker"); // a file where out/ would need a dir
+		await writeFile(blocker, "file, not a dir");
+		const hook = createToolResultSpillHook(new NodeExecutionEnv({ cwd: worktree }), blocker, "t1/a0", false);
+		expect(await hook(textEvent("bash", bigOutput))).toBeUndefined();
 	});
 });
 

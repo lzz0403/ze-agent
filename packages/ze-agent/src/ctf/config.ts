@@ -63,6 +63,8 @@ export interface ToolWorkerSettings {
 	readonly mode?: "auto" | "local" | "docker";
 	/** Worker image; defaults to ze-agent-attack:latest. */
 	readonly image?: string;
+	/** Container memory cap in MB (docker run --memory); unset = docker default. */
+	readonly memoryMb?: number;
 }
 
 export interface PlatformSettings {
@@ -237,10 +239,10 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 	}
 	if (doc.toolWorker !== undefined) {
 		if (typeof doc.toolWorker !== "object" || doc.toolWorker === null || Array.isArray(doc.toolWorker)) {
-			problems.push(`${origin}: "toolWorker" must be an object ({ mode?, image? })`);
+			problems.push(`${origin}: "toolWorker" must be an object ({ mode?, image?, memoryMb? })`);
 		} else {
 			const toolWorker = doc.toolWorker as Record<string, unknown>;
-			const parsed: { mode?: "auto" | "local" | "docker"; image?: string } = {};
+			const parsed: { mode?: "auto" | "local" | "docker"; image?: string; memoryMb?: number } = {};
 			if (toolWorker.mode !== undefined) {
 				if (toolWorker.mode !== "auto" && toolWorker.mode !== "local" && toolWorker.mode !== "docker") {
 					problems.push(`${origin}: "toolWorker.mode" must be "auto", "local", or "docker"`);
@@ -255,7 +257,19 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 					parsed.image = toolWorker.image.trim();
 				}
 			}
-			if (parsed.mode !== undefined || parsed.image !== undefined) config.toolWorker = parsed;
+			if (toolWorker.memoryMb !== undefined) {
+				if (
+					typeof toolWorker.memoryMb !== "number" ||
+					!Number.isFinite(toolWorker.memoryMb) ||
+					toolWorker.memoryMb <= 0
+				) {
+					problems.push(`${origin}: "toolWorker.memoryMb" must be a positive number (MB)`);
+				} else {
+					parsed.memoryMb = Math.floor(toolWorker.memoryMb);
+				}
+			}
+			if (parsed.mode !== undefined || parsed.image !== undefined || parsed.memoryMb !== undefined)
+				config.toolWorker = parsed;
 		}
 	}
 	if (doc.platform !== undefined) {

@@ -95,6 +95,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 	const toolWorkers = new ToolWorkerManager({
 		...(resolved.file?.toolWorker?.mode !== undefined ? { mode: resolved.file.toolWorker.mode } : {}),
 		...(resolved.file?.toolWorker?.image !== undefined ? { image: resolved.file.toolWorker.image } : {}),
+		...(resolved.file?.toolWorker?.memoryMb !== undefined ? { memoryMb: resolved.file.toolWorker.memoryMb } : {}),
 	});
 	const manager = new RunManager({
 		worktree,

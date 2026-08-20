@@ -667,8 +667,12 @@ describe("flag end (§6, §14.9/F12)", () => {
 							slot: "flag1",
 						},
 					}),
-					exhausted, // the continuation wake turn — the tree dies
+					exhausted, // the continuation wake turn — no kill yet: the derived re-exploration child is alive
+					exhausted, // the refill turn after the child's death — the tree dies
 				],
+				// F26: confirming the flag derives a re-exploration agent for the
+				// target; it reports dry with evidence (→ ledger "exhausted").
+				"t1/a1": [exhausted],
 			},
 			{},
 			{ scopeOverrides: { flagCount: 2 } },

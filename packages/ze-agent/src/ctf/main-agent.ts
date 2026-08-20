@@ -66,6 +66,7 @@ import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { ideaPayloadOf } from "./tree/merge.ts";
 import { stalledTrees, wakeTarget } from "./tree/projection.ts";
+import { hostCardLines } from "./tree/targets.ts";
 import type { Budgets, Forest, SeedProposal } from "./tree/types.ts";
 import type { LiveAgentRef } from "./web/live.ts";
 
@@ -457,6 +458,17 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 	if (claimed.length > 0) {
 		lines.push("claimed attack surface (already earned or awaiting the operator — do not re-tread):");
 		for (const line of claimed) lines.push(`  ${line}`);
+	}
+
+	// F26/F27: the attack graph — engine-maintained host cards (doors, flags,
+	// persisted access). Planting and steering decisions consult it: open
+	// ground first, never a target with a live claimedBy, and an OWNED host is
+	// entered through its proven access only.
+	const targets = forest.targets ?? [];
+	const access = forest.access ?? [];
+	if (targets.length > 0 || access.length > 0) {
+		lines.push("attack graph (one card per host; do not plant on claimed or OWNED ground):");
+		for (const line of hostCardLines(targets, access)) lines.push(`  ${line}`);
 	}
 
 	if ((forest.sharedFacts ?? []).length > 0) {

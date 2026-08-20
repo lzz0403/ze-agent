@@ -28,7 +28,9 @@ async function dropSkill(dir: string, frontmatter: string, body = "skill body\n"
 }
 
 const BUNDLED_NAMES = [
+	"ban-evasion",
 	"binary-exploitation",
+	"bruteforce-discipline",
 	"cryptanalysis",
 	"ctf-web",
 	"forensics",

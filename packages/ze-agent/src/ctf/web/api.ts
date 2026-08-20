@@ -782,6 +782,10 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 			slots: forest.flagSlots ?? [],
 			// F14: tree roots — the console groups slot occupancy per tree.
 			trees: Object.keys(forest.trees),
+			// F26: the engine-maintained target ledger (who works which host:port).
+			targets: forest.targets ?? [],
+			// F27: the persisted-access registry (attack graph owned-host cards).
+			access: forest.access ?? [],
 		});
 	}
 	if (request.method === "GET" && rest.length === 2 && rest[0] === "trees") {

@@ -20,7 +20,7 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { err, ExecutionError, ok } from "../pi.ts";
+import { ExecutionError, err, ok } from "../pi.ts";
 import type { ToolWorker, ToolWorkerExecOptions, ToolWorkerExecResult, ToolWorkerStatus } from "./types.ts";
 
 export interface DockerCliResult {
@@ -53,8 +53,12 @@ export const defaultDockerRunner: DockerRunner = (args, options) =>
 				: undefined;
 		child.stdout?.setEncoding("utf8");
 		child.stderr?.setEncoding("utf8");
-		child.stdout?.on("data", (chunk: string) => (stdout += chunk));
-		child.stderr?.on("data", (chunk: string) => (stderr += chunk));
+		child.stdout?.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stderr?.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
 		child.on("error", (cause) => {
 			if (timeout !== undefined) clearTimeout(timeout);
 			resolvePromise({ code: -1, stdout, stderr: stderr || cause.message });
@@ -74,6 +78,22 @@ export interface DockerWorkerOptions {
 	/** Daemon port inside the container. */
 	readonly containerPort?: number;
 	readonly startupTimeoutMs?: number;
+	/**
+	 * Optional container memory cap (MB) → docker run --memory. Bounds a
+	 * runaway tool (java compile, masscan) so the cgroup OOM-kills the child
+	 * instead of the whole VM killing the daemon. Unset = docker default.
+	 */
+	readonly memoryMb?: number;
+}
+
+/**
+ * F28 self-heal signature: the exec failed at the transport level because the
+ * worker container is gone (OOM-killed, daemon crash, docker restart) — as
+ * opposed to a command-level failure (nonzero exit), a timeout, or an abort.
+ */
+function isContainerDeath(error: ExecutionError): boolean {
+	if (error.code !== "spawn_error") return false;
+	return /tool-worker (?:request|stream) failed|stream ended without an exit event/.test(error.message);
 }
 
 /** Docker daemon reachability + image presence, shared by the manager probe. */
@@ -83,7 +103,10 @@ export async function probeDocker(
 ): Promise<{ ok: boolean; detail: string }> {
 	const info = await runner(["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 4000 });
 	if (info.code !== 0) {
-		return { ok: false, detail: `docker daemon 不可达：${(info.stderr || info.stdout).trim() || "docker info failed"}` };
+		return {
+			ok: false,
+			detail: `docker daemon 不可达：${(info.stderr || info.stdout).trim() || "docker info failed"}`,
+		};
 	}
 	const inspect = await runner(["image", "inspect", image, "--format", "{{.Id}}"], { timeoutMs: 4000 });
 	if (inspect.code !== 0) {
@@ -136,6 +159,7 @@ export class DockerWorker implements ToolWorker {
 	private async startContainer(): Promise<void> {
 		const port = this.options.containerPort ?? 8787;
 		const name = `ze-tool-worker-${process.pid}-${randomUUID().slice(0, 8)}`;
+		const memoryMb = this.options.memoryMb;
 		const run = await this.runner(
 			[
 				"run",
@@ -154,6 +178,9 @@ export class DockerWorker implements ToolWorker {
 				// cap_net_bind_service,cap_net_admin,cap_net_raw=eip (exec fails
 				// with EPERM). The toolchain IS the point of this container.
 				"--network=bridge",
+				// F28: bound tool memory so a runaway child is OOM-killed inside
+				// the cgroup instead of the VM OOM-killing the worker daemon.
+				...(memoryMb !== undefined && memoryMb > 0 ? [`--memory=${memoryMb}m`] : []),
 				"--publish",
 				`127.0.0.1::${port}`,
 				"--env",
@@ -205,6 +232,28 @@ export class DockerWorker implements ToolWorker {
 	}
 
 	async exec(command: string, options?: ToolWorkerExecOptions): Promise<ToolWorkerExecResult> {
+		if (options?.abortSignal?.aborted) return err(new ExecutionError("aborted", "aborted"));
+		const first = await this.execOnce(command, options);
+		if (first.ok || options?.abortSignal?.aborted) return first;
+		if (!isContainerDeath(first.error)) return first;
+		if (await this.containerAlive()) return first; // daemon alive — a request-level failure, not ours to heal
+		// F28: the container died out from under us (OOM, daemon crash, docker
+		// restart). Drop the stale handle and retry once on a fresh container —
+		// the workspace is a bind mount, so the retry loses nothing.
+		this.containerId = undefined;
+		this.baseUrl = undefined;
+		this.starting = undefined;
+		return this.execOnce(command, options);
+	}
+
+	/** docker inspect probe: is the remembered container actually running? */
+	private async containerAlive(): Promise<boolean> {
+		if (this.containerId === undefined) return false;
+		const res = await this.runner(["inspect", "-f", "{{.State.Running}}", this.containerId], { timeoutMs: 5000 });
+		return res.code === 0 && res.stdout.trim() === "true";
+	}
+
+	private async execOnce(command: string, options?: ToolWorkerExecOptions): Promise<ToolWorkerExecResult> {
 		if (options?.abortSignal?.aborted) return err(new ExecutionError("aborted", "aborted"));
 		try {
 			await this.ensureStarted();

@@ -42,16 +42,35 @@ import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { flagProofProblem } from "./tree/flag.ts";
 import { findFlagSightings, knownFlagCandidates, synthesizeSightingRecords } from "./tree/flag-sighting.ts";
 import { agentId, parseAgentId, parseRecordId, recordId } from "./tree/ids.ts";
+import {
+	citesWorkerInfra,
+	INFRA_OUTAGE_DIRECTION,
+	INFRA_OUTAGE_GUARD_MS,
+	INFRA_RECOVERY_LINE,
+	turnHasWorkerInfraError,
+} from "./tree/infra.ts";
 import { mergeRecords, validateRecord } from "./tree/merge.ts";
 import { projectionFor, wakeTarget } from "./tree/projection.ts";
 import { promoteSharedFacts } from "./tree/shared-facts.ts";
 import { synthesisEvidence, synthesisViable } from "./tree/synthesis.ts";
+import {
+	accessForHost,
+	claimTarget,
+	coverHostDoors,
+	findTarget,
+	incrementTargetFlags,
+	markTargetState,
+	targetFromText,
+	targetKeyOf,
+} from "./tree/targets.ts";
 import type {
+	AccessEntry,
 	BlackboardRecord,
 	Budgets,
 	FlagSlot,
 	Forest,
 	IdeaPayload,
+	IdeaPurpose,
 	PendingFlag,
 	RejectedFlag,
 	SeedProposal,
@@ -67,6 +86,9 @@ import { DEFAULT_PROJECTION_CAPS } from "./tree/types.ts";
 export interface Seed {
 	readonly title: string;
 	readonly prompt: string;
+	/** F27: engine-planted lateral trees carry their host + purpose onto the seed idea. */
+	readonly target?: string;
+	readonly purpose?: IdeaPurpose;
 }
 
 export type TurnKind = "task" | "refill" | "wake" | "revive";
@@ -144,6 +166,14 @@ export class Engine {
 	private pokeWaiter: (() => void) | undefined;
 	private pauseWaiters: (() => void)[] = [];
 	private flagTemplateWarned = false;
+	/** F26: (agentID|candidate) pairs already steered for a duplicate submission — one wake each, never a loop. */
+	private readonly dupSteered = new Set<string>();
+	/** F27: lateral-tree seeds queued by the access-graph hook; planted AFTER the apply critical section. */
+	private pendingLateralSeeds: Seed[] = [];
+	/** F28: consecutive turns carrying worker-outage tool errors; >=3 announces a forest-wide infra outage. */
+	private workerInfraStreak = 0;
+	/** F28: while true, exhaustion reports blaming the worker outage cannot kill ideas. */
+	private infraOutageSince?: number;
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
 	private budgets: Budgets;
@@ -240,6 +270,8 @@ export class Engine {
 					fingerprint: normalizeIdeaKey(seed.title + seed.prompt),
 					parentStep: "",
 					status: "alive",
+					...(seed.target !== undefined ? { target: seed.target } : {}),
+					...(seed.purpose !== undefined ? { purpose: seed.purpose } : {}),
 				} satisfies IdeaPayload as unknown as Record<string, unknown>,
 			};
 			const rootAgent: TreeAgent = {
@@ -265,6 +297,20 @@ export class Engine {
 			// blackboard + manifest entry in one queue slot (crash recovery can
 			// never see a tree on disk that the manifest does not list, §14.10)
 			await this.deps.store.addTree(tree);
+			// F26: the pentest doctrine puts "host:port service" in seed titles —
+			// claim the ledger entry for the fresh root agent when one parses.
+			const seedTarget = targetFromText(seed.title);
+			if (seedTarget !== undefined) {
+				const isNew = findTarget(this.forest.targets ?? [], seedTarget.target, seedTarget.port) === undefined;
+				this.forest = claimTarget(this.forest, seedTarget, { claimedBy: root }, this.now());
+				await this.deps.store.saveForest(this.forest);
+				if (isNew) {
+					this.emit(
+						"plant",
+						`target ledger: ${seedTarget.target}${seedTarget.port !== undefined ? `:${seedTarget.port}` : ""} claimed by ${root}`,
+					);
+				}
+			}
 			this.schedule(root, root, "task");
 			return { ok: true, root };
 		});
@@ -1040,6 +1086,190 @@ export class Engine {
 		if (target !== undefined) this.schedule(tree.root, target, "wake", `flag sighting ${id}`);
 	}
 
+	/**
+	 * F26: the first live agent (any tree) holding an idea of `purpose` for the
+	 * given target — the dedup guard for confirm-flag derivation. Waiting and
+	 * active agents count; failed agents still hold their (alive) idea; dead
+	 * agents release the slot.
+	 */
+	private liveDerivedAgent(purpose: IdeaPurpose, target: string, port?: string): string | undefined {
+		const key = targetKeyOf(target, port);
+		for (const tree of Object.values(this.forest.trees)) {
+			if (tree.dead) continue;
+			for (const agent of Object.values(tree.agents)) {
+				if (agent.state === "dead") continue;
+				const idea = ideaOf(tree.records[agent.ideaRecord]);
+				if (idea?.purpose === purpose && idea.target !== undefined && targetKeyOf(idea.target, idea.port) === key) {
+					return agent.id;
+				}
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * F26: an internal lead visible from a tree's foothold — the newest
+	 * asset/service/route fact naming an IP that is neither the confirmed
+	 * target nor already on the ledger. Requires a real foothold first (an
+	 * access/session fact from this tree); without one there is nothing to
+	 * pivot from. Returns undefined when there is no new lead.
+	 */
+	private internalLeadFor(tree: Tree, confirmedTarget: string): { target: string; via: string } | undefined {
+		const facts = this.forest.sharedFacts ?? [];
+		const hasFoothold = facts.some(
+			(fact) =>
+				fact.tree === tree.root && (fact.payload.factType === "access" || fact.payload.factType === "session"),
+		);
+		if (!hasFoothold) return undefined;
+		const confirmedHost = targetKeyOf(confirmedTarget).split("|")[0];
+		const seen = new Set(
+			(this.forest.targets ?? []).map((entry) => targetKeyOf(entry.target, entry.port).split("|")[0]),
+		);
+		seen.add(confirmedHost);
+		const lead = [...facts]
+			.sort((a, b) => b.ts - a.ts)
+			.find((fact) => {
+				if (!["asset", "service", "route"].includes(fact.payload.factType)) return false;
+				const host = fact.payload.address ?? fact.payload.asset ?? fact.payload.to ?? "";
+				const match = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(host);
+				return match?.[1] !== undefined && !seen.has(match[1].toLowerCase());
+			});
+		if (lead === undefined) return undefined;
+		const host = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(
+			lead.payload.address ?? lead.payload.asset ?? lead.payload.to ?? "",
+		);
+		if (host?.[1] === undefined) return undefined;
+		return { target: host[1], via: `${lead.tree}/${lead.recordId}` };
+	}
+
+	/**
+	 * F27: the first live tree planted as the lateral/post-exploitation base for
+	 * `host` (its seed idea carries purpose "lateral" + target) — the dedup
+	 * guard for access-driven tree planting. Dead trees release the slot.
+	 */
+	private lateralTreeFor(host: string): string | undefined {
+		const wanted = host.toLowerCase();
+		for (const tree of Object.values(this.forest.trees)) {
+			if (tree.dead) continue;
+			const seed = ideaOf(tree.records[tree.seedIdea]);
+			if (seed?.purpose !== "lateral" || seed.target === undefined) continue;
+			if (targetKeyOf(seed.target).split("|")[0] === wanted) return tree.root;
+		}
+		return undefined;
+	}
+
+	/**
+	 * F26: engine-authored derivation spawn — merge an idea record under
+	 * `parent` (authored in the parent's name, parentStep satisfied) and spawn
+	 * its child agent, all budget-guarded by admitChild. Runs INSIDE an apply
+	 * critical section; the caller schedules the returned child afterwards.
+	 */
+	private async deriveSpawn(
+		tree: Tree,
+		parent: TreeAgent,
+		idea: {
+			title: string;
+			prompt: string;
+			target?: string;
+			port?: string;
+			purpose: IdeaPurpose;
+			discoveredVia?: string;
+		},
+	): Promise<{ tree: Tree; childID: string } | undefined> {
+		const childID = this.admitChild(tree, parent);
+		if (childID === undefined) return undefined;
+		const parentStep = ideaOf(tree.records[parent.ideaRecord])?.title ?? "";
+		const seq = Object.keys(tree.records).reduce((max, id) => Math.max(max, parseRecordId(id)?.recordSeq ?? 0), 0);
+		const ideaRecord: BlackboardRecord = {
+			id: recordId(parseAgentId(tree.root)?.treeSeq ?? 0, seq + 1),
+			tree: tree.root,
+			lineage: parent.lineage,
+			author: parent.id,
+			kind: "idea",
+			ts: this.now(),
+			refs: [],
+			payload: {
+				title: idea.title,
+				prompt: idea.prompt,
+				fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
+				parentStep,
+				status: "alive",
+				...(idea.target !== undefined ? { target: idea.target } : {}),
+				...(idea.port !== undefined ? { port: idea.port } : {}),
+				purpose: idea.purpose,
+			} satisfies IdeaPayload as unknown as Record<string, unknown>,
+		};
+		let next = mergeRecords(tree, [ideaRecord]);
+		if (next.records[ideaRecord.id] === undefined) return undefined; // rejected (duplicate fingerprint etc.)
+		const child: TreeAgent = {
+			id: childID,
+			tree: next.root,
+			lineage: [...parent.lineage, childID],
+			parent: parent.id,
+			ideaRecord: ideaRecord.id,
+			children: [],
+			refills: 0,
+			respawns: 0,
+			consecutiveFailures: 0,
+			state: "waiting",
+			lastTurnAt: this.now(),
+		};
+		next = {
+			...next,
+			agents: {
+				...next.agents,
+				[childID]: child,
+				[parent.id]: { ...next.agents[parent.id], children: [...next.agents[parent.id].children, childID] },
+			},
+		};
+		if (idea.target !== undefined) {
+			const isNew = findTarget(this.forest.targets ?? [], idea.target, idea.port) === undefined;
+			this.forest = claimTarget(
+				this.forest,
+				{ target: idea.target, ...(idea.port !== undefined ? { port: idea.port } : {}) },
+				{ claimedBy: childID, ...(idea.discoveredVia !== undefined ? { discoveredVia: idea.discoveredVia } : {}) },
+				this.now(),
+			);
+			if (isNew) this.emit("plant", `target ledger: ${idea.target} claimed by ${childID} (${idea.purpose})`);
+		}
+		this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
+		await this.persist(next);
+		return { tree: next, childID };
+	}
+
+	/**
+	 * F26: a duplicate submission (already confirmed / already queued) is
+	 * auto-passed by the gate — steer the SUBMITTER away: append a tree
+	 * direction (projection-persistent, anti-spam via directionMentions) and
+	 * queue a wake so the message is read immediately instead of waiting on
+	 * the patrol. The agent's idea then dies by its own exhaustion report —
+	 * never a hard kill (it may hold other live work).
+	 */
+	private steerDuplicateSubmitter(tree: Tree, agentID: string, candidate: string, claimedWhere: string): void {
+		const text =
+			`The flag "${candidate}" is already claimed (${claimedWhere}) — never resubmit it. ` +
+			"Move to OPEN ground: check the target ledger in your projection for targets without a live claimedBy, " +
+			"or file exhaustion for your step (with what you tried) when no open direction remains.";
+		if (!this.directionMentions(candidate)) {
+			const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
+			this.forest = {
+				...this.forest,
+				directions: [
+					...(this.forest.directions ?? []),
+					{ id, text, tree: tree.root, at: this.now(), seededAt: this.now() },
+				],
+			};
+		}
+		// One steering wake per (agent, candidate): an agent that resubmits the
+		// same already-claimed string after being told is auto-passed silently —
+		// the persistent direction stays on the blackboard for its projection.
+		const key = `${agentID}|${candidate}`;
+		if (this.dupSteered.has(key)) return;
+		this.dupSteered.add(key);
+		this.schedule(tree.root, agentID, "wake", text);
+		this.emit("flag", `${agentID} steered away from the already-claimed "${candidate}"`);
+	}
+
 	/** Read-only view of the §14.9/F12 operator queue for the input layer/API. */
 	flagQueue(): {
 		flag?: string;
@@ -1131,6 +1361,9 @@ export class Engine {
 		const superseded = (this.forest.pendingFlags ?? []).filter(
 			(entry) => entry.recordId !== recordId && entry.tree === pending.tree && entry.slot === target,
 		);
+		// F26 derivation results: scheduled after the apply critical section.
+		const derivedSpawns: { tree: string; childID: string }[] = [];
+		const derivedWakes: { tree: string; agentID: string; note: string }[] = [];
 		await this.apply(async () => {
 			const pendingFlags = (this.forest.pendingFlags ?? []).filter(
 				(entry) => entry.recordId !== recordId && !(entry.tree === pending.tree && entry.slot === target),
@@ -1158,8 +1391,101 @@ export class Engine {
 					reason: `${pending.tree} ${target} confirmed`,
 				},
 			};
+			// F26 derivation hooks — deterministic, engine-run (never the LLM's
+			// call): the author pivots lateral, a re-exploration agent checks
+			// the target for more flags, and a lateral agent probes any
+			// internal lead the foothold exposed. The ledger's flagsConfirmed
+			// increment runs AFTER the derivation so an entry created by the
+			// derivation's own claim also counts this flag.
+			const tree = this.forest.trees[pending.tree];
+			const authorID = tree?.records[pending.recordId]?.author;
+			const author = authorID !== undefined ? tree?.agents[authorID] : undefined;
+			// A dead author idea is a dying branch — never graft derivation onto
+			// it (a live child under a dead idea would violate forward-only growth).
+			if (
+				tree !== undefined &&
+				!tree.dead &&
+				author !== undefined &&
+				author.state !== "dead" &&
+				!ideaDead(tree, author.ideaRecord)
+			) {
+				const where = `${pending.target ?? ""}${pending.port !== undefined ? `:${pending.port}` : ""}`;
+				if (
+					pending.target !== undefined &&
+					this.liveDerivedAgent("reexplore", pending.target, pending.port) === undefined
+				) {
+					// F27: flags belong to the HOST, not the port — hand the
+					// re-exploration agent every access the forest already holds on
+					// this host so it enumerates from inside instead of re-breaking
+					// doors from zero.
+					const hostKey = targetKeyOf(pending.target).split("|")[0] ?? "";
+					const hostAccess = accessForHost(this.forest.access ?? [], hostKey);
+					const accessNote =
+						hostAccess.length > 0
+							? `The forest ALREADY holds access on this host — reuse it, never re-exploit from zero:\n${hostAccess
+									.map((access) => `- [${access.recordId}] ${access.accessKind}: ${access.usage}`)
+									.join("\n")}\n`
+							: "";
+					const spawned = await this.deriveSpawn(tree, author, {
+						title: `Re-explore ${where} for more flags`,
+						prompt:
+							`The flag "${pending.candidateFlag}" (record ${recordId}) was operator-CONFIRMED on ${where} — that ground is claimed; never resubmit that string. ` +
+							`This HOST may hold MORE flags (other services, other users, privilege escalation to root, other flag file locations) — flags belong to the host, not to the port that yielded this one. ` +
+							accessNote +
+							`Enumerate from INSIDE wherever access exists (flag files, configs, databases, other users, local services); only sweep ports/services from outside for doors nobody entered yet. ` +
+							`Submit every NEW flag you find with its own slot and soft context. ` +
+							`If after genuine attempts nothing new exists, file exhaustion with the four mandatory fields listing exactly what you tried — the engine marks the target exhausted ONLY on an evidenced exhaustion report, and the claim re-opens when fresh work disproves it.`,
+						target: pending.target,
+						...(pending.port !== undefined ? { port: pending.port } : {}),
+						purpose: "reexplore",
+					});
+					if (spawned !== undefined) {
+						derivedSpawns.push({ tree: spawned.tree.root, childID: spawned.childID });
+						this.emit(
+							"flag",
+							`derived re-exploration agent ${spawned.childID} for ${where} (more flags possible)`,
+						);
+					}
+				}
+				const lead = pending.target !== undefined ? this.internalLeadFor(tree, pending.target) : undefined;
+				if (lead !== undefined && this.liveDerivedAgent("lateral", lead.target) === undefined) {
+					const spawned = await this.deriveSpawn(tree, author, {
+						title: `Lateral recon of internal host ${lead.target}`,
+						prompt:
+							`Your tree's foothold exposed an internal lead: ${lead.target} (surfaced by record ${lead.via}). ` +
+							`Enumerate this host from your foothold: reachability, port scan, service identification, then exploitation hypotheses. ` +
+							`This host is YOURS — the target ledger claims it for you; other agents steer away. ` +
+							`Submit any flag it yields with slot + soft context (target ${lead.target}), and decompose follow-up children per discovered service. ` +
+							`Stay inside the confirmed scope — if the host proves unreachable or out of scope, file exhaustion with what you tried.`,
+						target: lead.target,
+						purpose: "lateral",
+						discoveredVia: lead.via,
+					});
+					if (spawned !== undefined) {
+						derivedSpawns.push({ tree: spawned.tree.root, childID: spawned.childID });
+						this.emit(
+							"flag",
+							`derived lateral agent ${spawned.childID} for internal lead ${lead.target} (via ${lead.via})`,
+						);
+					}
+				}
+				derivedWakes.push({
+					tree: tree.root,
+					agentID: author.id,
+					note:
+						`Your flag "${pending.candidateFlag}" was CONFIRMED on ${where !== "" ? where : "your target"}. ` +
+						"Pivot now: enumerate this host's remaining services, and probe internal reachability (arp, routes, /etc/hosts, looted credentials — inside the confirmed scope). " +
+						'For EVERY newly reachable host:port, decompose a child idea with its target/port set and purpose "lateral". ' +
+						"Check the target ledger in your projection: open ground first, never a target with a live claimedBy.",
+				});
+			}
+			if (pending.target !== undefined) {
+				this.forest = incrementTargetFlags(this.forest, pending.target, pending.port, this.now());
+			}
 			await this.deps.store.saveForest(this.forest);
 		});
+		for (const spawn of derivedSpawns) this.schedule(spawn.tree, spawn.childID, "task");
+		for (const wake of derivedWakes) this.schedule(wake.tree, wake.agentID, "wake", wake.note);
 		for (const entry of superseded) {
 			this.emit(
 				"flag",
@@ -1363,6 +1689,18 @@ export class Engine {
 			validateSubmission,
 		);
 		await this.apply(() => this.applyOutcome(turn, agent.id, outcome, respawns));
+		// F27: plant access-driven lateral trees OUTSIDE the apply critical
+		// section (plantSeed re-enters apply; calling it inside would deadlock).
+		const lateralSeeds = this.pendingLateralSeeds.splice(0);
+		for (const seed of lateralSeeds) {
+			const root = await this.plantSeed(seed);
+			this.emit(
+				"plant",
+				root !== undefined
+					? `lateral tree ${root} planted for OWNED host ${seed.target} (enters via persisted access)`
+					: `lateral tree for ${seed.target} refused by admission (budget/duplicate)`,
+			);
+		}
 	}
 
 	/** Serialized in-memory mutation (mirrors the store's merge queue, §14.13). */
@@ -1394,6 +1732,55 @@ export class Engine {
 
 	// -- outcome handling -------------------------------------------------------
 
+	/**
+	 * F28: watch every records turn for worker-outage tool errors. Three
+	 * consecutive turns carrying a dead-worker bash result announce a
+	 * forest-wide infra outage (a direction into every live tree + a patrol
+	 * line); the first clean turn after an outage announces recovery. While
+	 * the outage is active, exhaustion reports blaming it cannot kill ideas
+	 * (bounded by INFRA_OUTAGE_GUARD_MS so a never-recovering worker cannot
+	 * keep the forest alive forever).
+	 */
+	private trackWorkerInfra(outcome: Extract<TurnOutcome, { type: "records" }>): void {
+		if (!turnHasWorkerInfraError(outcome.toolEvidence)) {
+			// Recovery is announced only on POSITIVE proof (a bash call actually
+			// succeeded); a turn that never touched bash leaves the state alone.
+			if (outcome.toolEvidence.some((event) => event.tool === "bash" && !event.isError)) {
+				this.workerInfraStreak = 0;
+				if (this.infraOutageSince !== undefined) {
+					this.infraOutageSince = undefined;
+					this.emit("patrol", INFRA_RECOVERY_LINE);
+				}
+			}
+			return;
+		}
+		this.workerInfraStreak += 1;
+		if (this.workerInfraStreak < 3 || this.infraOutageSince !== undefined) return;
+		this.infraOutageSince = this.now();
+		this.emit(
+			"patrol",
+			"INFRA OUTAGE suspected: bash tool-worker failing across agents — trees steered to retry with backoff, exhaustion-by-outage suspended",
+		);
+		for (const tree of Object.values(this.forest.trees)) {
+			if (tree.dead) continue;
+			const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
+			this.forest = {
+				...this.forest,
+				directions: [
+					...(this.forest.directions ?? []),
+					{ id, text: INFRA_OUTAGE_DIRECTION, tree: tree.root, at: this.now(), seededAt: this.now() },
+				],
+			};
+		}
+	}
+
+	/** F28: an exhaustion report blaming an ACTIVE, recent infra outage must not kill its idea. */
+	private exhaustionBlockedByOutage(exhaustion: BlackboardRecord): boolean {
+		if (this.infraOutageSince === undefined) return false;
+		if (this.now() - this.infraOutageSince > INFRA_OUTAGE_GUARD_MS) return false;
+		return citesWorkerInfra(JSON.stringify(exhaustion.payload));
+	}
+
 	private async applyOutcome(
 		turn: ScheduledTurn,
 		agentID: string,
@@ -1424,6 +1811,7 @@ export class Engine {
 		for (const rejection of outcome.rejections) {
 			this.emit("rejection", `${agentID}: ${rejection}`);
 		}
+		this.trackWorkerInfra(outcome);
 
 		const normalized = normalizeTurnOutput(outcome.details, {
 			tree,
@@ -1489,15 +1877,135 @@ export class Engine {
 			const proposesLiveChild = records.some(
 				(record) => record.kind === "idea" && record.author === agentID && ideaOf(record)?.status === "alive",
 			);
-			if (!proposesLiveChild && !ideaDead(next, ownIdea) && childrenDead(next, ownIdea) && exhaustion) {
+			// F28: exhaustion that blames an active worker outage is deferred —
+			// the idea stays alive and the agent retries after the worker heals.
+			if (
+				!proposesLiveChild &&
+				!ideaDead(next, ownIdea) &&
+				childrenDead(next, ownIdea) &&
+				exhaustion &&
+				!this.exhaustionBlockedByOutage(exhaustion)
+			) {
 				const evidence = this.deathEvidence(next, ownIdea, exhaustion.id);
 				next = killIdea(next, ownIdea, { reason: "agent exhausted: no new idea", evidence, at: this.now() });
+				// F26: an evidenced exhaustion report from a re-exploration agent
+				// marks its target exhausted (suspected dry) — a fresh claim
+				// re-opens it, so the main agent/operator can always override.
+				const dying = ideaOf(next.records[ownIdea]);
+				if (dying?.purpose === "reexplore" && dying.target !== undefined) {
+					this.forest = markTargetState(this.forest, dying.target, dying.port, "exhausted", this.now());
+					this.emit(
+						"patrol",
+						`target ledger: ${dying.target}${dying.port !== undefined ? `:${dying.port}` : ""} marked exhausted — re-exploration by ${agentID} reported dry (${exhaustion.id})`,
+					);
+				}
 			}
 		}
 
 		const before = next;
 		next = mergeRecords(next, records);
+		// F26: capture the fact registry before promotion so NEW foothold facts
+		// (access/session/credential) published this turn can bounce the author
+		// straight back to depth work — a milestone, not the end (same wake
+		// pattern as the gate-passed flag continuation).
+		const factKeysBefore = new Set((this.forest.sharedFacts ?? []).map((fact) => fact.key));
 		this.forest = promoteSharedFacts(this.forest, next, records);
+		const newFootholds = (this.forest.sharedFacts ?? []).filter(
+			(fact) =>
+				!factKeysBefore.has(fact.key) &&
+				(fact.payload.factType === "access" ||
+					fact.payload.factType === "session" ||
+					fact.payload.factType === "credential"),
+		);
+
+		// F27 attack graph: a NEW access fact registers a persisted-access entry
+		// on the forest graph (cross-tree shared, like flags). A PROVEN entry
+		// (reentryProven — the agent demonstrated re-entry) marks the host OWNED:
+		// every ledger door on it flips to "covered", their live claimants get
+		// steered to open ground, and one lateral tree is planted to enter via
+		// the persisted access (planted after this apply critical section).
+		const newAccessFacts = (this.forest.sharedFacts ?? []).filter(
+			(fact) => !factKeysBefore.has(fact.key) && fact.payload.factType === "access",
+		);
+		const accessSteers: { tree: string; agentID: string; note: string }[] = [];
+		for (const fact of newAccessFacts) {
+			const payload = fact.payload;
+			const host = (payload.address ?? payload.asset ?? payload.subject ?? "").trim();
+			if (host === "") continue;
+			const entry: AccessEntry = {
+				host,
+				...(payload.port !== undefined ? { port: String(payload.port) } : {}),
+				accessKind: payload.accessKind ?? "other",
+				usage: payload.usage ?? "",
+				...(payload.endpoint !== undefined ? { endpoint: payload.endpoint } : {}),
+				...(payload.scriptPath !== undefined ? { scriptPath: payload.scriptPath } : {}),
+				reentryProven: payload.reentryProven === true,
+				recordId: `${fact.tree}/${fact.recordId}`,
+				tree: fact.tree,
+				agentID,
+				at: this.now(),
+			};
+			if ((this.forest.access ?? []).some((existing) => existing.recordId === entry.recordId)) continue;
+			this.forest = { ...this.forest, access: [...(this.forest.access ?? []), entry] };
+			this.emit(
+				"plant",
+				`attack graph: ${host} access registered (${entry.accessKind}, ${entry.reentryProven ? "PROVEN" : "unverified"}, via ${entry.recordId})`,
+			);
+			if (!entry.reentryProven) continue; // unverified access informs but neither covers nor spawns
+			const covered = coverHostDoors(this.forest, host, this.now());
+			this.forest = covered.forest;
+			for (const door of covered.covered) {
+				const claimant = door.claimedBy;
+				if (claimant === undefined || claimant === agentID) continue;
+				// the claimant may live in ANOTHER tree — find it by agent id
+				const doorTree = Object.values(this.forest.trees).find((candidate) => candidate.agents[claimant]);
+				const doorAgent = doorTree?.agents[claimant];
+				if (doorTree === undefined || doorTree.dead || doorAgent === undefined || doorAgent.state === "dead")
+					continue;
+				const where = `${door.target}${door.port !== undefined ? `:${door.port}` : ""}`;
+				const text =
+					`Host ${host} is OWNED — proven ${entry.accessKind} access persists via ${entry.recordId}: ${entry.usage}. ` +
+					`Your door ${where} is now redundant: do NOT re-exploit ${host} from outside; the persisted access is the master key. ` +
+					`Move to OPEN ground (the attack graph in your projection) or file exhaustion for your step listing what you tried.`;
+				const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
+				this.forest = {
+					...this.forest,
+					directions: [
+						...(this.forest.directions ?? []),
+						{ id, text, tree: doorTree.root, at: this.now(), seededAt: this.now() },
+					],
+				};
+				accessSteers.push({ tree: doorTree.root, agentID: claimant, note: text });
+			}
+			if (covered.covered.length > 0) {
+				this.emit(
+					"plant",
+					`attack graph: ${host} OWNED — ${covered.covered.length} door(s) covered, claimants steered away`,
+				);
+			}
+			if (
+				this.lateralTreeFor(host) === undefined &&
+				!this.pendingLateralSeeds.some((seed) => seed.target === host)
+			) {
+				const accessLines = accessForHost(this.forest.access ?? [], host)
+					.map(
+						(access) =>
+							`- [${access.recordId}] ${access.accessKind}${access.reentryProven ? " (PROVEN)" : ""}: ${access.usage}`,
+					)
+					.join("\n");
+				this.pendingLateralSeeds.push({
+					title: `Post-exploitation of OWNED host ${host} (lateral base)`,
+					prompt:
+						`Host ${host} is OWNED — your forest holds persisted access. Do NOT re-exploit it from outside; enter through the persisted access:\n${accessLines}\n` +
+						`Your job is post-exploitation end to end: enumerate the host from inside (flag files, configs, databases, other users, privilege escalation to root if not already), hunt EVERY remaining flag on this host (submit each with slot + soft context target ${host}), loot credentials, and map internal reachability. ` +
+						`Reachability mapping is ACTIVE, not config-only: read ip route / arp / netstat / /etc/hosts / hostname -I, then lightly sweep every segment you discover (a /24 nc or ping sweep, or nmap -sn) and probe the services configs claim exist — never report an internal target as reachable from config evidence alone. ` +
+						`For EVERY newly reachable internal host:port, decompose a child idea with target/port set and purpose "lateral" — one child per new target. ` +
+						`If the persisted access proves dead (entry closed, key rotated), report it in an observation, re-establish access the same way if you can, and file exhaustion only when no path remains.`,
+					target: host,
+					purpose: "lateral",
+				});
+			}
+		}
 
 		// spawn children for accepted new ideas (§14.7 admission control).
 		// F15: a turn landing after an operator shutdown must not spawn — the
@@ -1538,6 +2046,27 @@ export class Engine {
 				},
 			};
 			spawned.push(childID);
+			// F26: an idea naming a target claims it in the forest ledger for the
+			// freshly spawned child — this is how the forest sees who works what.
+			const ideaPayload = ideaOf(idea);
+			if (ideaPayload?.target !== undefined) {
+				const isNew = findTarget(this.forest.targets ?? [], ideaPayload.target, ideaPayload.port) === undefined;
+				this.forest = claimTarget(
+					this.forest,
+					{ target: ideaPayload.target, ...(ideaPayload.port !== undefined ? { port: ideaPayload.port } : {}) },
+					{
+						claimedBy: childID,
+						...(ideaPayload.purpose === "lateral" ? { discoveredVia: idea.id } : {}),
+					},
+					this.now(),
+				);
+				if (isNew) {
+					this.emit(
+						"plant",
+						`target ledger: ${ideaPayload.target}${ideaPayload.port !== undefined ? `:${ideaPayload.port}` : ""} claimed by ${childID}${ideaPayload.purpose === "lateral" ? ` (lateral, via ${idea.id})` : ""}`,
+					);
+				}
+			}
 		}
 
 		// §14.9/F12 two-stage flag gate, stage one: a candidate that passes the
@@ -1664,11 +2193,18 @@ export class Engine {
 						"flag",
 						`${record.id} auto-passed: duplicate of confirmed slot ${confirmedDup.slot} in ${confirmedDup.tree}`,
 					);
+					this.steerDuplicateSubmitter(
+						next,
+						agentID,
+						candidateFlag,
+						`confirmed slot ${confirmedDup.slot} in ${confirmedDup.tree}`,
+					);
 					continue;
 				}
 				const pendingDup = (this.forest.pendingFlags ?? []).find((entry) => entry.candidateFlag === candidateFlag);
 				if (pendingDup !== undefined) {
 					this.emit("flag", `${record.id} auto-passed: duplicate of pending ${pendingDup.recordId}`);
+					this.steerDuplicateSubmitter(next, agentID, candidateFlag, `pending candidate ${pendingDup.recordId}`);
 					continue;
 				}
 				if ((this.forest.pendingFlags ?? []).some((entry) => entry.recordId === record.id)) continue;
@@ -1743,6 +2279,29 @@ export class Engine {
 		for (const childID of spawned) {
 			this.schedule(next.root, childID, "task");
 		}
+		// F27: claimants of covered doors are woken so the steering direction is
+		// read immediately instead of waiting on the patrol.
+		for (const steer of accessSteers) {
+			this.schedule(steer.tree, steer.agentID, "wake", steer.note);
+		}
+
+		// F26 milestone continuation: a turn that established a foothold (new
+		// access/session/credential fact) bounces the author straight back to
+		// depth work instead of parking until the patrol notices. Fact-key dedup
+		// makes this fire once per distinct foothold; schedule() dedups against
+		// a continuation wake already queued by the flag gate this same turn.
+		if (newFootholds.length > 0 && !ideaDead(next, agent.ideaRecord) && !next.dead) {
+			const kinds = [...new Set(newFootholds.map((fact) => fact.payload.factType))].join("/");
+			this.schedule(
+				next.root,
+				agentID,
+				"wake",
+				`You just established a foothold (new ${kinds} fact). Milestone, not the end — push deeper NOW: ` +
+					"check whoami and escalate privileges if not root, hunt further flags on this host, loot credentials, " +
+					'and enumerate internal reachability (arp, routes, /etc/hosts). For EVERY newly reachable host:port decompose a child idea with target/port set and purpose "lateral" — one child per new target.',
+			);
+			this.emit("wake", `${agentID} queued to push deeper after new foothold fact(s): ${kinds}`);
+		}
 
 		// percolation driver (§5)
 		if (ideaDead(next, agent.ideaRecord)) {
@@ -1798,7 +2357,7 @@ export class Engine {
 	}
 
 	/** §14.7 spawn-time admission: depth / per-tree / total budgets. */
-	private admitChild(tree: Tree, parent: TreeAgent, _idea: BlackboardRecord): string | undefined {
+	private admitChild(tree: Tree, parent: TreeAgent, _idea?: BlackboardRecord): string | undefined {
 		const budgets = this.budgets;
 		if (parent.lineage.length + 1 > budgets.maxDepth) return undefined;
 		if (Object.keys(tree.agents).length >= budgets.maxNodesPerTree) return undefined;

@@ -93,6 +93,12 @@ export function projectionFor(
 			.sort((a, b) => b.at - a.at)
 			.slice(0, caps.directions),
 		toolEvidence: toolEvidence.slice(0, caps.toolEvidence),
+		// F26: the target ledger is forest-wide shared memory (like confirmed
+		// flags) — every projection carries it so agents see who works what.
+		targets: [...(forest?.targets ?? [])].sort((a, b) => b.updatedAt - a.updatedAt),
+		// F27: the persisted-access registry rides along — the attack-graph
+		// rendering joins it with the ledger per host.
+		access: forest?.access ?? [],
 	};
 }
 

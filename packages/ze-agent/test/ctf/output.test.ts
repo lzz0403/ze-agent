@@ -160,6 +160,86 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		expect(payload.status).toBe("alive");
 	});
 
+	it("F26: idea soft context (target/port/purpose) passes through trimmed; an unknown purpose is dropped", () => {
+		const result = normalizeTurnOutput(
+			{
+				action: "decomposed",
+				ideas: [
+					{
+						title: "Lateral recon",
+						prompt: "enumerate the internal host",
+						parentStep: "Probe the login parameter surface",
+						target: "  10.0.0.5 ",
+						port: " 8080 ",
+						purpose: "lateral",
+					},
+					{
+						title: "Service probe",
+						prompt: "probe the web service",
+						parentStep: "Probe the login parameter surface",
+						target: "10.0.0.6",
+						purpose: "sideways", // not in the F26 vocabulary → dropped, not rejected
+					},
+				],
+			},
+			ctx(),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.records).toHaveLength(2);
+		expect(result.records[0].payload).toMatchObject({ target: "10.0.0.5", port: "8080", purpose: "lateral" });
+		// the fingerprint ignores the soft context (dedup stays on title+prompt)
+		expect((result.records[0].payload as { fingerprint: string }).fingerprint).toBe(
+			normalizeIdeaKey("Lateral recon" + "enumerate the internal host"),
+		);
+		expect(result.records[1].payload).toMatchObject({ target: "10.0.0.6" });
+		expect((result.records[1].payload as Record<string, unknown>).purpose).toBeUndefined();
+	});
+
+	it("F27: an access fact without usage/accessKind is rejected with guidance; a complete one passes", () => {
+		const base = {
+			factType: "access",
+			subject: "10.0.0.5",
+			asset: "10.0.0.5",
+			level: "root",
+			method: "shiro rememberMe RCE",
+			evidence: [{ quote: "uid=0(root) gid=0(root)" }],
+		};
+		const missing = normalizeTurnOutput({ action: "executed", facts: [base] }, ctx());
+		expect(missing.ok).toBe(true); // per-entry rejection, not a whole-turn failure
+		expect(missing.rejected).toHaveLength(1);
+		expect(missing.rejected[0].reason).toContain("usage");
+		expect(missing.records).toHaveLength(0);
+
+		const complete = normalizeTurnOutput(
+			{
+				action: "executed",
+				facts: [
+					{
+						...base,
+						accessKind: "ssh-key",
+						usage: "ssh -i /workspace/id_root root@10.0.0.5",
+						scriptPath: "/workspace/exrop_rootread.py",
+						reentryProven: true,
+					},
+				],
+			},
+			ctx(),
+		);
+		expect(complete.ok).toBe(true);
+		if (!complete.ok) return;
+		expect(complete.rejected).toHaveLength(0);
+		// the fact record + the quote-filed observation it cites
+		const fact = complete.records.find((record) => record.kind === "fact");
+		expect(fact?.payload).toMatchObject({
+			factType: "access",
+			accessKind: "ssh-key",
+			usage: "ssh -i /workspace/id_root root@10.0.0.5",
+			scriptPath: "/workspace/exrop_rootread.py",
+			reentryProven: true,
+		});
+	});
+
 	it("a valid exhaustion carries all four §5.1 fields", () => {
 		const result = normalizeTurnOutput(
 			{

@@ -11,7 +11,9 @@ import { AgentRunner } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
 import { Engine, type EngineEvent } from "../../src/ctf/engine.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
+import { ExecutionError } from "../../src/ctf/pi.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
+import { findTarget } from "../../src/ctf/tree/targets.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import {
 	createScriptedModels,
@@ -47,11 +49,12 @@ async function makeEngine(
 	scripts: Record<string, ScriptStep[]>,
 	budgetOverrides: Partial<Budgets> = {},
 	scopeOverrides: Partial<ConfirmedScope> = {},
+	workers?: import("../../src/ctf/tool-worker/manager.ts").ToolWorkerManager,
 ) {
 	const scope: ConfirmedScope = { ...SCOPE, ...scopeOverrides };
 	const budgets: Budgets = { ...DEFAULT_BUDGETS, ...budgetOverrides };
 	const store = await BlackboardStore.createRun(worktree, `run-${Math.random().toString(36).slice(2, 8)}`, budgets);
-	const { models, model, calls } = createScriptedModels(scripts);
+	const { models, model, calls, leftovers } = createScriptedModels(scripts);
 	const runner = new AgentRunner({
 		worktree,
 		runDir: store.run.runDir,
@@ -60,11 +63,12 @@ async function makeEngine(
 		models,
 		model,
 		budgets,
+		...(workers !== undefined ? { workers } : {}),
 		systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
 	});
 	const events: EngineEvent[] = [];
 	const engine = await Engine.open({ store, runner, budgets, scope, now: () => 5000, onEvent: (e) => events.push(e) });
-	return { engine, store, runner, calls, events };
+	return { engine, store, runner, calls, leftovers, events };
 }
 
 const decompose = (...titles: string[]): ScriptStep =>
@@ -920,7 +924,7 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 	});
 
 	it("F16: a value already queued elsewhere in the forest is auto-passed (no queue, no continuation)", async () => {
-		const { engine, calls, events } = await makeEngine(
+		const { engine, events } = await makeEngine(
 			{
 				"t1/a0": [submit({ action: "flag", solutionProof: slotProof("flag1", "flag{same}") }), executedStep],
 				"t2/a0": [submit({ action: "flag", solutionProof: slotProof("flag1", "flag{same}") })],
@@ -937,9 +941,19 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 		expect(events.some((e) => e.type === "flag" && e.message.includes("auto-passed: duplicate of pending"))).toBe(
 			true,
 		);
-		// an auto-pass is not a gate pass: no continuation wake for t2
-		expect(calls.get("t2/a0")).toHaveLength(1);
+		// an auto-pass is not a gate pass: no CONTINUATION wake for t2 — but F26
+		// steers the duplicate submitter exactly once (one direction + one wake;
+		// call counts are unreliable here — the steering wake turn hits the
+		// script exhaustion error and burns the respawn budget).
 		expect(events.some((e) => e.type === "flag" && e.message.includes("t2/a0 queued to push deeper"))).toBe(false);
+		expect(
+			events.filter((e) => e.type === "flag" && e.message.includes("steered away from the already-claimed")),
+		).toHaveLength(1);
+		expect(
+			(engine.state.directions ?? []).some(
+				(direction) => direction.tree === "t2/a0" && direction.text.includes("flag{same}"),
+			),
+		).toBe(true);
 	});
 
 	it("F16: a value already confirmed (any tree, any slot) is auto-passed — never a rejection", async () => {
@@ -968,6 +982,133 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 		).toBe(true);
 		// an auto-pass leaves no trace in the rejection list
 		expect(engine.state.rejectedFlags ?? []).toHaveLength(0);
+	});
+
+	it("F26: confirming a candidate with a target derives a re-exploration agent and counts the ledger flag", async () => {
+		const { engine, events } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "flag", solutionProof: slotProof("flag1", "flag{one}") }),
+					executedStep, // the continuation wake turn
+					executedStep, // the confirm-time pivot wake turn
+					submit({ action: "flag", solutionProof: slotProof("flag2", "flag{two}") }), // manual wake
+					executedStep, // the second continuation wake turn
+					executedStep, // the second pivot wake turn
+				],
+				"t1/a1": [executedStep], // the derived re-exploration agent's first turn
+			},
+			{ maxConcurrentAgents: 1 },
+			{ flagCount: 2 },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(1);
+
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+		await engine.runUntilQuiescent();
+
+		// the ledger entry: claimed by the derived re-exploration agent, one confirmed flag counted
+		const entry = (engine.state.targets ?? []).find((candidate) => candidate.target === "https://target.htb");
+		expect(entry).toMatchObject({ flagsConfirmed: 1, state: "claimed", claimedBy: "t1/a1" });
+		// the derived agent owns a purpose-reexplore idea under the flag author
+		const child = engine.state.trees["t1/a0"].agents["t1/a1"];
+		expect(child?.parent).toBe("t1/a0");
+		expect(engine.state.trees["t1/a0"].records[child!.ideaRecord]?.payload).toMatchObject({
+			purpose: "reexplore",
+			target: "https://target.htb",
+		});
+		expect(events.some((e) => e.type === "flag" && e.message.includes("derived re-exploration agent t1/a1"))).toBe(
+			true,
+		);
+
+		// a second confirmation on the same target counts the ledger but does NOT
+		// derive again — the live re-exploration agent already holds that ground.
+		expect((await engine.wake("t1/a0")).ok).toBe(true);
+		await engine.runUntilQuiescent();
+		expect(engine.state.pendingFlags).toHaveLength(1);
+		expect((await engine.confirmFlag(engine.state.pendingFlags![0].recordId)).ok).toBe(true);
+		await engine.runUntilQuiescent();
+		expect(
+			(engine.state.targets ?? []).find((candidate) => candidate.target === "https://target.htb")?.flagsConfirmed,
+		).toBe(2);
+		expect(Object.keys(engine.state.trees["t1/a0"].agents).sort()).toEqual(["t1/a0", "t1/a1"]);
+	});
+
+	it("F27: a proven access fact owns the host — graph entry, covered doors, claimant steering, lateral tree", async () => {
+		const accessFact = {
+			factType: "access",
+			subject: "10.0.0.5",
+			asset: "10.0.0.5",
+			level: "root",
+			method: "ROP shell via exrop",
+			accessKind: "ssh-key",
+			usage: "ssh -i /workspace/id_root root@10.0.0.5",
+			reentryProven: true,
+			evidence: [{ quote: "uid=0(root) gid=0(root)" }],
+		};
+		const { engine, events } = await makeEngine(
+			{
+				"t1/a0": [submit({ action: "executed", facts: [accessFact] }), executedStep], // +foothold milestone wake
+				"t2/a0": [executedStep], // the covered-door steering wake
+				"t3/a0": [executedStep], // the planted lateral tree's root turn
+			},
+			{ maxConcurrentAgents: 1 },
+		);
+		await engine.plantSeed({ title: "10.0.0.5:8080 web service", prompt: "probe the web door" });
+		await engine.plantSeed({ title: "10.0.0.5:22 ssh service", prompt: "probe the ssh door" });
+		await engine.runUntilQuiescent();
+
+		// the attack graph carries the persisted access with its re-entry usage
+		expect(engine.state.access).toHaveLength(1);
+		expect(engine.state.access?.[0]).toMatchObject({
+			host: "10.0.0.5",
+			accessKind: "ssh-key",
+			usage: "ssh -i /workspace/id_root root@10.0.0.5",
+			reentryProven: true,
+			tree: "t1/a0",
+		});
+		// both doors of the owned host are covered — outside re-exploitation is redundant
+		expect(findTarget(engine.state.targets ?? [], "10.0.0.5", "8080")?.state).toBe("covered");
+		expect(findTarget(engine.state.targets ?? [], "10.0.0.5", "22")?.state).toBe("covered");
+		// the other door's claimant was steered (persistent direction + wake)
+		expect(
+			(engine.state.directions ?? []).some(
+				(direction) => direction.tree === "t2/a0" && direction.text.includes("OWNED"),
+			),
+		).toBe(true);
+		// a lateral tree was planted, seeded with the access usage
+		const lateralRoot = Object.keys(engine.state.trees).find((root) => root !== "t1/a0" && root !== "t2/a0");
+		expect(lateralRoot).toBe("t3/a0");
+		const seedIdea = engine.state.trees["t3/a0"].records[engine.state.trees["t3/a0"].seedIdea];
+		expect(seedIdea?.payload).toMatchObject({ purpose: "lateral", target: "10.0.0.5" });
+		expect(String(seedIdea?.payload.prompt)).toContain("ssh -i /workspace/id_root root@10.0.0.5");
+		expect(events.some((e) => e.type === "plant" && e.message.includes("attack graph: 10.0.0.5 OWNED"))).toBe(true);
+		expect(events.some((e) => e.type === "plant" && e.message.includes("lateral tree t3/a0 planted"))).toBe(true);
+	});
+
+	it("F27: an unproven access fact registers as UNVERIFIED — no cover, no lateral tree", async () => {
+		const accessFact = {
+			factType: "access",
+			subject: "10.0.0.5",
+			asset: "10.0.0.5",
+			level: "user",
+			method: "ROP shell (dies on disconnect)",
+			accessKind: "exploit-rerun",
+			usage: "python3 /workspace/exrop_pwn.py",
+			evidence: [{ quote: "got a shell as www-data" }],
+		};
+		const { engine, events } = await makeEngine(
+			{ "t1/a0": [submit({ action: "executed", facts: [accessFact] }), executedStep] },
+			{ maxConcurrentAgents: 1 },
+		);
+		await engine.plantSeed({ title: "10.0.0.5:8080 web service", prompt: "probe the web door" });
+		await engine.runUntilQuiescent();
+
+		expect(engine.state.access).toHaveLength(1);
+		expect(engine.state.access?.[0]).toMatchObject({ host: "10.0.0.5", reentryProven: false });
+		expect(findTarget(engine.state.targets ?? [], "10.0.0.5", "8080")?.state).toBe("claimed"); // untouched
+		expect(Object.keys(engine.state.trees)).toHaveLength(1); // no lateral tree
+		expect(events.some((e) => e.message.includes("OWNED"))).toBe(false);
 	});
 
 	it("F16: single-slot mode dedups by value across the queue too", async () => {
@@ -1301,5 +1442,92 @@ describe("flag sighting (F20)", () => {
 		expect(Object.values(tree.records).filter((record) => record.kind === "flag")).toHaveLength(1);
 		expect(engine.state.pendingFlags).toHaveLength(1);
 		expect(engine.state.directions ?? []).toHaveLength(0);
+	});
+});
+
+describe("F28 infra outage — worker death is not target exhaustion", () => {
+	const bashFails = (): ScriptStep => () =>
+		fauxAssistantMessage(fauxToolCall("bash", { command: "id" }, { id: `bash-${Math.random()}` }), {
+			stopReason: "toolUse",
+		});
+	const executed = () => submit({ action: "executed", observations: [{ summary: "tried", source: "remote" }] });
+	const infraExhaustion = () =>
+		submit({
+			action: "exhausted",
+			exhaustion: {
+				blockedAt: "the step's exploit chain",
+				progress: "nothing executed",
+				missing:
+					"a functioning bash tool-worker — every command fails with 'tool-worker request failed: fetch failed'",
+				tried: [{ idea: "run the exploit", result: "tool-worker request failed: fetch failed" }],
+			},
+		});
+
+	function failingDockerWorkers() {
+		const worker = {
+			kind: "docker" as const,
+			exec: async () => ({
+				ok: false as const,
+				error: new ExecutionError("spawn_error", "tool-worker request failed: fetch failed"),
+			}),
+			status: async () => ({ kind: "docker" as const, available: false, detail: "dead" }),
+			dispose: async () => {},
+		};
+		return {
+			forWorkdir: async () => worker,
+		} as unknown as import("../../src/ctf/tool-worker/manager.ts").ToolWorkerManager;
+	}
+
+	it("announces the outage, steers live trees, and defers outage-blamed exhaustion", async () => {
+		const { engine, events, leftovers } = await makeEngine(
+			{
+				"t1/a0": [decompose("c1", "c2", "c3")],
+				// a1 carries the first worker-death turn AND spawns a4 (maxIdeasPerTurn=3
+				// caps a0 at three children, so the fourth comes from a1).
+				"t1/a1": [
+					bashFails(),
+					submit({
+						action: "decomposed",
+						ideas: [{ title: "deep c4", prompt: "execute: deep c4", parentStep: "c1" }],
+					}),
+				],
+				"t1/a2": [bashFails(), executed()],
+				// ...the third consecutive worker-death turn announces the outage
+				"t1/a3": [bashFails(), executed()],
+				// ...then an exhaustion blaming the worker: blocked by the guard,
+				// the idea stays alive and the agent parks for a retry.
+				"t1/a4": [bashFails(), infraExhaustion()],
+			},
+			{},
+			{},
+			failingDockerWorkers(),
+		);
+		await engine.plantSeed(SEED);
+		const result = await engine.runUntilQuiescent();
+
+		// The outage was announced and the live tree got the retry direction.
+		expect(events.some((e) => e.type === "patrol" && e.message.includes("INFRA OUTAGE suspected"))).toBe(true);
+		expect((engine.state.directions ?? []).some((d) => d.text.includes("INFRA OUTAGE"))).toBe(true);
+
+		// The guard kept a4's idea alive through the outage-blamed exhaustion:
+		// every script was fully consumed, a4 parks waiting, and the tree lives.
+		for (const agent of ["t1/a0", "t1/a1", "t1/a2", "t1/a3", "t1/a4"]) expect(leftovers.get(agent) ?? 0).toBe(0);
+		const tree = engine.state.trees["t1/a0"];
+		expect(tree.agents["t1/a4"].state).toBe("waiting");
+		expect(ideaPayloadOf(tree.records[tree.agents["t1/a4"].ideaRecord])?.status).toBe("alive");
+		expect(result.trees["t1/a0"].dead).toBe(false);
+	});
+
+	it("no outage, no guard: a worker-blaming exhaustion kills the idea immediately", async () => {
+		const { engine, events } = await makeEngine(
+			{ "t1/a0": [bashFails(), infraExhaustion()] },
+			{},
+			{},
+			failingDockerWorkers(),
+		);
+		await engine.plantSeed(SEED);
+		const result = await engine.runUntilQuiescent();
+		expect(events.some((e) => e.type === "patrol" && e.message.includes("INFRA OUTAGE"))).toBe(false);
+		expect(result.trees["t1/a0"].dead).toBe(true);
 	});
 });

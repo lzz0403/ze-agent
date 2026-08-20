@@ -20,6 +20,8 @@ export interface ToolWorkerManagerOptions {
 	readonly mode?: ToolWorkerMode;
 	/** Config toolWorker.image; defaults chain: env ZE_TOOL_WORKER_IMAGE → ZE_CONTAINER_IMAGE → ze-agent-attack:latest. */
 	readonly image?: string;
+	/** Config toolWorker.memoryMb; env ZE_TOOL_WORKER_MEMORY_MB wins. Unset = no docker --memory cap. */
+	readonly memoryMb?: number;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly runner?: DockerRunner;
 	readonly fetchFn?: typeof fetch;
@@ -76,6 +78,13 @@ export class ToolWorkerManager {
 			this.env.ZE_CONTAINER_IMAGE?.trim() ??
 			"ze-agent-attack:latest"
 		);
+	}
+
+	/** Container memory cap: env ZE_TOOL_WORKER_MEMORY_MB > config; unset = no --memory flag. */
+	get memoryMb(): number | undefined {
+		const fromEnv = Number(this.env.ZE_TOOL_WORKER_MEMORY_MB);
+		if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.floor(fromEnv);
+		return this.options.memoryMb;
 	}
 
 	private async probe(): Promise<{ ok: boolean; detail: string }> {
@@ -166,6 +175,7 @@ export class ToolWorkerManager {
 					? new DockerWorker({
 							image: this.image,
 							workdir,
+							...(this.memoryMb !== undefined ? { memoryMb: this.memoryMb } : {}),
 							...(this.options.runner !== undefined ? { runner: this.options.runner } : {}),
 							...(this.options.fetchFn !== undefined ? { fetchFn: this.options.fetchFn } : {}),
 						})

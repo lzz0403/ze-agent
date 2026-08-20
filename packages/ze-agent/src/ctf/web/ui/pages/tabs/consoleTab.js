@@ -137,10 +137,12 @@ export async function mount(el, ctx) {
 		const pending = data?.pending ?? [];
 		const rejected = data?.rejected ?? [];
 		const slots = data?.slots ?? [];
+		const targets = data?.targets ?? []; // F26: 目标台账（引擎维护：谁在打哪个目标）
+		const access = data?.access ?? []; // F27: 持久化访问注册表（攻击图谱：已拿下主机的入口）
 		const flagCount = data?.flagCount ?? 1;
 		const auto = flagCount === 0; // F25: 开放槽位，确认不结束运行
 		const multiSlot = flagCount > 1;
-		if (!data?.flag && pending.length === 0 && rejected.length === 0 && slots.length === 0) {
+		if (!data?.flag && pending.length === 0 && rejected.length === 0 && slots.length === 0 && targets.length === 0 && access.length === 0) {
 			patch(flagSlot);
 			return;
 		}
@@ -244,6 +246,50 @@ export async function mount(el, ctx) {
 					? h("div", { class: "flag-line mono" }, h("span", { class: "flag-glyph" }, "⚑"), data.flag)
 					: null,
 				slotGrid,
+				targets.length > 0
+					? h(
+							"div",
+							{ class: "target-ledger" },
+							h("div", { class: "muted small" }, "目标台账（引擎维护 —— 谁在打哪个目标；exhausted = 疑似枯竭，可推翻）："),
+							...targets.map((entry) =>
+								h(
+									"div",
+									{ class: `flag-slot-line mono small${entry.state === "exhausted" ? "" : " confirmed"}`, key: `${entry.target}:${entry.port ?? ""}` },
+									h(
+										"span",
+										{},
+										h("strong", {}, `${entry.target}${entry.port !== undefined ? `:${entry.port}` : ""}`),
+										` [${entry.state}] flags=${entry.flagsConfirmed}`,
+										entry.claimedBy ? ` claimedBy=${entry.claimedBy}` : "",
+										entry.service ? ` service=${entry.service}` : "",
+										entry.discoveredVia ? h("span", { class: "muted" }, ` via=${entry.discoveredVia}`) : null,
+									),
+								),
+							),
+						)
+					: null,
+				access.length > 0
+					? h(
+							"div",
+							{ class: "target-ledger" },
+							h("div", { class: "muted small" }, "已拿下主机（持久化访问 —— 复用入口，不要从外部重打；UNVERIFIED = 未验证重进）："),
+							...access.map((entry) =>
+								h(
+									"div",
+									{ class: `flag-slot-line mono small${entry.reentryProven ? " confirmed" : ""}`, key: entry.recordId },
+									h(
+										"span",
+										{},
+										h("strong", {}, `${entry.host}${entry.port !== undefined ? `:${entry.port}` : ""}`),
+										` [${entry.accessKind}] `,
+										entry.reentryProven ? h("strong", {}, "OWNED ") : h("span", { class: "muted" }, "UNVERIFIED "),
+										`usage="${entry.usage}"`,
+										h("span", { class: "muted" }, ` via=${entry.recordId}`),
+									),
+								),
+							),
+						)
+					: null,
 				pending.map((entry) =>
 					h(
 						"div",

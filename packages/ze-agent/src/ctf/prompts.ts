@@ -15,6 +15,7 @@
 import { categoryProtocol } from "./category-protocol.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { sharedFactSources } from "./tree/shared-facts.ts";
+import { hostCardLines, splitTarget } from "./tree/targets.ts";
 import type { IdeaPayload, Projection, TreeAgent } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -66,6 +67,9 @@ function renderSkillIndex(skills: readonly SkillIndexEntry[]): string {
 	return skills.map((skill) => `- ${skill.name}: ${skill.description}`).join("\n");
 }
 
+/** F26: per-entry tool-evidence preview cap in the projection (full text via query_blackboard). */
+const TOOL_EVIDENCE_RENDER_CAP = 240;
+
 const ANTI_PATTERNS = `## Forbidden (anti-patterns)
 - Plan-only turns with no tool calls when the step is actionable.
 - Claiming success without evidence matching the challenge mode; placeholder flags do not count.
@@ -105,10 +109,13 @@ export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
 			? `
 ## Pentest playbook (multi-flag campaign)
 - Own your attack surface: work the host:port/service your step names end to end. Before re-probing anything, check the claimed attack surface section of your turn prompt — ground already claimed (confirmed or awaiting the operator) is off limits.
+- TARGET MODEL: an IP is ONE server; each open port is a different door into the SAME machine. Flags belong to the host, not the port — a flag taken through any door counts for that host. Once your forest holds ANY working access on a host (see the attack graph's access entries), that access is the master key: hunt further flags by enumerating from INSIDE (flag files, configs, databases, other users, privesc) instead of breaking in through another door from zero. A new door matters only while nobody is inside, or when it leads to a DIFFERENT host.
+- PERSISTED ACCESS reporting: the moment you hold reusable access on a host (ssh key dropped, webshell planted, valid creds, or an exploit script that reliably re-enters), publish a fact with factType "access" carrying asset=<host>, level, method, accessKind ("ssh-key"/"webshell"/"creds"/"exploit-rerun"/"other"), usage (the EXACT re-entry command/URL/script), and scriptPath when a script is involved. Set reentryProven: true ONLY after you actually demonstrated re-entry. A proven access marks the host OWNED on the attack graph: its other doors close for everyone and a dedicated post-exploitation tree is planted — your report is what the whole forest pivots on.
 - Cadence per target: enumerate the service -> fingerprint the version -> exploit -> prove. Submit the moment you have a flag: every solutionProof declares its "slot" plus the soft context fields (target/port/service/vuln) — that context is what steers the rest of the forest away from your ground.
 - A confirmed flag is a milestone, not the end: the engine wakes you automatically to keep going deeper on the same host.
 - Check whoami after every foothold. Not root -> decompose a privilege-escalation child idea (kernel version, suid, sudo -l, cron, looted credentials); the root flag is a slot of its own. Root -> hunt the root flag.
-- Then move sideways from your foothold: enumerate this host's remaining services and probe the internal network (arp, routes, /etc/hosts, looted credentials — staying inside the confirmed scope, the scope hook blocks the rest). For EVERY newly reachable host or service, decompose a child idea — one child per new target; that child owns its target end to end under this same doctrine, and its flags fill your tree's own slots. Lateral conquest stays inside your tree: never hand new targets off as bare observations for someone else to plant.
+- Then move sideways from your foothold: enumerate this host's remaining services and probe the internal network — ACTIVELY, not config-only: read ip route / arp / netstat / /etc/hosts / hostname -I, then lightly sweep every segment you discover (a /24 nc or ping sweep, or nmap -sn from the foothold) and probe what the sweep and the looted configs claim (staying inside the confirmed scope, the scope hook blocks the rest). Never report an internal target as reachable from config evidence alone — a config name is a lead, a probe is proof. For EVERY newly reachable host or service, decompose a child idea — one child per new target; that child owns its target end to end under this same doctrine, and its flags fill your tree's own slots. Lateral conquest stays inside your tree: never hand new targets off as bare observations for someone else to plant.
+- DIRECTION DISCIPLINE: your step is your lane. When your evidence says the lane is dead (e.g. the network is empty, the service is patched), file exhaustion with the four fields citing that evidence and STOP — do NOT retask yourself onto another target or another service; reassignment is the engine's and your parent's job. Self-pivoting burns budget and collides with siblings who own that ground.
 - Decompose every independent direction into child ideas; file exhaustion only when your own surface genuinely has no new idea left.`
 			: "";
 	// F17: every agent gets a scratch directory — the engine creates it
@@ -121,7 +128,7 @@ export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
 Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 
 ## Protocol
-- You receive a blackboard projection each turn; you never read or write blackboard files (tool policy blocks it).
+- You receive a blackboard projection each turn; you never read or write blackboard files (tool policy blocks it). The projection is COMPRESSED on purpose — pull the full payload of any record on your own tree with query_blackboard({ id }) or list by kind/target when a summary leaves you guessing.
 - Establish your lineage explicitly in your reasoning before acting.
 - Ideation is FORWARD-ONLY: ideas must be next steps strictly downstream of your own step, never alternatives parallel to your step or any ancestor's.
 - Execute when your step is directly solvable; decompose (up to maxIdeasPerTurn ideas) when it branches into competing follow-ups; re-think from the failure reason when execution hits a wall.
@@ -261,12 +268,29 @@ export function renderProjection(projection: Projection): string {
 
 	sections.push(
 		"### Your lineage (root first; each ancestor's step and outcome)",
-		...projection.lineage.map((record) => {
+		...projection.lineage.map((record, index) => {
 			const idea = ideaOf(record);
 			if (!idea) return `- ${record.id} (non-idea record)`;
 			const outcome = idea.status === "dead" ? `DEAD — ${idea.death?.reason ?? "no reason"}` : "alive";
-			return `- ${record.id} "${idea.title}" [${outcome}]\n  prompt: ${idea.prompt}`;
+			const context = [
+				idea.target !== undefined
+					? `target=${idea.target}${idea.port !== undefined ? `:${idea.port}` : ""}`
+					: undefined,
+				idea.purpose,
+			]
+				.filter((part) => part !== undefined)
+				.join(" ");
+			const head = `- ${record.id} "${idea.title}" [${outcome}]${context !== "" ? ` (${context})` : ""}`;
+			// F26 context diet: ancestor prompts are compressed OUT of the
+			// projection — a depth-N agent no longer pays N full prompts per
+			// turn. The agent's OWN step keeps its full text here because refill
+			// turns render no separate "## Your step" block. Ancestor details
+			// are pullable on demand with query_blackboard(recordID).
+			return index === projection.lineage.length - 1 ? `${head}\n  prompt: ${idea.prompt}` : head;
 		}),
+		...(projection.lineage.length > 1
+			? ['(ancestor prompts compressed — pull any record in full with query_blackboard({ id: "recordID" }))']
+			: []),
 	);
 
 	if (projection.observations.length > 0) {
@@ -289,7 +313,41 @@ export function renderProjection(projection: Projection): string {
 		);
 	}
 
+	const targets = projection.targets ?? [];
+	if (targets.length > 0 || (projection.access ?? []).length > 0) {
+		sections.push(
+			"### Attack graph (forest-wide, engine-maintained — one card per host)",
+			...hostCardLines(targets, projection.access ?? []).map((line) => `- ${line}`),
+			"An IP is ONE server; its open ports are doors into the SAME machine — flags belong to the host, not the door. Claim new work on OPEN ground (or an exhausted target you can disprove) — a target with a live claimedBy is off limits, and a [OWNED] host is entered ONLY through its proven access, never re-exploited.",
+		);
+	}
+
+	// F27: facts touching the agent's own assignment surface ABOVE the global
+	// fact list — a confirmed "this direction is empty" finding must greet the
+	// agent at turn start, not wait for a voluntary query_blackboard.
+	const lastLineage = projection.lineage[projection.lineage.length - 1];
+	const ownIdea = lastLineage !== undefined ? ideaOf(lastLineage) : undefined;
+	const ownHost = ownIdea?.target !== undefined ? splitTarget(ownIdea.target).target.toLowerCase() : undefined;
 	const sharedFacts = projection.sharedFacts ?? [];
+	if (ownHost !== undefined) {
+		const relevant = sharedFacts
+			.filter((fact) =>
+				[fact.payload.subject, fact.payload.asset, fact.payload.address, fact.payload.to, fact.payload.from]
+					.filter((field): field is string => typeof field === "string")
+					.some((field) => field.toLowerCase().includes(ownHost)),
+			)
+			.slice(0, 4);
+		if (relevant.length > 0) {
+			sections.push(
+				"### Confirmed facts touching YOUR target (read before spending a single command)",
+				...relevant.map(
+					(fact) =>
+						`- ${fact.tree}/${fact.recordId} [${fact.payload.factType}${fact.payload.status !== undefined ? `/${fact.payload.status}` : ""}] ${fact.payload.title ?? fact.payload.subject}`,
+				),
+				"If these already settle your step (e.g. the direction is confirmed empty), file exhaustion citing them instead of re-proving them.",
+			);
+		}
+	}
 	if (sharedFacts.length > 0) {
 		sections.push(
 			"### Global structured facts (cross-tree; evidence-backed facts only)",
@@ -316,11 +374,17 @@ export function renderProjection(projection: Projection): string {
 	const toolEvidence = projection.toolEvidence ?? [];
 	if (toolEvidence.length > 0) {
 		sections.push(
-			"### Tool evidence (orchestrator captured; cite these IDs in facts/claims)",
-			...toolEvidence.map(
-				(record) =>
-					`- ${record.id} ${String(record.payload.tool ?? "tool")} ${record.payload.isError === true ? "ERROR" : "OK"} sha256=${String(record.payload.outputSha256 ?? "")} output=${String(record.payload.outputPreview ?? "")}`,
-			),
+			"### Tool evidence (orchestrator captured; cite these IDs in facts/claims — full preview via query_blackboard)",
+			...toolEvidence.map((record) => {
+				// F26 context diet: capture keeps 2048 chars (query_blackboard pulls
+				// the full record by ID); the projection renders only a short digest
+				// — 16 full previews were the dominant prompt bloat in deep trees.
+				let preview = String(record.payload.outputPreview ?? "");
+				if (preview.length > TOOL_EVIDENCE_RENDER_CAP) {
+					preview = `${preview.slice(0, TOOL_EVIDENCE_RENDER_CAP)}…`;
+				}
+				return `- ${record.id} ${String(record.payload.tool ?? "tool")} ${record.payload.isError === true ? "ERROR" : "OK"} sha256=${String(record.payload.outputSha256 ?? "")} output=${preview}`;
+			}),
 		);
 	}
 
@@ -418,7 +482,8 @@ ${ctx.stepPrompt}
 
 ${renderBudgets(ctx)}
 ${renderSubmitContract(ctx)}
-Act on your step now: execute it, or decompose it into forward-only next steps, or file exhaustion if you are truly stuck. End the turn with a valid submit_turn_result call.`;
+Act on your step now: execute it, or decompose it into forward-only next steps, or file exhaustion if you are truly stuck. End the turn with a valid submit_turn_result call.
+After you submit "executed" you are PARKED until the patrol or a milestone wakes you — so when your execution opened a new attack surface (new services, credentials, hosts, flag leads), chain the follow-ups into THIS SAME submission as child ideas (target/port and purpose set per idea); never leave a lead you already see to a future wake.`;
 }
 
 /** The §5.2 evidence-scored synthesis turn after every child idea is dead. */

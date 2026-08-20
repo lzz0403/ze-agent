@@ -28,10 +28,15 @@ export const SHARED_FACT_PAYLOAD_FIELDS = [
 	"endpoint",
 	"credentialId",
 	"sessionStatus",
+	"accessKind",
+	"usage",
+	"scriptPath",
+	"reentryProven",
 ] as const;
 
 const SHARED_FACT_PAYLOAD_FIELD_SET = new Set<string>(SHARED_FACT_PAYLOAD_FIELDS);
 const SHARED_FACT_NUMBER_FIELDS = new Set<string>(["port"]);
+const SHARED_FACT_BOOL_FIELDS = new Set<string>(["reentryProven"]);
 
 function text(value: unknown): value is string {
 	return typeof value === "string" && value.trim() !== "";
@@ -44,6 +49,8 @@ export function sharedFactProblem(payload: Record<string, unknown>, refs: readon
 		if (SHARED_FACT_NUMBER_FIELDS.has(key)) {
 			if (typeof value !== "number" || !Number.isFinite(value))
 				return `structured fact field "${key}" must be a number`;
+		} else if (SHARED_FACT_BOOL_FIELDS.has(key)) {
+			if (typeof value !== "boolean") return `structured fact field "${key}" must be a boolean`;
 		} else if (typeof value !== "string") {
 			return `structured fact field "${key}" must be a string`;
 		}
@@ -96,6 +103,17 @@ export function sharedFactProblem(payload: Record<string, unknown>, refs: readon
 		return "finding fact requires asset, title, category, and status";
 	if (payload.factType === "access" && (!text(payload.asset) || !text(payload.level) || !text(payload.method)))
 		return "access fact requires asset, level, and method";
+	// F27: an access fact is only graph-worthy when it says HOW to re-enter —
+	// usage (exact command/URL/script) and accessKind are mandatory; proven
+	// re-entry (reentryProven: true) is what makes it "persisted".
+	if (payload.factType === "access" && (!text(payload.usage) || !text(payload.accessKind)))
+		return 'access fact requires usage (how to re-enter) and accessKind ("ssh-key"/"webshell"/"creds"/"exploit-rerun"/"other")';
+	if (
+		payload.factType === "access" &&
+		payload.accessKind !== undefined &&
+		!["ssh-key", "webshell", "creds", "exploit-rerun", "other"].includes(String(payload.accessKind))
+	)
+		return "invalid accessKind";
 	if (payload.factType === "route" && (!text(payload.from) || !text(payload.to) || !text(payload.relation)))
 		return "route fact requires from, to, and relation";
 	if (

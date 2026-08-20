@@ -34,6 +34,7 @@
 			"!**/models.generated.ts",
 			"!**/*.models.ts",
 			"!**/ui-embedded.ts",
+			"!**/skills-embedded.ts",
 			"!packages/mom/data/**/*",
 			"!!**/node_modules"
 		]

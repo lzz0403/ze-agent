@@ -30,6 +30,7 @@ import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/pr
 import { dirname, join, resolve } from "node:path";
 import { safeArtifactPath } from "./tree/paths.ts";
 import {
+	type AccessEntry,
 	type Budgets,
 	type CampaignState,
 	type CredentialEntity,
@@ -44,6 +45,7 @@ import {
 	type SeedProposal,
 	type SessionEntity,
 	type SharedFact,
+	type TargetEntry,
 	type Tree,
 } from "./tree/types.ts";
 
@@ -56,6 +58,8 @@ export interface ForestManifest {
 	readonly runID: string;
 	readonly budgets: Budgets;
 	readonly flag?: string;
+	/** F25: the launched flag-slot mode (absent/1 = single, N>1 = fixed, 0 = auto). */
+	readonly flagCount?: number;
 	/** roots of all trees in the run (each has trees/<root>/blackboard.json) */
 	readonly trees: readonly string[];
 	/** F12 run timing (epoch ms); absent on runs created before F12. */
@@ -75,6 +79,10 @@ export interface ForestManifest {
 	readonly credentials?: readonly CredentialEntity[];
 	readonly sessions?: readonly SessionEntity[];
 	readonly campaign?: CampaignState;
+	/** F26: the engine-maintained forest-level target ledger. */
+	readonly targets?: readonly TargetEntry[];
+	/** F27: the persisted-access registry (attack graph owned-host cards). */
+	readonly access?: readonly AccessEntry[];
 }
 
 /** A handle on `<worktree>/.ctf/<runID>/`. */
@@ -325,6 +333,7 @@ export class BlackboardStore {
 				runID: manifest.runID,
 				trees,
 				budgets: { ...DEFAULT_BUDGETS, ...manifest.budgets },
+				...(manifest.flagCount !== undefined ? { flagCount: manifest.flagCount } : {}),
 				...(manifest.startedAt !== undefined ? { startedAt: manifest.startedAt } : {}),
 				...(manifest.finishedAt !== undefined ? { finishedAt: manifest.finishedAt } : {}),
 				...(manifest.leftoverSeeds !== undefined ? { leftoverSeeds: manifest.leftoverSeeds } : {}),
@@ -338,6 +347,8 @@ export class BlackboardStore {
 				...(manifest.credentials !== undefined ? { credentials: manifest.credentials } : {}),
 				...(manifest.sessions !== undefined ? { sessions: manifest.sessions } : {}),
 				...(manifest.campaign !== undefined ? { campaign: manifest.campaign } : {}),
+				...(manifest.targets !== undefined ? { targets: manifest.targets } : {}),
+				...(manifest.access !== undefined ? { access: manifest.access } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
 			return forest;
@@ -347,6 +358,7 @@ export class BlackboardStore {
 				runID: forest.runID,
 				budgets: forest.budgets,
 				...(forest.flag !== undefined ? { flag: forest.flag } : {}),
+				...(forest.flagCount !== undefined ? { flagCount: forest.flagCount } : {}),
 				...(forest.startedAt !== undefined ? { startedAt: forest.startedAt } : {}),
 				...(forest.finishedAt !== undefined ? { finishedAt: forest.finishedAt } : {}),
 				...(forest.leftoverSeeds !== undefined ? { leftoverSeeds: forest.leftoverSeeds } : {}),
@@ -360,6 +372,8 @@ export class BlackboardStore {
 				...(forest.credentials !== undefined ? { credentials: forest.credentials } : {}),
 				...(forest.sessions !== undefined ? { sessions: forest.sessions } : {}),
 				...(forest.campaign !== undefined ? { campaign: forest.campaign } : {}),
+				...(forest.targets !== undefined ? { targets: forest.targets } : {}),
+				...(forest.access !== undefined ? { access: forest.access } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};
 			await writeJsonAtomic(this.forestPath, manifest);

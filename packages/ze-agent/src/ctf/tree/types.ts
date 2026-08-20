@@ -52,6 +52,13 @@ export interface IdeaRevival {
 	readonly at: number;
 }
 
+/**
+ * F26: what kind of work an idea is. Engine-set on derived ideas
+ * (reexplore/lateral); agent-declared otherwise. Drives target-ledger
+ * claiming and the confirm-flag derivation hooks — never gate-checked.
+ */
+export type IdeaPurpose = "recon" | "exploit" | "reexplore" | "lateral";
+
 /** payload of an "idea" record. */
 export interface IdeaPayload {
 	readonly title: string;
@@ -61,6 +68,10 @@ export interface IdeaPayload {
 	readonly status: IdeaStatus;
 	readonly death?: IdeaDeath;
 	readonly revival?: IdeaRevival;
+	/** F26 soft context (never in the fingerprint, never gate-checked): the host/host:port this step works. */
+	readonly target?: string;
+	readonly port?: string;
+	readonly purpose?: IdeaPurpose;
 }
 
 /** payload of an "exhaustion" record. All four fields are mandatory (§5.1). */
@@ -149,6 +160,38 @@ export interface SharedFactPayload {
 	readonly endpoint?: string;
 	readonly credentialId?: string;
 	readonly sessionStatus?: "active" | "expired" | "closed";
+	/**
+	 * F27 persisted access (factType "access" only): how the access is held
+	 * (accessKind), how to re-enter (usage — the exact command/URL/script), and
+	 * whether the agent actually demonstrated re-entry (reentryProven). An
+	 * access fact without reentryProven is listed as UNVERIFIED on the attack
+	 * graph: informative, but it neither covers the host's doors nor spawns a
+	 * lateral tree — the operator's rule is "persisted means proven".
+	 */
+	readonly accessKind?: "ssh-key" | "webshell" | "creds" | "exploit-rerun" | "other";
+	readonly usage?: string;
+	readonly scriptPath?: string;
+	readonly reentryProven?: boolean;
+}
+
+/**
+ * F27: one persisted-access entry on the forest attack graph (attack-graph
+ * card per owned host). Engine-maintained from promoted access facts; the
+ * recordId points at the blackboard fact carrying the evidence refs.
+ */
+export interface AccessEntry {
+	readonly host: string;
+	readonly port?: string;
+	readonly accessKind: string;
+	readonly usage: string;
+	readonly endpoint?: string;
+	readonly scriptPath?: string;
+	readonly reentryProven: boolean;
+	/** "<tree>/<recordId>" of the underlying access fact. */
+	readonly recordId: string;
+	readonly tree: string;
+	readonly agentID: string;
+	readonly at: number;
 }
 
 export interface SharedFactSource {
@@ -353,6 +396,36 @@ export interface CampaignState {
 	readonly reason?: string;
 }
 
+/**
+ * `exhausted` means "suspected dry" (a re-exploration agent reported
+ * exhaustion with evidence) — the main agent or the operator may override it
+ * by planting/waking fresh work on the target.
+ *
+ * F27 adds `covered`: the HOST was owned via a proven persisted access, so
+ * re-exploiting this door from outside is redundant — claimants get steered
+ * to open ground or exhaustion. Like `exhausted`, a fresh claim re-opens it.
+ */
+export type TargetState = "open" | "claimed" | "exhausted" | "covered";
+
+/**
+ * F26: the forest-level target ledger — who is working which host:port, how
+ * many flags it has yielded, and whether it looks exhausted. Tree blackboards
+ * stay tree-isolated; the ledger (like confirmed flags) is forest-wide shared
+ * memory. It is engine-maintained: agents never write it, they read the
+ * compressed rendering in every projection. See TargetState for the states.
+ */
+export interface TargetEntry {
+	readonly target: string; // host or host:port
+	readonly port?: string;
+	readonly service?: string;
+	readonly claimedBy?: string; // agent currently owning the target
+	readonly flagsConfirmed: number;
+	readonly state: TargetState;
+	/** Source chain: the record that surfaced this (lateral) target. */
+	readonly discoveredVia?: string;
+	readonly updatedAt: number;
+}
+
 export interface Forest {
 	readonly runID: string;
 	readonly trees: Record<string, Tree>;
@@ -387,6 +460,10 @@ export interface Forest {
 	readonly credentials?: readonly CredentialEntity[];
 	readonly sessions?: readonly SessionEntity[];
 	readonly campaign?: CampaignState;
+	/** F26: forest-level target ledger (engine-maintained; shared across trees). */
+	readonly targets?: readonly TargetEntry[];
+	/** F27: persisted-access registry (the attack graph's owned-host cards). */
+	readonly access?: readonly AccessEntry[];
 }
 
 // ---------------------------------------------------------------------------
@@ -475,4 +552,8 @@ export interface Projection {
 	readonly directions?: readonly OperatorDirection[];
 	/** Orchestrator-captured tool executions, newest first. */
 	readonly toolEvidence?: readonly BlackboardRecord[];
+	/** F26: the forest's target ledger (shared across trees), recently updated first. */
+	readonly targets?: readonly TargetEntry[];
+	/** F27: the forest's persisted-access registry (attack graph), host-agnostic flat list. */
+	readonly access?: readonly AccessEntry[];
 }

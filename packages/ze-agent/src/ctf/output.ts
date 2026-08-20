@@ -75,6 +75,13 @@ export const IdeaInputSchema = Type.Object({
 	prompt: Type.String(),
 	parentStep: Type.String(),
 	evidence: Type.Optional(Type.Array(Type.String({ description: "Record IDs supporting a synthesized next step" }))),
+	// F26 soft context (optional, never in the fingerprint): the host/host:port
+	// this idea works — the engine claims it in the target ledger at spawn.
+	target: Type.Optional(Type.String({ description: "Host or host:port this step works (target ledger claim)" })),
+	port: Type.Optional(Type.String()),
+	purpose: Type.Optional(
+		Type.Union([Type.Literal("recon"), Type.Literal("exploit"), Type.Literal("reexplore"), Type.Literal("lateral")]),
+	),
 });
 
 export const ExhaustionInputSchema = Type.Object({
@@ -139,6 +146,11 @@ export const SubmitTurnResultSchema = Type.Object({
 					endpoint: Type.Optional(Type.String()),
 					credentialId: Type.Optional(Type.String()),
 					sessionStatus: Type.Optional(Type.String()),
+					// F27 persisted access (factType "access"): how to re-enter.
+					accessKind: Type.Optional(Type.String()),
+					usage: Type.Optional(Type.String()),
+					scriptPath: Type.Optional(Type.String()),
+					reentryProven: Type.Optional(Type.Boolean()),
 				},
 				{ additionalProperties: false },
 			),
@@ -188,6 +200,9 @@ export type NormalizedTurn =
 function nonEmpty(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
 }
+
+/** F26: the idea-purpose vocabulary (unknown values are dropped, not rejected). */
+const IDEA_PURPOSES = new Set(["recon", "exploit", "reexplore", "lateral"]);
 
 function stringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((entry) => typeof entry === "string");
@@ -330,6 +345,12 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 					return;
 				}
 				validIdeaCount.count++;
+				// F26 soft context: trimmed passthrough, never in the
+				// fingerprint; an unknown purpose is dropped, not rejected.
+				const soft: Record<string, string> = {};
+				if (nonEmpty(idea.target)) soft.target = (idea.target as string).trim();
+				if (nonEmpty(idea.port)) soft.port = (idea.port as string).trim();
+				if (typeof idea.purpose === "string" && IDEA_PURPOSES.has(idea.purpose)) soft.purpose = idea.purpose;
 				records.push(
 					makeRecord(
 						"idea",
@@ -339,6 +360,7 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 							parentStep: idea.parentStep,
 							fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
 							status: "alive",
+							...soft,
 						},
 						(idea.evidence as string[] | undefined) ?? [],
 					),
@@ -397,6 +419,19 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 						collection: "facts",
 						index,
 						reason: "fact requires evidence (record IDs or {quote} entries)",
+					});
+					return;
+				}
+				// F27: surface the access-fact contract BEFORE the evidence loop
+				// files quote observations — a rejected fact must not leave orphan
+				// records behind. The agent gets the rejection text and can
+				// correct in the same turn.
+				if (fact.factType === "access" && (!nonEmpty(fact.usage) || !nonEmpty(fact.accessKind))) {
+					rejected.push({
+						collection: "facts",
+						index,
+						reason:
+							'access fact requires usage (exact re-entry command/URL/script) and accessKind ("ssh-key"/"webshell"/"creds"/"exploit-rerun"/"other") — set reentryProven: true only after you actually re-entered',
 					});
 					return;
 				}

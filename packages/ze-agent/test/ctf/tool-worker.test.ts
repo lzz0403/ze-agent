@@ -134,6 +134,7 @@ function fakeDocker(behaviour?: { runFails?: boolean }) {
 			return { code: 0, stdout: "deadbeefcafe1234\n", stderr: "" };
 		}
 		if (args[0] === "port") return { code: 0, stdout: `127.0.0.1:${fakeDaemonPort ?? 0}\n`, stderr: "" };
+		if (args[0] === "inspect") return { code: 0, stdout: "true\n", stderr: "" };
 		if (args[0] === "rm") return { code: 0, stdout: "", stderr: "" };
 		if (args[0] === "logs") return { code: 0, stdout: "fake-logs", stderr: "" };
 		return { code: 0, stdout: "", stderr: "" };
@@ -265,6 +266,73 @@ describe("DockerWorker", () => {
 		await worker.dispose();
 		expect(docker.calls.some((args) => args[0] === "rm" && args.includes("deadbeefcafe1234"))).toBe(true);
 	});
+
+	it("F28: self-heals when the container dies mid-run — inspect, drop the stale handle, retry once", async () => {
+		let alive = true;
+		const calls: string[][] = [];
+		const runner: DockerRunner = async (args) => {
+			calls.push(args);
+			if (args[0] === "run") return { code: 0, stdout: "deadbeefcafe1234\n", stderr: "" };
+			if (args[0] === "port") return { code: 0, stdout: `127.0.0.1:${fakeDaemonPort ?? 0}\n`, stderr: "" };
+			if (args[0] === "inspect")
+				return alive
+					? { code: 0, stdout: "true\n", stderr: "" }
+					: { code: 1, stdout: "", stderr: "Error: No such container" };
+			if (args[0] === "rm") return { code: 0, stdout: "", stderr: "" };
+			if (args[0] === "logs") return { code: 0, stdout: "fake-logs", stderr: "" };
+			return { code: 0, stdout: "", stderr: "" };
+		};
+		const worker = new DockerWorker({ image: "img", workdir: worktree, runner });
+		expect(expectOk(await worker.exec("id")).stdout).toBe("ran:id\n");
+		expect(calls.filter((args) => args[0] === "run")).toHaveLength(1);
+
+		// The container dies out from under us: the daemon stops answering and
+		// docker inspect confirms it is gone. A replacement daemon (the healed
+		// container) comes up on a fresh port.
+		alive = false;
+		await new Promise<void>((resolvePromise) => fakeDaemon?.close(() => resolvePromise()));
+		fakeDaemon = undefined;
+		await startFakeDaemon();
+		echoDaemon();
+
+		const healed = expectOk(await worker.exec("id"));
+		expect(healed.stdout).toBe("ran:id\n");
+		expect(calls.filter((args) => args[0] === "inspect")).toHaveLength(1);
+		expect(calls.filter((args) => args[0] === "run")).toHaveLength(2);
+	});
+
+	it("F28: does NOT restart when the daemon is alive — a request-level failure surfaces as-is", async () => {
+		const docker = fakeDocker();
+		let failOnce = true;
+		const flakyFetch: typeof fetch = async (url, init) => {
+			if (failOnce && typeof url === "string" && url.endsWith("/exec")) {
+				failOnce = false;
+				throw new Error("fetch failed");
+			}
+			return fetch(url, init);
+		};
+		const worker = new DockerWorker({ image: "img", workdir: worktree, runner: docker.runner, fetchFn: flakyFetch });
+		const result = await worker.exec("id");
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error.message).toContain("tool-worker request failed");
+		// inspect said alive → no restart, and the next exec succeeds on the SAME container.
+		expect(docker.calls.filter((args) => args[0] === "run")).toHaveLength(1);
+		expect(expectOk(await worker.exec("id")).stdout).toBe("ran:id\n");
+		expect(docker.calls.filter((args) => args[0] === "run")).toHaveLength(1);
+	});
+
+	it("passes --memory when memoryMb is configured", async () => {
+		const docker = fakeDocker();
+		const worker = new DockerWorker({ image: "img", workdir: worktree, runner: docker.runner, memoryMb: 2048 });
+		expectOk(await worker.exec("id"));
+		const run = docker.calls.find((args) => args[0] === "run");
+		expect(run?.join(" ")).toContain("--memory=2048m");
+		// Unset → no flag (docker default).
+		const plain = fakeDocker();
+		const plainWorker = new DockerWorker({ image: "img", workdir: worktree, runner: plain.runner });
+		expectOk(await plainWorker.exec("id"));
+		expect(plain.calls.find((args) => args[0] === "run")?.join(" ")).not.toContain("--memory");
+	});
 });
 
 describe("ToolWorkerManager", () => {
@@ -360,6 +428,27 @@ describe("ToolWorkerManager", () => {
 		await manager.restart(worktree);
 		expect(docker.calls.filter((args) => args[0] === "rm")).toHaveLength(1);
 		expect(docker.calls.filter((args) => args[0] === "run")).toHaveLength(2);
+	});
+
+	it("passes memoryMb through to docker run; the env override wins", async () => {
+		await startFakeDaemon();
+		echoDaemon();
+		const docker = fakeDocker();
+		const manager = new ToolWorkerManager({ mode: "docker", runner: docker.runner, env: {}, memoryMb: 1024 });
+		cleanup.push(() => manager.dispose());
+		await manager.warm(worktree);
+		expect(docker.calls.find((args) => args[0] === "run")?.join(" ")).toContain("--memory=1024m");
+
+		const docker2 = fakeDocker();
+		const manager2 = new ToolWorkerManager({
+			mode: "docker",
+			runner: docker2.runner,
+			env: { ZE_TOOL_WORKER_MEMORY_MB: "3072" },
+			memoryMb: 1024,
+		});
+		cleanup.push(() => manager2.dispose());
+		await manager2.warm(worktree);
+		expect(docker2.calls.find((args) => args[0] === "run")?.join(" ")).toContain("--memory=3072m");
 	});
 
 	it("disposeFor stops only the docker worker bound to that workdir (F23)", async () => {
