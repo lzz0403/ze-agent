@@ -3,7 +3,7 @@
 **澤agent** — a dedicated CTF agent built on a recursive Tree-GoT engine: a main
 agent plants seed attack trees, tree agents execute and decompose recursively,
 per-tree blackboards coordinate evidence, and death percolates bottom-up until
-a flag is remotely verified or the forest is exhausted.
+a flag is verified with evidence matching the challenge mode or the forest is exhausted.
 
 [中文版用户手册 →](./USER_MANUAL.zh-CN.md)
 
@@ -94,6 +94,8 @@ Discovery order: `--config <path>` → `<cwd>/ze-agent.json` →
 | `model` | string | Default model id for all roles (e.g. `"k3"`). |
 | `mainModel` / `treeModel` / `verifyModel` | string | Per-role model overrides, `provider/model` form (currently `kimi/<id>` only). |
 | `baseUrl` | string | Endpoint URL, e.g. `https://api.kimi.com/coding`. |
+| `baseUrlMode` | string | `"base"` (default) lets the selected protocol append its standard request path; `"exact"` treats `baseUrl` as the complete request URL and appends nothing. |
+| `api` | string | Wire protocol of the endpoint: `"anthropic"` (default; Anthropic-messages-compatible, e.g. the Kimi coding endpoint) or `"openai"` (OpenAI chat/completions-compatible, e.g. DeepSeek/OpenRouter/vLLM/OneAPI). The protocol comes from this field, never from the model name. |
 | `token` | string | Direct access token. Prefer `credentials` over committing a raw token. |
 | `credentials` | string | Path to a JSON file with an `access_token` (checked on every request, so rotation is picked up). |
 | `budgets` | object | Any subset of the ten §9 budgets (table below). |
@@ -114,6 +116,8 @@ CLI --model  >  ze-agent.json  >  ZE_* environment  >  built-in defaults
 | `ZE_KIMI_TOKEN` | Direct token (fallback for `token`). |
 | `ZE_KIMI_CREDENTIALS` | Credentials file path (fallback for `credentials`). |
 | `ZE_BASE_URL` | Endpoint URL (fallback for `baseUrl`). |
+| `ZE_BASE_URL_MODE` | URL mode `base`/`exact`; `exact` disables protocol path suffixes. |
+| `ZE_API` | Wire protocol `openai`/`anthropic` (fallback for `api`; an unrecognized value falls back to `anthropic`). |
 | `ZE_MODEL` | Default model id (fallback for `model`). |
 | `SPIKE_*` | Legacy aliases of the four above, still honored. |
 
@@ -123,17 +127,19 @@ Default credential file: `~/.kimi-code/credentials/kimi-code.json`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `maxTrees` | 4 | Live seed trees (a dead tree frees its slot). |
+| `maxTrees` | 6 | Live seed trees (a dead tree frees its slot). |
 | `maxDepth` | 5 | Max lineage length in a tree. |
 | `maxNodesPerTree` | 16 | Agents per tree. |
 | `maxTotalNodes` | 48 | Agents across the forest. |
 | `maxIdeasPerTurn` | 3 | Decomposition fan-out per agent turn. |
 | `maxRefillsPerIdea` | 2 | Refill questions per idea before forced death. |
-| `maxConcurrentAgents` | 3 | Agent turns running at once per run. |
+| `maxConcurrentAgents` | 6 | Agent turns running at once per run. |
 | `agentTurnTimeoutSec` | 600 | Per-turn timeout; a timeout is an execution failure. |
 | `maxAgentRespawns` | 2 | Same-session salvage continuations after timeout/provider failures. |
 | `maxConsecutiveAgentFailures` | 3 | Failed turns before the agent's wake circuit opens. |
 | `patrolIntervalSec` | 120 | Main-agent patrol cadence. |
+| `mainReconMaxToolCalls` | 12 | Maximum Scout tool executions before the Router phase. |
+| `mainReconCommandTimeoutSec` | 90 | Maximum single Scout Bash execution. |
 
 CLI override: `--budget maxTrees=2 --budget maxTotalNodes=12` (repeatable).
 Runtime override (active run): the web **Budgets** form or
@@ -143,12 +149,18 @@ Runtime override (active run): the web **Budgets** form or
 
 ## 4. Skills — Your Tradecraft Library
 
-Skills are **user-authored** playbooks; ze-agent ships only the loader and the
-format guide (`packages/ze-agent/skills/README.md` + `skills/template/SKILL.md`),
-never pre-written content.
+Skills are playbooks the agent routes on. ze-agent ships a **bundled base
+library** (`ctf-web`, `re-unicorn-emulation`) embedded into every build —
+zero setup, works out of the box, and the `bun compile` binary / Docker
+image are self-contained (no skill volume mounts). Your own skills layer
+on top, and a same-named user skill **overrides** the bundled one. The
+format guide lives at `packages/ze-agent/skills/README.md` +
+`skills/template/SKILL.md`.
 
 - **Location:** `~/.ze-agent/skills/<skill-name>/SKILL.md` (one directory per
-  skill; attachments live beside `SKILL.md`).
+  skill; attachments live beside `SKILL.md`). The bundled base is
+  materialized to the `~/.ze-agent/skills-bundled/` cache on every
+  discovery — never edit that directory, it is fully overwritten.
 - **Format:** YAML frontmatter — `name` (must equal the directory name,
   lowercase-hyphen), `description` (the routing line agents see), optional
   `disable-model-invocation`. The body follows the template: Checklist →
@@ -169,16 +181,16 @@ never pre-written content.
 ### 5.1 The intake walkthrough
 
 ```bash
-npx tsx src/cli.ts --target http://127.0.0.1:8080      # from source
-./dist/ze-agent --target http://127.0.0.1:8080         # compiled binary
+npx tsx src/cli.ts --category web --description "Audit the local lab" --target http://127.0.0.1:8080
+./dist/ze-agent --category re --description "Reverse ./chall"  # no Target
 ```
 
 You will see, in order:
 
 1. The 澤agent banner (and `created default config: …` on first boot).
-2. **Collect** — questions for: authorized target, additional in-scope
-   hosts/CIDRs (comma-separated, empty skips), rules-of-engagement
-   constraints. `q` at any question aborts.
+2. **Collect** — questions for: direction (`web/pwn/re/crypto/misc/pentest`), required
+   challenge description, optional authorized target, additional scope, and
+   rules-of-engagement constraints. `q` at any question aborts.
 3. **Confirm** — the full scope and budgets rendered; only an explicit `yes`
    starts the run. `no`/`edit` loops back to collect.
 4. `run created: <worktree>/.ctf/<runID>/` — the engine takes over: main
@@ -186,10 +198,13 @@ You will see, in order:
 5. **Terminal phase** — automatic verify + writeup:
    `terminal verdict: …; writeup: …/writeup.md`.
 
-### 5.2 Starting without `--target`
+### 5.2 Local challenges without a Target
 
-Bare `ze-agent` (or `ze-agent --web`) boots the same intake and simply **asks**
-for the target interactively. Nothing else changes.
+Leave Target empty for local RE, Crypto, Misc, and similar challenges. The Main
+Agent first uses `bash/read/write/edit/load_skill` to inspect the attachments,
+then creates tree entry points from that reconnaissance. Network commands are
+denied in this mode, and a flag requires local command-output evidence. Bare
+`ze-agent` (or `ze-agent --web`) asks for every missing field interactively.
 
 ### 5.3 Scope file (`--scope-file`)
 
@@ -197,11 +212,41 @@ Pre-seed the intake from JSON (anything missing is still asked):
 
 ```json
 {
+  "category": "web",
+  "description": "Audit the authorized lab and recover the flag",
   "target": "https://target.htb",
   "scope": ["target.htb", "10.10.10.0/24"],
-  "constraints": ["no brute force on /login"]
+  "constraints": ["no brute force on /login"],
+  "flagTemplate": "flag\\{[0-9a-f]{32}\\}"
 }
 ```
+
+`flagTemplate` (also CLI `--flag-template <regex>`) is an optional flag
+format: a candidate must full-match it
+(`^(?:template)$`, anchored) or the deterministic gate auto-rejects it. A
+regex that does not compile is reported at intake and counts as a mismatch.
+
+`flagCount` (also CLI `--flag-count <n>`;
+integer 1–32, default 1) declares a multi-flag challenge: every tree
+collects its own `flag1..flagN` slots — agents submit each candidate with
+its target slot plus soft context (`target`/`port`/`service`/`vuln`) that
+feeds the claimed-attack-surface views, every confirmation fills exactly
+one slot in the candidate's tree, and the run ends only when every tree's
+slots are operator-confirmed. A confirmed flag is a milestone, not the
+end: the engine wakes the author to keep going deeper (privilege
+escalation, root flags, lateral recon) while you decide. For `pentest`
+work the recommended posture is 3 slots plus forest-scale budgets
+(maxTrees 6 / maxDepth 6 / concurrency 4 — set via CLI `--flag-count 3`
+or the Settings budgets), and pentest runs steer themselves: the Scout seeds one tree per
+confirmed service port, tree agents follow a pentest playbook (own your
+host:port, whoami → privesc → root flag, lateral targets spawn child agents in-tree),
+and every role sees the claimed attack surface so earned ground is never
+re-trodden. Duplicate flag VALUES never queue twice: a candidate matching
+an already-confirmed (any tree, any slot) or already-queued string is
+auto-passed at the gate. A candidate declaring an already-confirmed slot
+still queues — you pick the open slot at confirm time (the console's
+accept dialog always lists the tree's open slots; the CLI requires
+`flag accept <recordID> <slot>` when the declared slot is taken).
 
 ### 5.4 WebSocket targets (`ws://` / `wss://`) — the wsrx tunnel
 
@@ -240,9 +285,40 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 
 | Input | Effect |
 | --- | --- |
+| Free text / `steer [tN/a0] <direction>` | Applies global steering, or targets one execution tree when a root is supplied. Explicit operational commands (`revive`, `flag`, `kill`, `wake`) remain available while a question is pending; the next non-command line answers it. |
 | `revive <recordID> <reason>` | The only revival channel: flips a dead idea record back to `alive` (never cascades) and wakes its owner. Example: `revive t2/r7 a WAF bypass exists via encoding`. |
+| `flag` | Lists the operator flag queue: accepted flag, pending candidates (record ID, candidate, soft context, proof command), rejected strings. Multi-flag runs additionally lead with the per-tree `flag1..flagN` slot occupancy (each tree's confirmed/open slots with their context). |
+| `flag accept <recordID> [slot]` | Confirms a pending candidate into its slot: in a single-flag run the flag is set, the forest halts, and the run enters the terminal phase; in a multi-flag run one slot fills in the candidate's tree and the forest keeps working until every tree's slots are confirmed (a slot-less accept is refused with the open slots named — name an open slot when the declared one is taken; duplicate values of already-earned or queued flags never reach the queue). |
+| `flag reject <recordID> [reason]` | Voids the candidate (the same string never pends again) and wakes its author with your reason so the chain keeps working. |
+| `kill <agentID>` | Operator shutdown: kills the agent and its whole descendant subtree — in-flight turns are aborted, queued turns dropped, the ideas flip dead leaf-first (killing a root kills its tree). Nothing is deleted: `revive <recordID> <reason>` brings any killed record back individually. |
 | `quit` / `q` / `exit` / `abort` | Aborts the run; every session and blackboard stays on disk. |
 | `Ctrl+C` | Same as `quit` (root `AbortController`). |
+
+**Flags wait for you.** A candidate that passes the deterministic gate no
+longer ends the run by itself: it joins the pending queue (also shown in the
+web console) and the forest keeps working — other agents may submit further
+candidates, and a rejected candidate's string stays banned. While any
+candidate is pending the run refuses to finish, so an unanswered queue is
+never stranded. The same accept/reject entries exist in the web console
+(panel buttons and the input line). In a multi-flag run (`flagCount` > 1) a
+confirmation fills one slot in the candidate's tree instead of ending the
+run — a tree completes only when all of its `flag1..flagN` slots are
+confirmed, and the run ends when every tree is complete; the console's flag
+panel groups the slot grid by tree above the pending queue (with each
+slot's host:port/service/vuln context) and always offers the slot choice
+on accept (the tree's open slots listed, defaulting to the declared one
+when still open).
+
+### 7.3 Pentest collaboration and graphs
+
+Pentest execution trees remain reasoning-isolated: observations, claims,
+plans, and free-form model reasoning never cross tree boundaries. Horizontal
+collaboration uses only evidence-backed structured facts with the fixed types
+`asset`, `service`, `finding`, `access`, `route`, `credential`, and `session`.
+Unknown fields and non-scalar payload values are rejected. Content-identical
+facts are deduplicated while retaining every tree's independent evidence
+sources. The Graph page presents the resulting asset attack graph separately
+from the execution forest, which preserves agent lineage and lifecycle state.
 
 ### 5.6 The worktree — running inside a project folder
 
@@ -272,11 +348,18 @@ Notes: add `.ctf/` to the project's `.gitignore`; agents may **read and
 write** the project (only `.ctf/` paths are hook-denied) — intended for
 source-audit challenges, so do not point it at production trees; the web UI
 lists runs per worktree, so runs from different project folders stay separate.
+Every agent keeps its scratch files out of your project root: agent `t1/a0`
+works in `.ctf/<runID>/work/t1-a0/`, the Scout in `work/scout/`, the verify
+role in `work/verify/` (created automatically; proof artifacts still land
+under the run directory via save_artifact).
 
 ### 5.7 What you get
 
-- **Flag found & remotely verified** → the forest halts, verify re-checks the
-  proof standard, the writeup carries the winning lineage.
+- **Flag found & confirmed** → a gate-passed candidate waits for your
+  `flag accept` (CLI or web console) before it counts; targeted challenges
+  require remote proof, targetless challenges require local command output.
+  Verify then independently re-runs the proof command and the writeup carries
+  the winning lineage.
 - **Forest exhausted** → the unresolved report: per-tree chains, death
   reasons, blocked agents, refused/untried ideas, your revivals.
 - Everything is preserved under `.ctf/<runID>/` ([§10](#10-run-artifacts)).
@@ -295,8 +378,8 @@ ze-agent --web-host 0.0.0.0 --web-token <≥16 chars> --target <url>  # remote a
 ```
 
 The plane serves runs, forest, trees, transcripts, artifacts and the live SSE
-feed, plus revive / wake / budgets / abort controls — the same entries as the
-CLI. Only one run is attached; history stays browsable.
+feed, plus revive / wake / budgets / abort / flag-confirmation controls — the
+same entries as the CLI. Only one run is attached; history stays browsable.
 
 ---
 
@@ -312,7 +395,7 @@ The resident supervisor hosts the web UI plus **N in-process engine runs**
 the reason). Use it to:
 
 - manage settings from the browser (no hand-editing JSON),
-- launch runs from the **Launch wizard** (the form *is* the intake),
+- launch runs from the **Chat page** in Solve mode (pick a category chip, send the description),
 - watch and steer every active run from its **Console**,
 - keep all history (`.ctf/`) browsable across restarts.
 
@@ -323,12 +406,30 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 
 ## 8. The Web UI, Page by Page
 
+The **Chat** page (`#/chat`) is the main entrance of the control plane: a server-side multi-session list on the left (JSONL sessions persisted under `<worktree>/.ze-agent/chat-sessions/`), a centered 748px message column and a sticky composer on the right. The assistant carries `bash / read / write / edit` tools against the current worktree; thinking and tool calls collapse to single rows that expand into IN/OUT detail cards. The model resolves from `ze-agent.json` (`model`/`baseUrl`/`token`) and is re-read on every send — settings edits take effect immediately. Dangerous bash commands (`rm -rf /`, fork bombs, …) are blocked by a policy hook, and `.ze-agent/chat-sessions/` is off-limits to tools.
+
+The composer carries a dsh-style **mode chip** at its lower left (a pill that opens an upward popup):
+
+- **Chat**: free-form conversation with tools (default).
+- **Solve**: reveals a category chip (`web`/`pwn`/`re`/`crypto`/`misc`/`pentest`; its popup footer takes an optional target). The message body is the challenge description — sending it POSTs `/api/runs` and inserts a run card into the flow (category, run ID, "open console" link). Budgets and role models come from the Settings defaults; finer overrides (`flagTemplate`/`flagCount`/budgets/role models) remain a CLI affair.
+- **Mixed**: a **Campaign status capsule** appears above the composer (platform host, running/stopped, exercise count, sync/start/stop buttons); clicking it opens a popup with the exercise cards (pause/resume/terminate/restart/submit/open run), refreshed every 5s. When platform mode is not enabled the capsule links to the Settings "Platform" category. Sending messages in Mixed mode is still free-form chat.
+
+**Mixed Platform mode** (the former "Mixed Platform" page is folded in): enable it and fill in `platform` (Server Host, AccessKey, poll interval, Platform Skill, adapter) and `platformModel` (full Gateway URL, protocol, API Key) under the Settings "Platform" category, restart the supervisor so the Campaign registers, then switch the Chat page to Mixed mode to start/stop/sync the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags. After stop completes, the capsule immediately shows a primary Start Campaign button.
+
+Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for a Mixed Platform Campaign — the toggle lives in the Settings "Platform" category. Legacy files that contain `platform` but no `mode` are migrated in memory to platform mode.
+
+Set `platform.maxConcurrentExercises` from 1 to 32 to choose how many exercise runs may be active or paused simultaneously; the default is 2. Per-exercise **Pause** stops new engine scheduling after current in-flight turns settle and **Resume** continues the same run. **Terminate** aborts the run permanently and leaves the exercise closed so polling cannot relaunch it. **Restart** clears that closed state and creates a new run ID.
+
+Platform mode uses the configured `platformModel.model` for main/tree/verify and accepts `baseUrlMode: "base"` or `"exact"`. Persisted state contains challenge IDs, run IDs, candidate hashes, and outcomes, but no AccessKey, model API key, or plaintext flag.
+
+An existing Platform Skill can be imported from `SKILL.md`. Alternatively upload Markdown, text, or JSON API documentation and ask the configured platform model to generate an editable draft. Documentation is treated as untrusted data and credentials are never added to the generation prompt. Installation reparses the edited draft with a strict allowlist for manifest keys, relative paths, mapping values, template variables, retry/rate limits, and flag regexes. Reported unresolved fields must be explicitly confirmed before installation.
+
 | Page | What it does |
 | --- | --- |
-| **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags. Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
-| **Settings** | `ze-agent.json` as a form: model & API (`model`, `baseUrl`, `token`, `credentials`), role models, all ten budgets, `webPort`, `maxConcurrentRuns`. Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. The user skill library is listed on the side. |
-| **Launch** | The wizard: target (required), scope / constraints (comma-separated), budget overrides, role-model overrides. Refusals (cap, missing model) come back with the full reason list. |
-| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: `revive <recordID> <reason>`, `wake <agentID>`, or plain text (answers an open question). Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
+| **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
+| **Chat** | Free-form conversation plus a mode chip on the composer: Chat (tools) / Solve (category chip + optional target, the message is the description, sending launches a run and inserts a run card) / Mixed (Campaign status capsule + exercise-card popup). |
+| **Settings** | Categorized layout (General / Model & API / Budgets / Platform / Skills) editing `ze-agent.json`: model & API (`model`, `baseUrl`, `api` protocol dropdown, `token`, `credentials`), role models, all budget keys, `webPort`, `maxConcurrentRuns`, and Mixed Platform access (Platform Skill import/generation, platform connection, platform model gateway). Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. |
+| **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: free text steers globally, `steer tN/a0 <direction>` targets a tree, and `revive`, `wake`, `kill`, `flag accept/reject`, and `quit` remain commands. A pending engine question always consumes the next line before command or steering dispatch. The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept always offers the slot choice — the tree's open slots listed, defaulting to the declared one when still open), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
 | **Intake** | Answers intake questions in the browser (single-run `--web-intake` posture). |
@@ -348,22 +449,33 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/runs` | **Launch a run** from the wizard → `201 { runID }` or `409 { problems }`. |
 | `GET /api/intake` | Current intake/question view. |
 | `POST /api/intake/confirm` | Answer the pending intake question. |
-| `GET /api/runs/:id/forest` | Forest summary: snapshot, budgets, trees, leftover seeds. |
+| `GET /api/runs/:id/forest` | Forest summary: snapshot, budgets, trees, leftover seeds, directions, hard walls, campaign state, shared facts, and the asset graph. |
 | `GET /api/runs/:id/trees/:root` | The tree's full blackboard (agents + records). |
 | `GET /api/runs/:id/trees/:root/agents/:aid/transcript` | The agent's JSONL session entries. |
 | `GET /api/runs/:id/artifacts` | List run artifacts. |
 | `GET /api/runs/:id/artifacts/<path>` | Download one artifact (symlink-escape checked). |
 | `GET /api/runs/:id/events` | SSE live feed (`Last-Event-ID` replay, heartbeat). |
 | `GET /api/runs/:id/console` | Console view: active?, pendingQuestion?, result?. |
-| `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, or an answer). |
+| `POST /api/runs/:id/console/input` | One console line (`revive…`, `wake <agent>`, `kill <agent>`, or an answer). |
 | `POST /api/runs/:id/revive` | `{ recordID, reason }` → `reviveIdea` (unknown/alive → `409`). |
 | `POST /api/runs/:id/wake` | `{ agentID }` → the §7 wake path (running/dead → `409`). |
+| `POST /api/runs/:id/hard-wall` | `{ action: "continue" | "steer" | "abort", direction? }` → answers the active hard-wall question through the same pending-question channel used by the console. |
+| `POST /api/runs/:id/kill` | `{ agentID }` → F15 operator shutdown, cascading the subtree (unknown/already-dead → `409`). |
+| `GET /api/runs/:id/flags` | The operator flag queue: `{ flag?, pending, rejected }` (reads work for ended runs too). |
+| `POST /api/runs/:id/flags/accept` | `{ recordId }` → confirm a pending candidate: sets the flag and halts the run (`409` when unknown). |
+| `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → void the candidate (default reason `no reason given`) and wake its author. |
 | `POST /api/runs/:id/budgets` | Budget overrides → re-resolved, effective next admission. |
 | `POST /api/runs/:id/abort` | Root `AbortController` — the run ends aborted. |
 | `GET /api/settings` | Effective `ze-agent.json` (+ path, problems). |
 | `PUT /api/settings` | Validate + atomically rewrite `ze-agent.json` (keeps `.bak`). |
 | `GET /api/skills` | The user skill index (+ diagnostics). |
 | `GET /api/skills/:name` | One skill body. |
+| `GET /api/chat/sessions` | Chat session list (title + last activity). |
+| `POST /api/chat/sessions` | Create an empty chat session → `201 { id }`. |
+| `GET /api/chat/sessions/:id/messages` | Normalized chat history. |
+| `POST /api/chat/sessions/:id/messages` | Send `{ text }` → SSE frames (`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`). |
+| `POST /api/chat/sessions/:id/stop` | Abort the session's current turn. |
+| `DELETE /api/chat/sessions/:id` | Delete the session and its JSONL file. |
 
 ---
 
@@ -372,7 +484,7 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 Every run lives in `<worktree>/.ctf/<runID>/`:
 
 ```
-forest.json                          # run manifest (budgets, tree list, flag)
+forest.json                          # run manifest (budgets, tree list, flag, operator flag queue)
 trees/<root>/blackboard.json         # the tree's full record set (evidence, dead ideas + reasons, revivals)
 trees/<root>/agents/<agentID>.json   # per-agent state
 trees/<root>/sessions/*.jsonl        # each agent's persistent harness session (replay/forensics)
@@ -459,8 +571,9 @@ sandbox); change `webPort` when running several instances on one host.
   disposable machine.
 - **Blackboard integrity.** Agents never read or write `.ctf/` files (blocked
   by the same hook); the orchestrator is the only writer.
-- **Flags are proven remotely.** Placeholder/local flags never qualify; the
-  terminal phase re-verifies before reporting success.
+- **Flag proof matches the challenge mode.** A Target requires remote proof;
+  no Target requires local command output. Placeholder flags never qualify,
+  and the terminal phase re-verifies before reporting success.
 - **Network exposure.** The web plane binds `127.0.0.1` by default; anything
   beyond requires an explicit host flag plus a ≥16-char bearer token.
 
@@ -475,6 +588,11 @@ credentials file is not expired.
 **A run sits idle with no new records** — a stalled chain is woken by the
 patrol automatically (up to ~`patrolIntervalSec`). You can also wake a
 specific agent manually: Console input `wake t1/a2`, or the wake form.
+
+**A branch is burning budget on a dead end** — shut it down: CLI or Console
+input `kill t1/a2`, or the shutdown form beside the wake form on the forest
+page (asks for confirmation). The kill cascades through the whole subtree and
+aborts in-flight turns; `revive` brings any killed record back individually.
 
 **`parse failure` / salvage retries in the log** — a turn that ends without
 `submit_turn_result` receives one same-session nudge. Timeout/provider

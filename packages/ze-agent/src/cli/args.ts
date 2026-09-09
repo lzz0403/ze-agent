@@ -1,8 +1,13 @@
 import { APP_NAME } from "../config.ts";
+import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../ctf/challenge.ts";
 
 export interface Args {
+	readonly category?: ChallengeCategory;
+	readonly description?: string;
 	readonly target?: string;
 	readonly scopeFile?: string;
+	readonly flagTemplate?: string;
+	readonly flagCount?: number;
 	readonly budget?: readonly string[];
 	readonly config?: string;
 	readonly model?: string;
@@ -17,8 +22,12 @@ export interface Args {
 }
 
 export function parseArgs(argv: readonly string[]): Args {
+	let category: ChallengeCategory | undefined;
+	let description: string | undefined;
 	let target: string | undefined;
 	let scopeFile: string | undefined;
+	let flagTemplate: string | undefined;
+	let flagCount: number | undefined;
 	let config: string | undefined;
 	let model: string | undefined;
 	let help = false;
@@ -54,8 +63,12 @@ export function parseArgs(argv: readonly string[]): Args {
 			continue;
 		}
 		if (
+			arg === "--category" ||
+			arg === "--description" ||
 			arg === "--target" ||
 			arg === "--scope-file" ||
+			arg === "--flag-template" ||
+			arg === "--flag-count" ||
 			arg === "--budget" ||
 			arg === "--config" ||
 			arg === "--model" ||
@@ -68,9 +81,38 @@ export function parseArgs(argv: readonly string[]): Args {
 				index--;
 				continue;
 			}
-			if (arg === "--target") target = value;
+			if (arg === "--category") {
+				const normalized = value.toLowerCase();
+				if (isChallengeCategory(normalized)) category = normalized;
+				else
+					diagnostics.push({
+						type: "error",
+						message: `--category must be one of: ${CHALLENGE_CATEGORIES.join(", ")}`,
+					});
+			} else if (arg === "--description") description = value;
+			else if (arg === "--target") target = value;
 			else if (arg === "--scope-file") scopeFile = value;
-			else if (arg === "--budget") budget.push(value);
+			else if (arg === "--flag-template") {
+				try {
+					new RegExp(value);
+					flagTemplate = value;
+				} catch (error) {
+					diagnostics.push({
+						type: "error",
+						message: `--flag-template does not compile as a regex: ${(error as Error).message}`,
+					});
+				}
+			} else if (arg === "--flag-count") {
+				const parsed = Number(value);
+				if (!Number.isInteger(parsed) || parsed < 0 || parsed > 32) {
+					diagnostics.push({
+						type: "error",
+						message: "--flag-count must be an integer between 0 and 32 (0 = auto: open-ended slots)",
+					});
+				} else {
+					flagCount = parsed;
+				}
+			} else if (arg === "--budget") budget.push(value);
 			else if (arg === "--config") config = value;
 			else if (arg === "--model") model = value;
 			else if (arg === "--web-host") webHost = value;
@@ -90,8 +132,12 @@ export function parseArgs(argv: readonly string[]): Args {
 		web: web || webIntake || webHost !== undefined || serve,
 		webIntake,
 		diagnostics,
+		...(category !== undefined ? { category } : {}),
+		...(description !== undefined ? { description } : {}),
 		...(target !== undefined ? { target } : {}),
 		...(scopeFile !== undefined ? { scopeFile } : {}),
+		...(flagTemplate !== undefined ? { flagTemplate } : {}),
+		...(flagCount !== undefined ? { flagCount } : {}),
 		...(budget.length > 0 ? { budget } : {}),
 		...(config !== undefined ? { config } : {}),
 		...(model !== undefined ? { model } : {}),
@@ -104,12 +150,16 @@ export function printHelp(): void {
 	console.log(`${APP_NAME} — CTF recursive Tree-GoT agent
 
 Usage:
-  ${APP_NAME} [--target <url|host>] [options]
+  ${APP_NAME} [--category <direction>] [--description <text>] [--target <url|host>] [options]
   ${APP_NAME} --serve [--web-host <host>] [--web-token <token>]
 
 Options:
-  --target <url|host>       Authorized CTF target
+  --category <direction>    Challenge direction: web, pwn, re, crypto, misc, pentest
+  --description <text>      Required challenge description
+  --target <url|host>       Optional authorized remote target
   --scope-file <path>       JSON scope and constraints file
+  --flag-template <regex>   Optional flag format; non-matching candidates are auto-rejected
+  --flag-count <n>          Number of operator-confirmed flag slots (1-32, default 1)
   --budget <key=value>      Override an engine budget; repeatable
   --config <path>           Path to ze-agent.json
   --model <provider/model>  Default model for all roles

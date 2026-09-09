@@ -1,5 +1,10 @@
 /**
- * app.js — shell, router, and the shared runs/intake poller.
+ * app.js — dsh 风格外壳 + 路由器 + 共享轮询。
+ *
+ * 侧边栏（仿 dsh）：品牌行 + 全宽「＋ 新对话」圆角条 + 按工作区分组的对话
+ * 历史列表（悬浮显示删除钮），底部图标条浓缩其它页面入口（运行 / 接入确认 /
+ * 混合赛题 / 设置 / 主题切换 + 连接状态点）。原「启动」页已并入对话页；
+ * 「混合赛题」为独立的 DASCTF 平台控制台页（连接配置仍在设置页）。
  *
  * Rendering model: each page module exports mount(el, params) → unmount.
  * Pages patch their own dynamic regions on SSE events; the shell never
@@ -7,17 +12,18 @@
  */
 
 import { h, patch } from "./lib/dom.js";
-import { api } from "./lib/api.js";
+import { api, del, post } from "./lib/api.js";
 import { getState, setState, subscribe } from "./lib/store.js";
-import { shortRunID } from "./lib/fmt.js";
+import { timeAgo } from "./lib/fmt.js";
 import { currentTheme, toggleTheme, onThemeChange } from "./lib/theme.js";
-import { statusPill } from "./components/kit.js";
+import { confirmDialog } from "./components/kit.js";
 import { toast } from "./components/toast.js";
 
 import * as runsPage from "./pages/runs.js";
-import * as launchPage from "./pages/launch.js";
+import * as chatPage from "./pages/chat.js";
 import * as settingsPage from "./pages/settings.js";
 import * as intakePage from "./pages/intake.js";
+import * as platformPage from "./pages/platform.js";
 import * as runPage from "./pages/run.js";
 import * as treePage from "./pages/tree.js";
 import * as agentPage from "./pages/agent.js";
@@ -37,11 +43,14 @@ export function navigate(hash) {
 
 const routes = [
 	{ pattern: [], page: runsPage },
-	{ pattern: ["launch"], page: launchPage },
+	{ pattern: ["chat"], page: chatPage },
+	{ pattern: ["chat", ":id"], page: chatPage },
 	{ pattern: ["settings"], page: settingsPage },
 	{ pattern: ["intake"], page: intakePage },
+	{ pattern: ["platform"], page: platformPage },
 	{ pattern: ["runs", ":id"], page: runPage, tab: "auto" },
 	{ pattern: ["runs", ":id", "console"], page: runPage, tab: "console" },
+	{ pattern: ["runs", ":id", "live"], page: runPage, tab: "live" },
 	{ pattern: ["runs", ":id", "forest"], page: runPage, tab: "forest" },
 	{ pattern: ["runs", ":id", "graph"], page: runPage, tab: "graph" },
 	{ pattern: ["runs", ":id", "events"], page: runPage, tab: "events" },
@@ -80,7 +89,8 @@ let currentUnmount = null;
 async function render() {
 	const parts = route();
 	const { route: matched, params } = matchRoute(parts);
-	updateNav(parts[0] === "runs" ? "" : parts[0] ?? "");
+	updateNav(parts[0] === "runs" ? "" : (parts[0] ?? ""));
+	renderSessions();
 	if (typeof currentUnmount === "function") {
 		try {
 			currentUnmount();
@@ -111,83 +121,160 @@ function errorView(error) {
 }
 
 // ---------------------------------------------------------------------------
-// Shell
+// Shell（dsh 风格侧边栏）
 // ---------------------------------------------------------------------------
 
-const NAV = [
-	{ hash: "#/", key: "", label: "运行" },
-	{ hash: "#/launch", key: "launch", label: "启动" },
-	{ hash: "#/settings", key: "settings", label: "设置" },
-	{ hash: "#/intake", key: "intake", label: "接入确认", badge: true },
-];
+const ICON = {
+	plus: '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+	folder:
+		'<svg viewBox="0 0 16 16" width="15" height="15"><path d="M2 4.2A1.2 1.2 0 013.2 3h2.9l1.4 1.7h5.3A1.2 1.2 0 0114 5.9v5.9a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>',
+	runs: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2" y="2" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><rect x="8.8" y="2" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><rect x="2" y="8.8" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><rect x="8.8" y="8.8" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+	intake:
+		'<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 9.5l1.5-5.2A1.2 1.2 0 015.2 3.2h5.6a1.2 1.2 0 011.2 1.1l1.5 5.2v2.3a1.2 1.2 0 01-1.2 1.2H3.7a1.2 1.2 0 01-1.2-1.2z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2.5 9.5h3.4a2.1 2.1 0 004.2 0h3.4" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+	settings:
+		'<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.8l.7 1.7a4.6 4.6 0 011.8.8l1.8-.6 1 1.7-1.2 1.4a4.6 4.6 0 010 2.4l1.2 1.4-1 1.7-1.8-.6a4.6 4.6 0 01-1.8.8L8 14.2l-.7-1.7a4.6 4.6 0 01-1.8-.8l-1.8.6-1-1.7 1.2-1.4a4.6 4.6 0 010-2.4L2.7 5.4l1-1.7 1.8.6a4.6 4.6 0 011.8-.8z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>',
+	trophy:
+		'<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.7 2.3h6.6v2.9a3.3 3.3 0 01-6.6 0z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M4.7 3.4H2.9a1.8 1.8 0 001.8 2.5M11.3 3.4h1.8a1.8 1.8 0 01-1.8 2.5M8 8.5v2.1M5.4 13.7h5.2M8 10.6c-1 0-1.7.5-2 1.4h4c-.3-.9-1-1.4-2-1.4z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+};
+
+let sidebarSessions = null;
+let intakeBadgeEl = null;
+
+/** 工作区路径的显示名（basename）。 */
+function workdirName(workdir) {
+	if (!workdir) return "默认工作区";
+	const trimmed = workdir.replace(/[/\\]+$/, "");
+	return trimmed.split(/[/\\]/).pop() || trimmed;
+}
+
+/** 对话历史列表：按工作区分组（dsh WorkspaceBrowser 的克制版）。 */
+function renderSessions() {
+	if (sidebarSessions === null) return;
+	const { chatSessions, intake } = getState();
+	if (intakeBadgeEl !== null) intakeBadgeEl.hidden = !intake?.waiting;
+	const parts = route();
+	const activeID = parts[0] === "chat" ? (parts[1] ?? null) : null;
+	if (chatSessions.length === 0) {
+		patch(sidebarSessions, h("div", { class: "side-empty muted small" }, "暂无对话"));
+		return;
+	}
+	const groups = new Map();
+	for (const session of chatSessions) {
+		const key = session.workdir || "";
+		if (!groups.has(key)) groups.set(key, []);
+		groups.get(key).push(session);
+	}
+	patch(
+		sidebarSessions,
+		[...groups.entries()].map(([workdir, items]) => {
+			const hasActive = items.some((session) => session.id === activeID);
+			return h(
+				"div",
+				{ class: "side-group" },
+				h(
+					"div",
+					{ class: "side-ws", title: workdir || "supervisor 当前工作目录" },
+					h("span", { class: `side-ws-icon${hasActive ? " here" : ""}`, html: ICON.folder }),
+					h("span", { class: "side-ws-name" }, workdirName(workdir)),
+				),
+				items.map((session) => {
+					const delBtn = h("button", { class: "side-session-del", type: "button", title: "删除会话" }, "✕");
+					delBtn.addEventListener("click", async (event) => {
+						event.preventDefault();
+						event.stopPropagation();
+						if (!(await confirmDialog("删除会话", `删除「${session.title}」？此操作不可恢复。`))) return;
+						try {
+							await del(`/api/chat/sessions/${encodeURIComponent(session.id)}`);
+						} catch {
+							// 删除失败也继续刷新列表，真实状态以后端为准
+						}
+						if (activeID === session.id) location.hash = "#/chat";
+						await refreshChatSessions();
+					});
+					return h(
+						"a",
+						{ class: `side-session${session.id === activeID ? " active" : ""}`, href: `#/chat/${encodeURIComponent(session.id)}` },
+						h("span", { class: "side-session-title" }, session.title),
+						h("span", { class: "side-session-time" }, timeAgo(session.updatedAt)),
+						delBtn,
+					);
+				}),
+			);
+		}),
+	);
+}
+
+function iconLink(hash, key, title, icon, extra) {
+	return h("a", { class: "side-icon", href: hash, dataset: { key }, title, html: icon }, extra ?? null);
+}
 
 function updateNav(activeKey) {
-	document.querySelectorAll(".nav a").forEach((a) => {
+	document.querySelectorAll(".side-icons a").forEach((a) => {
 		a.classList.toggle("active", a.dataset.key === activeKey);
 	});
 }
 
 function buildShell() {
-	const rail = h("div", { class: "rail" });
-	const intakeBadge = h("span", { class: "nav-badge", hidden: true }, "!");
-	const connection = h("div", { class: "connection" }, h("span", { class: "dot" }), h("span", { class: "conn-text" }, "静态浏览"));
+	intakeBadgeEl = h("span", { class: "nav-badge side-icon-badge", hidden: true }, "!");
+	const connection = h("span", { class: "side-conn", title: "控制面连接正常（轮询中）" }, h("span", { class: "dot" }));
 	const themeBtn = h(
 		"button",
-		{ class: "btn ghost small theme-toggle", type: "button", title: "切换亮色/暗色主题", onclick: toggleTheme },
-		currentTheme() === "dark" ? "☀ 亮色" : "☾ 暗色",
+		{ class: "side-icon", type: "button", title: "切换亮色/暗色主题", onclick: toggleTheme },
+		currentTheme() === "dark" ? "☀" : "☾",
 	);
-	onThemeChange((theme) => (themeBtn.textContent = theme === "dark" ? "☀ 亮色" : "☾ 暗色"));
+	onThemeChange((theme) => (themeBtn.textContent = theme === "dark" ? "☀" : "☾"));
 
-	const nav = h(
-		"nav",
-		{ class: "nav" },
-		NAV.map((item) =>
-			h("a", { href: item.hash, dataset: { key: item.key } }, h("span", { class: "nav-label" }, item.label), item.badge ? intakeBadge : null),
-		),
+	const newBtn = h(
+		"button",
+		{ class: "side-new", type: "button" },
+		h("span", { class: "side-new-icon", html: ICON.plus }),
+		h("span", {}, "新对话"),
 	);
+	newBtn.addEventListener("click", async () => {
+		try {
+			const workdir = localStorage.getItem("ze-chat-workdir") || "";
+			const { id } = await post("/api/chat/sessions", workdir ? { workdir } : {});
+			await refreshChatSessions();
+			location.hash = `#/chat/${encodeURIComponent(id)}`;
+		} catch (error) {
+			toast(error.message, { error: true });
+		}
+	});
 
-	const brand = h(
-		"a",
-		{ class: "brand", href: "#/" },
-		h("span", { class: "brand-mark" }, "澤"),
-		h("span", { class: "brand-text" }, h("h1", {}, "澤agent"), h("small", {}, "Control Plane")),
-	);
-
+	sidebarSessions = h("div", { class: "side-sessions" });
 	const sidebar = h(
 		"aside",
 		{ class: "sidebar" },
-		brand,
-		nav,
-		h("div", { class: "rail-title" }, h("span", {}, "最近运行"), h("a", { class: "rail-all", href: "#/" }, "全部 →")),
-		rail,
-		h("div", { class: "sidebar-foot" }, themeBtn, connection),
+		h(
+			"a",
+			{ class: "brand", href: "#/chat" },
+			h("span", { class: "brand-mark" }, "澤"),
+			h("span", { class: "brand-text" }, h("h1", {}, "澤agent"), h("small", {}, "Control Plane")),
+		),
+		newBtn,
+		h("div", { class: "side-label" }, "对话"),
+		sidebarSessions,
+		h(
+			"div",
+			{ class: "side-icons" },
+			iconLink("#/", "", "运行", ICON.runs),
+			iconLink("#/intake", "intake", "接入确认", ICON.intake, intakeBadgeEl),
+			iconLink("#/platform", "platform", "混合赛题", ICON.trophy),
+			iconLink("#/settings", "settings", "设置", ICON.settings),
+			themeBtn,
+			connection,
+		),
 	);
 
 	const main = h("main", { class: "main", id: "view" });
 	document.querySelector("#app").append(h("div", { class: "shell" }, sidebar, main));
 
-	// Rail rendering from the shared store (poller below keeps it fresh).
-	const renderRail = ({ runs }) => {
-		const items = runs.slice(0, 8).map((run) => {
-			const status = run.active ? "active" : run.flag ? "flag" : "ended";
-			return h(
-				"a",
-				{ class: "rail-item", href: `#/runs/${encodeURIComponent(run.id)}`, title: run.id },
-				h("span", { class: `rail-dot st-${status}` }),
-				h("span", { class: "rail-id mono" }, shortRunID(run.id)),
-				run.flag ? h("span", { class: "rail-flag", title: run.flag }, "⚑") : null,
-			);
-		});
-		patch(rail, items.length ? items : h("div", { class: "rail-empty muted small" }, "暂无运行"));
-		const waiting = getState().intake?.waiting;
-		intakeBadge.hidden = !waiting;
-	};
-	subscribe(renderRail);
-	renderRail(getState());
+	subscribe(renderSessions);
+	renderSessions();
 }
 
 // ---------------------------------------------------------------------------
-// Shared poller: runs + intake (5s), settings (boot + on demand)
+// Shared pollers: runs + intake + chat sessions (5s), settings (30s)
 // ---------------------------------------------------------------------------
 
 async function pollRuns() {
@@ -196,6 +283,15 @@ async function pollRuns() {
 		setState({ runs: data.runs || [], intake: data.intake || null });
 	} catch {
 		// transient — the next tick retries; pages show their own errors
+	}
+}
+
+async function pollChatSessions() {
+	try {
+		const data = await api("/api/chat/sessions");
+		setState({ chatSessions: data.sessions || [] });
+	} catch {
+		// transient — sidebar keeps the last good list
 	}
 }
 
@@ -210,14 +306,20 @@ async function pollSettings() {
 function startPollers() {
 	pollRuns();
 	pollSettings();
+	pollChatSessions();
 	setInterval(pollRuns, 5000);
+	setInterval(pollChatSessions, 5000);
 	setInterval(pollSettings, 30000);
 	document.addEventListener("visibilitychange", () => !document.hidden && pollRuns());
 }
 
-// Public for pages that mutate state (settings save, launch, abort…).
+// Public for pages that mutate state (settings save, chat send, abort…).
 export async function refreshRuns() {
 	await pollRuns();
+}
+
+export async function refreshChatSessions() {
+	await pollChatSessions();
 }
 
 // ---------------------------------------------------------------------------

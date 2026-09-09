@@ -14,7 +14,7 @@
  *  - "executed":   nothing mandatory (observations/claims may be empty)
  *  - "decomposed": at least one valid idea
  *  - "exhausted":  a valid four-field exhaustion payload (§5.1)
- *  - "flag":       a valid remoteExploit payload (§6)
+ *  - "flag":       a valid solutionProof payload (§6)
  *
  * merge.ts re-validates everything against the tree (lineage, forward-only,
  * dedup) — this module's job is shape, not protocol.
@@ -23,6 +23,7 @@
 import { type Static, Type, Value } from "./pi.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { parseRecordId, recordId } from "./tree/ids.ts";
+import { SHARED_FACT_PAYLOAD_FIELDS } from "./tree/shared-facts.ts";
 import type { BlackboardRecord, Tree } from "./tree/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -42,6 +43,21 @@ export const ObservationInputSchema = Type.Object({
 	target: Type.Optional(Type.String()),
 });
 
+/**
+ * Fact evidence entry (loose on input, strict on storage): either a record ID
+ * already on this tree ("t4/r5" style, visible in the projection), or an
+ * inline {quote} carrying a verbatim tool-output excerpt — the engine files
+ * each quote as an observation record on the author's tree and cites that
+ * fresh record, so stored facts always reference real records.
+ */
+export const EvidenceRefSchema = Type.Union([
+	Type.String({ description: "Record ID already on this tree, e.g. t4/r5 (see the projection)" }),
+	Type.Object({
+		quote: Type.String({ description: "Verbatim excerpt of the raw tool output that proves the fact" }),
+		target: Type.Optional(Type.String({ description: "Optional host:port/URL the quote came from" })),
+	}),
+]);
+
 export const ClaimInputSchema = Type.Object({
 	statement: Type.String(),
 	status: Type.Union([
@@ -58,6 +74,7 @@ export const IdeaInputSchema = Type.Object({
 	title: Type.String(),
 	prompt: Type.String(),
 	parentStep: Type.String(),
+	evidence: Type.Optional(Type.Array(Type.String({ description: "Record IDs supporting a synthesized next step" }))),
 });
 
 export const ExhaustionInputSchema = Type.Object({
@@ -67,12 +84,21 @@ export const ExhaustionInputSchema = Type.Object({
 	tried: Type.Array(Type.Object({ idea: Type.String(), result: Type.String() })),
 });
 
-export const RemoteExploitInputSchema = Type.Object({
-	status: Type.Union([Type.Literal("verified"), Type.Literal("local-only"), Type.Literal("failed")]),
-	target: Type.String(),
+export const SolutionProofInputSchema = Type.Object({
+	source: Type.Union([Type.Literal("remote"), Type.Literal("local")]),
+	target: Type.Optional(Type.String()),
 	command: Type.String(),
 	candidateFlag: Type.String(),
 	observation: Type.String(),
+	// F13 multi-slot mode: the flag1..flagN slot this candidate claims.
+	// Optional — a missing slot is not a rejection; the engine/operator
+	// assigns it on confirmation.
+	slot: Type.Optional(Type.String()),
+	// F14 soft context (optional, never gate-checked): where/how the flag
+	// was earned — feeds the operator queue and the claimed-surface digest.
+	port: Type.Optional(Type.String()),
+	service: Type.Optional(Type.String()),
+	vuln: Type.Optional(Type.String()),
 });
 
 export const SubmitTurnResultSchema = Type.Object({
@@ -81,7 +107,43 @@ export const SubmitTurnResultSchema = Type.Object({
 	claims: Type.Optional(Type.Array(ClaimInputSchema)),
 	ideas: Type.Optional(Type.Array(IdeaInputSchema)),
 	exhaustion: Type.Optional(ExhaustionInputSchema),
-	remoteExploit: Type.Optional(RemoteExploitInputSchema),
+	solutionProof: Type.Optional(SolutionProofInputSchema),
+	facts: Type.Optional(
+		Type.Array(
+			Type.Object(
+				{
+					factType: Type.String(),
+					subject: Type.String(),
+					evidence: Type.Array(EvidenceRefSchema),
+					asset: Type.Optional(Type.String()),
+					address: Type.Optional(Type.String()),
+					assetType: Type.Optional(Type.String()),
+					port: Type.Optional(Type.Number()),
+					protocol: Type.Optional(Type.String()),
+					service: Type.Optional(Type.String()),
+					version: Type.Optional(Type.String()),
+					title: Type.Optional(Type.String()),
+					category: Type.Optional(Type.String()),
+					status: Type.Optional(Type.String()),
+					severity: Type.Optional(Type.String()),
+					level: Type.Optional(Type.String()),
+					method: Type.Optional(Type.String()),
+					from: Type.Optional(Type.String()),
+					to: Type.Optional(Type.String()),
+					relation: Type.Optional(Type.String()),
+					principal: Type.Optional(Type.String()),
+					secretType: Type.Optional(Type.String()),
+					secretRef: Type.Optional(Type.String()),
+					credentialStatus: Type.Optional(Type.String()),
+					sessionType: Type.Optional(Type.String()),
+					endpoint: Type.Optional(Type.String()),
+					credentialId: Type.Optional(Type.String()),
+					sessionStatus: Type.Optional(Type.String()),
+				},
+				{ additionalProperties: false },
+			),
+		),
+	),
 });
 
 export type TurnAction = Static<typeof TurnActionSchema>;
@@ -92,7 +154,7 @@ export type SubmitTurnResultInput = Static<typeof SubmitTurnResultSchema>;
 // ---------------------------------------------------------------------------
 
 export interface RejectedEntry {
-	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "remoteExploit";
+	readonly collection: "observations" | "claims" | "ideas" | "exhaustion" | "solutionProof" | "facts";
 	readonly index: number;
 	readonly reason: string;
 }
@@ -263,15 +325,23 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 					});
 					return;
 				}
+				if (idea.evidence !== undefined && !stringArray(idea.evidence)) {
+					rejected.push({ collection: "ideas", index, reason: "idea evidence must be a string array" });
+					return;
+				}
 				validIdeaCount.count++;
 				records.push(
-					makeRecord("idea", {
-						title: idea.title,
-						prompt: idea.prompt,
-						parentStep: idea.parentStep,
-						fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
-						status: "alive",
-					}),
+					makeRecord(
+						"idea",
+						{
+							title: idea.title,
+							prompt: idea.prompt,
+							parentStep: idea.parentStep,
+							fingerprint: normalizeIdeaKey(idea.title + idea.prompt),
+							status: "alive",
+						},
+						(idea.evidence as string[] | undefined) ?? [],
+					),
 				);
 			});
 		}
@@ -311,39 +381,120 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 		}
 	}
 
-	// -- remoteExploit (§6) ----------------------------------------------------
-	let exploitValid = false;
-	if (input.remoteExploit !== undefined) {
-		const rx = input.remoteExploit as Record<string, unknown>;
-		const okShape =
-			typeof input.remoteExploit === "object" &&
-			input.remoteExploit !== null &&
-			["verified", "local-only", "failed"].includes(rx.status as string) &&
-			nonEmpty(rx.target) &&
-			nonEmpty(rx.command) &&
-			nonEmpty(rx.candidateFlag) &&
-			nonEmpty(rx.observation);
-		if (!okShape) {
-			rejected.push({ collection: "remoteExploit", index: 0, reason: "remoteExploit missing proof fields (§6)" });
+	// -- globally shareable structured facts ----------------------------------
+	if (input.facts !== undefined) {
+		if (!Array.isArray(input.facts)) {
+			rejected.push({ collection: "facts", index: -1, reason: "facts is not an array" });
 		} else {
-			exploitValid = true;
-			// §6: the flag record plus the matching remote observation carrying the
-			// same flag; the flag record references it for verifiedRemoteFlag.
+			input.facts.forEach((entry, index) => {
+				if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+					rejected.push({ collection: "facts", index, reason: "fact is not an object" });
+					return;
+				}
+				const fact = entry as Record<string, unknown>;
+				if (!Array.isArray(fact.evidence) || fact.evidence.length === 0) {
+					rejected.push({
+						collection: "facts",
+						index,
+						reason: "fact requires evidence (record IDs or {quote} entries)",
+					});
+					return;
+				}
+				// Loose on input: resolve each entry to a record ID. Strings pass
+				// through (merge.ts checks they exist on the tree); {quote} entries
+				// are filed as observation records right here — the fact then cites
+				// the fresh record, so stored evidence is always a real record.
+				const refs: string[] = [];
+				let badEvidence: string | undefined;
+				for (const item of fact.evidence) {
+					if (typeof item === "string") {
+						if (!nonEmpty(item)) {
+							badEvidence = "evidence record IDs must be non-empty strings";
+							break;
+						}
+						refs.push(item);
+						continue;
+					}
+					if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+						const quote = (item as Record<string, unknown>).quote;
+						const quoteTarget = (item as Record<string, unknown>).target;
+						if (!nonEmpty(quote)) {
+							badEvidence = 'quote evidence needs a non-empty "quote" string (verbatim tool output)';
+							break;
+						}
+						const payload: Record<string, unknown> = { summary: quote, source: "tool" };
+						if (nonEmpty(quoteTarget)) payload.target = quoteTarget;
+						const observation = makeRecord("observation", payload);
+						records.push(observation);
+						refs.push(observation.id);
+						continue;
+					}
+					badEvidence = "evidence entries must be record IDs (strings) or {quote} objects";
+					break;
+				}
+				if (badEvidence !== undefined) {
+					rejected.push({ collection: "facts", index, reason: badEvidence });
+					return;
+				}
+				const allowed = new Set<string>(["evidence", ...SHARED_FACT_PAYLOAD_FIELDS]);
+				const unsupported = Object.keys(fact).filter((key) => !allowed.has(key));
+				if (unsupported.length > 0) {
+					rejected.push({
+						collection: "facts",
+						index,
+						reason: `fact contains unsupported fields: ${unsupported.sort().join(", ")}`,
+					});
+					return;
+				}
+				const payload: Record<string, unknown> = {};
+				for (const key of SHARED_FACT_PAYLOAD_FIELDS) {
+					if (fact[key] !== undefined) payload[key] = fact[key];
+				}
+				records.push(makeRecord("fact", payload, refs));
+			});
+		}
+	}
+
+	// -- solutionProof (§6) ----------------------------------------------------
+	let proofValid = false;
+	if (input.solutionProof !== undefined) {
+		const proof = input.solutionProof as Record<string, unknown>;
+		const okShape =
+			typeof input.solutionProof === "object" &&
+			input.solutionProof !== null &&
+			(proof.source === "remote" || proof.source === "local") &&
+			(proof.source !== "remote" || nonEmpty(proof.target)) &&
+			nonEmpty(proof.command) &&
+			nonEmpty(proof.candidateFlag) &&
+			nonEmpty(proof.observation);
+		if (!okShape) {
+			rejected.push({ collection: "solutionProof", index: 0, reason: "solutionProof missing proof fields (§6)" });
+		} else {
+			proofValid = true;
+			// The flag record references a matching local or remote observation.
 			const observation = makeRecord("observation", {
-				summary: rx.observation,
-				source: "remote",
-				target: rx.target,
+				summary: proof.observation,
+				source: proof.source,
+				...(nonEmpty(proof.target) ? { target: proof.target } : {}),
 			});
 			records.push(observation);
 			records.push(
 				makeRecord(
 					"flag",
 					{
-						status: rx.status,
-						target: rx.target,
-						command: rx.command,
-						candidateFlag: rx.candidateFlag,
-						observation: rx.observation,
+						status: "candidate",
+						source: proof.source,
+						...(nonEmpty(proof.target) ? { target: proof.target } : {}),
+						command: proof.command,
+						candidateFlag: proof.candidateFlag,
+						observation: proof.observation,
+						// F13: a declared slot passes through (no shape gate) — the
+						// engine validates it against the flag1..flagN slots.
+						...(nonEmpty(proof.slot) ? { slot: proof.slot } : {}),
+						// F14: soft context passes through the same way.
+						...(nonEmpty(proof.port) ? { port: proof.port } : {}),
+						...(nonEmpty(proof.service) ? { service: proof.service } : {}),
+						...(nonEmpty(proof.vuln) ? { vuln: proof.vuln } : {}),
 					},
 					[observation.id],
 				),
@@ -364,10 +515,10 @@ export function normalizeTurnOutput(raw: unknown, ctx: NormalizeContext): Normal
 			records,
 		};
 	}
-	if (action === "flag" && !exploitValid) {
+	if (action === "flag" && !proofValid) {
 		return {
 			ok: false,
-			reason: 'action "flag" without a valid remoteExploit payload (§6)',
+			reason: 'action "flag" without a valid solutionProof payload (§6)',
 			rejected,
 			action,
 			records,

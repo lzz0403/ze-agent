@@ -78,13 +78,43 @@ const TEST_BUDGETS: Budgets = {
 
 describe("wizard payload validation (§13.9)", () => {
 	it("accepts a minimal payload and applies defaults", () => {
-		const { spec, problems } = validateWizardPayload({ target: " https://lab.htb " });
+		const { spec, problems } = validateWizardPayload({
+			category: "pwn",
+			description: "Exploit the supplied service",
+			target: " https://lab.htb ",
+		});
 		expect(problems).toEqual([]);
-		expect(spec).toMatchObject({ target: "https://lab.htb", scope: [], constraints: [], budgets: {} });
+		expect(spec).toMatchObject({
+			category: "pwn",
+			description: "Exploit the supplied service",
+			target: "https://lab.htb",
+			scope: [],
+			constraints: [],
+			budgets: {},
+		});
+	});
+
+	it("accepts a targetless local challenge", () => {
+		const { spec, problems } = validateWizardPayload({ category: "re", description: "Reverse ./chall" });
+		expect(problems).toEqual([]);
+		expect(spec).toMatchObject({ category: "re", description: "Reverse ./chall" });
+		expect(spec).not.toHaveProperty("target");
+	});
+
+	it("rejects additional network scope without a target", () => {
+		const { spec, problems } = validateWizardPayload({
+			category: "crypto",
+			description: "Solve the supplied ciphertext",
+			scope: ["example.com"],
+		});
+		expect(spec).toBeUndefined();
+		expect(problems).toContain('"scope" requires a non-empty "target"');
 	});
 
 	it("accepts a full payload", () => {
 		const { spec, problems } = validateWizardPayload({
+			category: "web",
+			description: "Probe the authorized lab",
 			target: "https://lab.htb",
 			scope: ["lab.htb", "10.0.0.0/24"],
 			constraints: ["no brute force"],
@@ -97,6 +127,20 @@ describe("wizard payload validation (§13.9)", () => {
 		expect(spec?.roleModels.main).toBe("kimi/k3");
 	});
 
+	it("accepts a compiling flagTemplate and rejects a broken one (§6.1)", () => {
+		const ok = validateWizardPayload({
+			category: "web",
+			description: "Probe the authorized lab",
+			flagTemplate: "flag\\{[0-9a-f]{32}\\}",
+		});
+		expect(ok.problems).toEqual([]);
+		expect(ok.spec?.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+
+		const bad = validateWizardPayload({ category: "web", description: "x", flagTemplate: "(" });
+		expect(bad.spec).toBeUndefined();
+		expect(bad.problems.join("\n")).toMatch(/"flagTemplate" does not compile as a regex/);
+	});
+
 	it("rejects malformed fields with every problem listed", () => {
 		const { spec, problems } = validateWizardPayload({
 			scope: [""],
@@ -104,7 +148,8 @@ describe("wizard payload validation (§13.9)", () => {
 			mainModel: 42,
 		});
 		expect(spec).toBeUndefined();
-		expect(problems.join("\n")).toMatch(/"target" is required/);
+		expect(problems.join("\n")).toMatch(/"category" is required/);
+		expect(problems.join("\n")).toMatch(/"description" is required/);
 		expect(problems.join("\n")).toMatch(/"scope" must be an array/);
 		expect(problems.join("\n")).toMatch(/maxTrees/);
 		expect(problems.join("\n")).toMatch(/unknown budget "bogusBudget"/);
@@ -133,6 +178,7 @@ async function makeRig(
 		maxConcurrentRuns,
 		skills: [],
 		live: { models, model },
+		configPath: join(worktree, "ze-agent.json"),
 	});
 	const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
 	manager.attachControlPlane(plane);
@@ -140,10 +186,14 @@ async function makeRig(
 }
 
 async function post(plane: WebControlPlane, path: string, body: Record<string, unknown>): Promise<Response> {
+	const payload =
+		path === "/api/runs" && typeof body.target === "string"
+			? { category: "web", description: "Test the authorized web target", ...body }
+			: body;
 	return fetch(`${plane.url}${path}`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify(body),
+		body: JSON.stringify(payload),
 	});
 }
 
@@ -160,7 +210,8 @@ describe("supervisor launches (§13.9)", () => {
 			expect(response.status).toBe(409);
 			const body = (await response.json()) as { error: string; problems: string[] };
 			expect(body.error).toMatch(/launch refused/);
-			expect(body.problems.join("\n")).toMatch(/"target" is required/);
+			expect(body.problems.join("\n")).toMatch(/"category" is required/);
+			expect(body.problems.join("\n")).toMatch(/"description" is required/);
 			expect(body.problems.join("\n")).toMatch(/maxTrees/);
 			expect(manager.activeCount).toBe(0);
 		} finally {
@@ -197,6 +248,64 @@ describe("supervisor launches (§13.9)", () => {
 		}
 	}, 20_000);
 
+	it("reloads global budgets and maxConcurrentRuns for every launch", async () => {
+		const { manager, plane } = await makeRig({}, 1);
+		try {
+			await writeFile(
+				join(worktree, "ze-agent.json"),
+				JSON.stringify({ budgets: { maxTrees: 3, maxTotalNodes: 30 }, maxConcurrentRuns: 2 }),
+			);
+
+			const first = await post(plane, "/api/runs", { target: "https://one.target.htb" });
+			expect(first.status).toBe(201);
+			const { runID } = (await first.json()) as { runID: string };
+			const forest = (await getJSON(plane, `/api/runs/${runID}/forest`)) as { budgets: Budgets };
+			expect(forest.budgets.maxTrees).toBe(3);
+			expect(forest.budgets.maxTotalNodes).toBe(30);
+
+			const second = await post(plane, "/api/runs", { target: "https://two.target.htb" });
+			expect(second.status).toBe(201);
+			const third = await post(plane, "/api/runs", { target: "https://three.target.htb" });
+			expect(third.status).toBe(409);
+			expect(((await third.json()) as { problems: string[] }).problems.join("\n")).toMatch(/run cap reached: 2\/2/);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 30_000);
+
+	it("reloads an explicit config path while preserving CLI budget precedence", async () => {
+		const configPath = join(worktree, "config", "custom-ze-agent.json");
+		await mkdir(join(worktree, "config"), { recursive: true });
+		await writeFile(
+			configPath,
+			JSON.stringify({ budgets: { maxTrees: 3, maxTotalNodes: 30 }, maxConcurrentRuns: 2 }),
+		);
+		const { models, model } = createScriptedModels({});
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			live: { models, model },
+			configPath,
+			cliBudgets: ["maxTrees=4"],
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+			const forest = (await getJSON(plane, `/api/runs/${runID}/forest`)) as { budgets: Budgets };
+			expect(forest.budgets.maxTrees).toBe(4);
+			expect(forest.budgets.maxTotalNodes).toBe(30);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 30_000);
+
 	it("two simultaneous launches admit only one at the cap (no check-then-set race)", async () => {
 		const scripts: Record<string, ScriptStep[]> = {
 			main: [
@@ -211,8 +320,8 @@ describe("supervisor launches (§13.9)", () => {
 			// without the pending-slot reservation the second also passes the cap
 			// check and two runs start under maxConcurrentRuns=1.
 			const [first, second] = await Promise.all([
-				manager.launch({ target: "https://target.htb" }),
-				manager.launch({ target: "https://target.htb" }),
+				manager.launch({ category: "web", description: "First race launch", target: "https://target.htb" }),
+				manager.launch({ category: "web", description: "Second race launch", target: "https://target.htb" }),
 			]);
 			const outcomes = [first, second];
 			expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
@@ -229,7 +338,13 @@ describe("supervisor launches (§13.9)", () => {
 		vi.stubEnv("ZE_KIMI_CREDENTIALS", "C:/nonexistent/env-creds.json");
 		vi.stubEnv("SPIKE_KIMI_CREDENTIALS", undefined);
 		// Boot WITHOUT any model config (no injected live, empty worktree).
-		const manager = new RunManager({ worktree, budgets: TEST_BUDGETS, maxConcurrentRuns: 1, skills: [] });
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			configPath: join(worktree, "ze-agent.json"),
+		});
 		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
 		manager.attachControlPlane(plane);
 		try {
@@ -259,7 +374,13 @@ describe("supervisor launches (§13.9)", () => {
 				state: { runID: "", trees: {}, budgets: DEFAULT_BUDGETS },
 				revive: vi.fn(async () => ({ ok: true })),
 				wake: vi.fn(async () => ({ ok: true })),
+				steer: vi.fn(async () => ({ ok: true, directionId: "direction-1" })),
+				resolveHardWall: vi.fn(async () => ({ ok: true })),
+				killAgent: vi.fn(async () => ({ ok: true, killed: [] })),
 				updateBudgets: vi.fn(async () => ({ ok: true })),
+				confirmFlag: vi.fn(async () => ({ ok: true })),
+				rejectFlag: vi.fn(async () => ({ ok: true })),
+				flagQueue: () => ({ pending: [], rejected: [], flagCount: 1, slots: [], trees: [] }),
 			});
 			const engineA = mkEngine();
 			const engineB = mkEngine();
@@ -268,14 +389,14 @@ describe("supervisor launches (§13.9)", () => {
 			const runB = await BlackboardStore.createRun(worktree, "run-b", DEFAULT_BUDGETS);
 			plane.registerRun({
 				run: runA.run,
-				scope: { target: "a", allowed: [], constraints: [] },
+				scope: { category: "web", description: "Run A", target: "a", allowed: [], constraints: [] },
 				store: runA,
 				engine: engineA,
 				abort: new AbortController(),
 			});
 			plane.registerRun({
 				run: runB.run,
-				scope: { target: "b", allowed: [], constraints: [] },
+				scope: { category: "web", description: "Run B", target: "b", allowed: [], constraints: [] },
 				store: runB,
 				engine: engineB,
 				abort: new AbortController(),
@@ -299,7 +420,7 @@ describe("supervisor launches (§13.9)", () => {
 		}
 	});
 
-	it("drives wake and revive from the console input line (§13.9, §14.19)", async () => {
+	it("drives wake, kill (F15), and revive from the console input line (§13.9, §14.19)", async () => {
 		const scripts: Record<string, ScriptStep[]> = {
 			main: [
 				submit(seedProposalsPayload(["seed A", 9], ["seed B", 8]), "submit_seeds"),
@@ -330,10 +451,17 @@ describe("supervisor launches (§13.9)", () => {
 				return t1?.dead === true && t2 !== undefined && t2.records >= 2 && t2.activeAgents === 0;
 			});
 
-			// wake via the console input line (t2/a0 is alive and waiting).
-			const wake = await post(plane, `/api/runs/${runID}/console/input`, { line: "wake t2/a0" });
-			expect(wake.status).toBe(200);
-			expect(((await wake.json()) as { ok: boolean }).ok).toBe(true);
+			// wake via the console input line (t2/a0 is alive and waiting — but the
+			// scheduler may pick it up again between the forest check and this POST,
+			// and engine.wake rejects a running agent, so retry into a waiting window).
+			let wakeOk = false;
+			await waitFor(async () => {
+				const wake = await post(plane, `/api/runs/${runID}/console/input`, { line: "wake t2/a0" });
+				if (wake.status !== 200) return false;
+				wakeOk = ((await wake.json()) as { ok: boolean }).ok;
+				return wakeOk;
+			});
+			expect(wakeOk).toBe(true);
 
 			// revive the dead seed idea via the console input line.
 			const revive = await post(plane, `/api/runs/${runID}/console/input`, {
@@ -349,6 +477,18 @@ describe("supervisor launches (§13.9)", () => {
 				};
 				return tree.tree.records["t1/r1"]?.payload?.status === "alive";
 			}, 30_000);
+
+			// F15: kill t2's root via the console input line — the seed idea dies
+			// and the tree with it (t1 is alive again, so the run stays active).
+			const kill = await post(plane, `/api/runs/${runID}/console/input`, { line: "kill t2/a0" });
+			expect(kill.status).toBe(200);
+			expect(((await kill.json()) as { ok: boolean }).ok).toBe(true);
+			await waitFor(async () => {
+				const forest = (await getJSON(plane, `/api/runs/${runID}/forest`)) as {
+					trees: { root: string; dead: boolean }[];
+				};
+				return forest.trees.find((tree) => tree.root === "t2/a0")?.dead === true;
+			});
 		} finally {
 			await manager.shutdown();
 			await plane.close();
@@ -376,7 +516,7 @@ describe("supervisor launches (§13.9)", () => {
 			});
 
 			const answer = await post(plane, `/api/runs/${runID}/console/input`, {
-				line: "probe the backup-file surface",
+				line: "steer probe the backup-file surface",
 			});
 			expect(((await answer.json()) as { ok: boolean }).ok).toBe(true);
 
@@ -469,11 +609,180 @@ describe("skills API (§13.9, §13.7)", () => {
 		const api = createSkillsApi(skillsDir);
 
 		const list = (await api.list()) as { skills: { name: string; description: string }[] };
-		expect(list.skills).toHaveLength(1);
-		expect(list.skills[0]).toMatchObject({ name: "web-sqli", description: "SQL injection tradecraft" });
+		// the user entry plus the bundled base library (§13.7)
+		const userSkill = list.skills.find((s) => s.name === "web-sqli");
+		expect(userSkill).toMatchObject({ name: "web-sqli", description: "SQL injection tradecraft" });
+		expect(list.skills.some((s) => s.name === "ctf-web")).toBe(true);
 
 		const body = (await api.body("web-sqli")) as { content: string };
 		expect(body.content).toContain("error-based probes");
 		expect(await api.body("nope")).toBeUndefined();
 	});
+});
+
+describe("target derivation (F21)", () => {
+	it("derives an empty wizard target from the description URL", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				category: "web",
+				description: "Attack http://challenge.imxbt.cn:31482/ and grab the flag",
+			});
+			expect(response.status).toBe(201);
+			const { runID } = (await response.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { scope: { target?: string } }> }).runs;
+			expect(runs.get(runID)?.scope.target).toBe("http://challenge.imxbt.cn:31482/");
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	it("an explicit target always wins over the description", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				category: "web",
+				description: "Attack http://challenge.imxbt.cn:31482/ and grab the flag",
+				target: "https://explicit.htb",
+			});
+			expect(response.status).toBe(201);
+			const { runID } = (await response.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { scope: { target?: string } }> }).runs;
+			expect(runs.get(runID)?.scope.target).toBe("https://explicit.htb");
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	it("stays description-driven when nothing target-shaped appears", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				category: "re",
+				description: "Reverse the attached ./chall binary",
+			});
+			expect(response.status).toBe(201);
+			const { runID } = (await response.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { scope: { target?: string } }> }).runs;
+			expect(runs.get(runID)?.scope.target).toBeUndefined();
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+});
+
+describe("chat-launched runs (F23)", () => {
+	it("validates the optional workdir field", () => {
+		const ok = validateWizardPayload({ category: "re", description: "Reverse ./chall", workdir: " C:/ws " });
+		expect(ok.problems).toEqual([]);
+		expect(ok.spec?.workdir).toBe("C:/ws");
+
+		for (const value of ["  ", 42]) {
+			const bad = validateWizardPayload({ category: "re", description: "x", workdir: value });
+			expect(bad.spec).toBeUndefined();
+			expect(bad.problems.join("\n")).toMatch(/"workdir" must be a non-empty string/);
+		}
+	});
+
+	it("refuses a launch whose workdir is not an existing directory", async () => {
+		const { manager, plane } = await makeRig({});
+		try {
+			const response = await post(plane, "/api/runs", {
+				target: "https://target.htb",
+				workdir: join(worktree, "no-such-dir"),
+			});
+			expect(response.status).toBe(409);
+			const body = (await response.json()) as { problems: string[] };
+			expect(body.problems.join("\n")).toMatch(/"workdir" must be an existing directory/);
+			expect(manager.activeCount).toBe(0);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
+	/** A run that finishes on its own: the only seed exhausts, deterministic finish. */
+	function finishingScripts(): Record<string, ScriptStep[]> {
+		return {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [exhausted],
+		};
+	}
+
+	function fakeWorkerManager(disposeFor: (workdir: string) => Promise<void>) {
+		// The run path only touches forWorkdir (per-agent bash) and disposeFor.
+		return { forWorkdir: async () => undefined, disposeFor } as never;
+	}
+
+	it("executes in the session workdir and stops its workspace worker when the run ends", async () => {
+		const sessionWs = await mkdtemp(join(tmpdir(), "ze-f23-ws-"));
+		const { models, model } = createScriptedModels(finishingScripts());
+		const disposeFor = vi.fn(async (_workdir: string) => {});
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			live: { models, model },
+			workers: fakeWorkerManager(disposeFor),
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const launched = await post(plane, "/api/runs", {
+				target: "https://target.htb",
+				workdir: sessionWs,
+			});
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { workdir?: string; task: Promise<void> }> }).runs;
+			expect(runs.get(runID)?.workdir).toBe(sessionWs);
+			await runs.get(runID)!.task;
+			expect(disposeFor).toHaveBeenCalledTimes(1);
+			expect(disposeFor).toHaveBeenCalledWith(sessionWs);
+			const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as {
+				active: boolean;
+				result?: { end?: string };
+			};
+			expect(view.active).toBe(false);
+			expect(view.result?.end).toBe("finished");
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+			await rm(sessionWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		}
+	}, 90_000);
+
+	it("leaves workspace workers alone when a wizard run has no workdir", async () => {
+		const { models, model } = createScriptedModels(finishingScripts());
+		const disposeFor = vi.fn(async (_workdir: string) => {});
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			live: { models, model },
+			workers: fakeWorkerManager(disposeFor),
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+			const runs = (manager as unknown as { runs: Map<string, { workdir?: string; task: Promise<void> }> }).runs;
+			expect(runs.get(runID)?.workdir).toBeUndefined();
+			await runs.get(runID)!.task;
+			expect(disposeFor).not.toHaveBeenCalled();
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 90_000);
 });

@@ -6,16 +6,18 @@
 	"treeModel": "kimi/k3",
 	"verifyModel": "kimi/k3",
 	"budgets": {
-		"maxTrees": 4,
+		"maxTrees": 6,
 		"maxDepth": 5,
 		"maxNodesPerTree": 16,
 		"maxTotalNodes": 48,
 		"maxIdeasPerTurn": 3,
 		"maxRefillsPerIdea": 2,
-		"maxConcurrentAgents": 3,
+		"maxConcurrentAgents": 6,
 		"agentTurnTimeoutSec": 600,
 		"maxAgentRespawns": 2,
-		"patrolIntervalSec": 120
+		"patrolIntervalSec": 120,
+		"mainReconMaxToolCalls": 12,
+		"mainReconCommandTimeoutSec": 90
 	},
 	"maxConcurrentRuns": 2,
 	"webPort": 4317

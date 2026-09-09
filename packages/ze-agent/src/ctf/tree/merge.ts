@@ -21,6 +21,8 @@
  */
 
 import { normalizeIdeaKey } from "./fingerprint.ts";
+import { sharedFactProblem } from "./shared-facts.ts";
+import { refInsideAgentSubtree } from "./synthesis.ts";
 import type { BlackboardRecord, ExhaustionPayload, IdeaPayload, Tree } from "./types.ts";
 
 /** Type-narrowing accessor for an idea record's payload. */
@@ -85,6 +87,7 @@ function validateIdea(
 	tree: Tree,
 	record: BlackboardRecord,
 	batchFingerprints: ReadonlySet<string>,
+	batchRecords?: ReadonlyMap<string, BlackboardRecord>,
 ): string | undefined {
 	const idea = record.payload as unknown as IdeaPayload;
 	if (!isNonEmptyString(idea.title)) return "idea payload missing title";
@@ -110,6 +113,14 @@ function validateIdea(
 		if (step === undefined) return `author "${record.author}" has no step (unknown agent or missing idea record)`;
 		if (idea.parentStep !== step) {
 			return `forward-only violation: parentStep "${idea.parentStep}" is not the author's own step "${step}"`;
+		}
+		for (const ref of record.refs) {
+			const evidence = tree.records[ref] ?? batchRecords?.get(ref);
+			if (evidence === undefined) return `idea evidence "${ref}" is not on this tree`;
+			if (!["observation", "claim", "exhaustion"].includes(evidence.kind))
+				return `idea evidence "${ref}" is not usable synthesis evidence`;
+			if (!refInsideAgentSubtree(tree, record.author, evidence))
+				return `idea evidence "${ref}" is outside the author's subtree`;
 		}
 	}
 	return undefined;
@@ -139,12 +150,17 @@ function validateExhaustion(tree: Tree, record: BlackboardRecord): string | unde
 /**
  * Returns the rejection reason for a record, or undefined when the record is
  * mergeable. `batchFingerprints` carries idea fingerprints already accepted in
- * the same merge call (dedup within the batch).
+ * the same merge call (dedup within the batch); `batchRecords` carries records
+ * already accepted in the same submission — evidence references resolve
+ * against the tree OR that overlay, so a fact may cite an observation filed
+ * earlier in the same submit_turn_result call (loose-on-input {quote}
+ * promotion, output.ts).
  */
 export function validateRecord(
 	tree: Tree,
 	record: BlackboardRecord,
 	batchFingerprints: ReadonlySet<string> = new Set(),
+	batchRecords?: ReadonlyMap<string, BlackboardRecord>,
 ): string | undefined {
 	if (!record || typeof record !== "object") return "record is not an object";
 	if (!isNonEmptyString(record.id)) return "record id missing";
@@ -155,12 +171,23 @@ export function validateRecord(
 	if (lineageProblem) return lineageProblem;
 	switch (record.kind) {
 		case "idea":
-			return validateIdea(tree, record, batchFingerprints);
+			return validateIdea(tree, record, batchFingerprints, batchRecords);
 		case "exhaustion":
 			return validateExhaustion(tree, record);
+		case "fact":
+			for (const ref of record.refs) {
+				const evidence = tree.records[ref] ?? batchRecords?.get(ref);
+				if (evidence === undefined) {
+					return `structured fact evidence "${ref}" is not on this tree (cite a record ID from your projection, or submit {quote: "verbatim output"} instead)`;
+				}
+				if (evidence.kind !== "observation" && evidence.kind !== "claim" && evidence.kind !== "tool-evidence")
+					return `structured fact evidence "${ref}" is not an observation/claim/tool-evidence record`;
+			}
+			return sharedFactProblem(record.payload, record.refs);
 		case "observation":
 		case "claim":
 		case "flag":
+		case "tool-evidence":
 		case "note":
 			return undefined;
 		default:
@@ -178,13 +205,18 @@ export function mergeRecords(tree: Tree, records: readonly BlackboardRecord[]): 
 	const batchFingerprints = new Set<string>();
 	const batchIds = new Set<string>();
 	const accepted: BlackboardRecord[] = [];
+	// Records accepted earlier in this same batch resolve as evidence for
+	// later ones (a fact may cite an observation filed just before it in the
+	// same submission).
+	const acceptedById = new Map<string, BlackboardRecord>();
 	for (const record of records) {
 		if (batchIds.has(record?.id)) continue; // duplicate id within the batch
-		if (validateRecord(tree, record, batchFingerprints) !== undefined) continue;
+		if (validateRecord(tree, record, batchFingerprints, acceptedById) !== undefined) continue;
 		const fingerprint = ideaPayloadOf(record)?.fingerprint;
 		if (fingerprint !== undefined) batchFingerprints.add(fingerprint);
 		batchIds.add(record.id);
 		accepted.push(record);
+		acceptedById.set(record.id, record);
 	}
 	if (accepted.length === 0) return tree;
 	const nextRecords = { ...tree.records };

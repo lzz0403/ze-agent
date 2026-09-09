@@ -269,7 +269,7 @@ export async function mount(el, { id: runID, root }) {
 
 	const debouncedLoad = debounce(load, 800);
 	const off = stream.on("*", (event) => {
-		if (["turn", "plant", "archive", "revive", "refill", "flag", "finish", "wake", "patrol"].includes(event.type)) debouncedLoad();
+		if (["turn", "plant", "archive", "revive", "refill", "flag", "finish", "wake", "kill", "patrol"].includes(event.type)) debouncedLoad();
 	});
 	await load();
 

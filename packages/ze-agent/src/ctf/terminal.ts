@@ -1,15 +1,20 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { RunnerToolContext } from "./agent-runner.ts";
+import { createPolicyHook, type RunnerToolContext } from "./agent-runner.ts";
+import { agentWorkDir } from "./blackboard.ts";
+import { categoryProtocol } from "./category-protocol.ts";
+import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
 	type AgentHarnessTool,
 	type Api,
+	createBashTool,
 	createJsonlSessionStore,
 	createReadTool,
 	createSessionRepository,
+	type ExecutionEnv,
 	type Model,
 	type Models,
 	NodeExecutionEnv,
@@ -17,16 +22,24 @@ import {
 	Type,
 } from "./pi.ts";
 import { verifySystemPrompt, writeupSystemPrompt } from "./prompts.ts";
-import { verifiedRemoteFlag } from "./tree/flag.ts";
+import { WorkerExecutionEnv } from "./tool-worker/env.ts";
+import type { ToolWorkerManager } from "./tool-worker/manager.ts";
+import { verifiedFlagProof } from "./tree/flag.ts";
 import type { BlackboardRecord, Budgets, Forest, IdeaPayload, Tree } from "./tree/types.ts";
 
-export type TerminalVerdict = "remote-verified" | "local-only" | "unresolved";
+export type TerminalVerdict = "remote-verified" | "local-verified" | "unresolved";
 
 export interface VerificationResult {
 	readonly verdict: TerminalVerdict;
 	readonly acceptedFlag?: string;
 	readonly reason: string;
 	readonly evidence: readonly string[];
+	/**
+	 * F13 multi-slot mode: per-slot verdicts parsed from the verify agent's
+	 * structured result when present — informational only, never required;
+	 * the verdict main flow does not depend on them.
+	 */
+	readonly slotResults?: readonly { slot: string; verdict: string; reason: string }[];
 }
 
 export interface TerminalResult {
@@ -37,11 +50,15 @@ export interface TerminalResult {
 
 const SubmitVerificationSchema = Type.Object({
 	verdict: Type.Optional(
-		Type.Union([Type.Literal("remote-verified"), Type.Literal("local-only"), Type.Literal("unresolved")]),
+		Type.Union([Type.Literal("remote-verified"), Type.Literal("local-verified"), Type.Literal("unresolved")]),
 	),
 	acceptedFlag: Type.Optional(Type.String()),
 	reason: Type.Optional(Type.String()),
 	evidence: Type.Optional(Type.Array(Type.String())),
+	// F13 multi-slot mode: one entry per confirmed slot (informational).
+	slotResults: Type.Optional(
+		Type.Array(Type.Object({ slot: Type.String(), verdict: Type.String(), reason: Type.String() })),
+	),
 });
 
 const SubmitWriteupSchema = Type.Object({ markdown: Type.Optional(Type.String()) });
@@ -64,19 +81,35 @@ function createCaptureTool(
 	};
 }
 
-function candidateRecord(forest: Forest): { record: BlackboardRecord; observation: BlackboardRecord } | undefined {
+function candidateRecord(
+	forest: Forest,
+	expectedSource: "local" | "remote",
+	flagTemplate?: string,
+): { record: BlackboardRecord; observation: BlackboardRecord } | undefined {
+	// F12: several gate-passing candidates may coexist now (the forest no
+	// longer halts on the first). The operator-CONFIRMED flag (forest.flag)
+	// is the record to verify; without it, fall back to the first gate-passer.
+	let firstGatePassing: { record: BlackboardRecord; observation: BlackboardRecord } | undefined;
 	for (const tree of Object.values(forest.trees)) {
 		for (const record of Object.values(tree.records)) {
 			if (record.kind !== "flag") continue;
 			const observation = tree.records[record.refs[0] ?? ""];
-			if (observation !== undefined && verifiedRemoteFlag(record.payload, observation))
-				return { record, observation };
+			if (observation === undefined || !verifiedFlagProof(record.payload, observation, expectedSource, flagTemplate))
+				continue;
+			const candidate = { record, observation };
+			if (forest.flag !== undefined && String(record.payload.candidateFlag) === forest.flag) return candidate;
+			firstGatePassing ??= candidate;
 		}
 	}
-	return undefined;
+	return firstGatePassing;
 }
 
-export function normalizeVerification(raw: unknown, candidate: string | undefined): VerificationResult | undefined {
+export function normalizeVerification(
+	raw: unknown,
+	candidate: string | undefined,
+	expectedVerdict: "local-verified" | "remote-verified",
+	requiredSlots: readonly string[] = [],
+): VerificationResult | undefined {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
 	const value = raw as Record<string, unknown>;
 	const verdict = value.verdict;
@@ -84,21 +117,60 @@ export function normalizeVerification(raw: unknown, candidate: string | undefine
 	const evidence = Array.isArray(value.evidence)
 		? value.evidence.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
 		: [];
-	if (verdict !== "remote-verified" && verdict !== "local-only" && verdict !== "unresolved") return undefined;
+	// F13: optional per-slot verdicts — parsed when well-formed, omitted otherwise.
+	const slotResults = parseSlotResults(value.slotResults);
+	if (verdict !== expectedVerdict && verdict !== "unresolved") return undefined;
 	if (reason === "") return undefined;
-	if (verdict === "remote-verified") {
+	if (verdict === expectedVerdict) {
+		if (requiredSlots.length > 0) {
+			if (slotResults === undefined) return undefined;
+			const bySlot = new Map(slotResults.map((entry) => [entry.slot, entry]));
+			if (bySlot.size !== slotResults.length) return undefined;
+			if (!requiredSlots.every((slot) => bySlot.get(slot)?.verdict === expectedVerdict)) return undefined;
+			return { verdict: expectedVerdict, reason, evidence, slotResults };
+		}
 		const acceptedFlag = typeof value.acceptedFlag === "string" ? value.acceptedFlag.trim() : "";
 		if (candidate === undefined || acceptedFlag !== candidate) return undefined;
-		return { verdict, acceptedFlag, reason, evidence };
+		return {
+			verdict: expectedVerdict,
+			acceptedFlag,
+			reason,
+			evidence,
+			...(slotResults !== undefined ? { slotResults } : {}),
+		};
 	}
-	return { verdict, reason, evidence };
+	return { verdict: "unresolved", reason, evidence, ...(slotResults !== undefined ? { slotResults } : {}) };
 }
 
-export function resolveVerification(raw: unknown | undefined, forest: Forest): VerificationResult {
-	const candidate = candidateRecord(forest);
+/** F13: well-formed per-slot verdict entries only; anything else is dropped. */
+function parseSlotResults(raw: unknown): readonly { slot: string; verdict: string; reason: string }[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const entries = raw.flatMap((entry) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
+		const value = entry as Record<string, unknown>;
+		if (typeof value.slot !== "string" || value.slot.trim() === "") return [];
+		if (typeof value.verdict !== "string" || value.verdict.trim() === "") return [];
+		if (typeof value.reason !== "string") return [];
+		return [{ slot: value.slot.trim(), verdict: value.verdict.trim(), reason: value.reason }];
+	});
+	return entries.length > 0 ? entries : undefined;
+}
+
+export function resolveVerification(
+	raw: unknown | undefined,
+	forest: Forest,
+	scope: ConfirmedScope,
+): VerificationResult {
+	const expectedSource = categoryProtocol(scope).proofSource;
+	const expectedVerdict = expectedSource === "local" ? "local-verified" : "remote-verified";
+	const candidate = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const candidateFlag = candidate === undefined ? undefined : String(candidate.record.payload.candidateFlag);
+	const requiredSlots =
+		scope.flagCount === 0 || (scope.flagCount ?? 1) > 1
+			? (forest.flagSlots ?? []).map((entry) => `${entry.tree}:${entry.slot}`)
+			: [];
 	if (raw !== undefined) {
-		const normalized = normalizeVerification(raw, candidateFlag);
+		const normalized = normalizeVerification(raw, candidateFlag, expectedVerdict, requiredSlots);
 		if (normalized !== undefined) return normalized;
 		return {
 			verdict: "unresolved",
@@ -107,12 +179,11 @@ export function resolveVerification(raw: unknown | undefined, forest: Forest): V
 		};
 	}
 	return {
-		verdict: candidateFlag === undefined ? "unresolved" : "remote-verified",
-		...(candidateFlag === undefined ? {} : { acceptedFlag: candidateFlag }),
+		verdict: "unresolved",
 		reason:
 			candidateFlag === undefined
-				? "No blackboard flag record satisfied the remote proof standard."
-				: "The deterministic flag gate accepted the candidate; the verify session failed before returning a result.",
+				? `No blackboard flag record satisfied the ${expectedSource} proof standard.`
+				: "The deterministic flag gate accepted a candidate, but the independent verify session failed; fail-closed leaves it unresolved.",
 		evidence: candidate === undefined ? [] : [candidate.record.id, candidate.observation.id],
 	};
 }
@@ -130,7 +201,8 @@ function ideaTitle(tree: Tree, ideaID: string): string {
 }
 
 export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, verification: VerificationResult): string {
-	const winning = candidateRecord(forest);
+	const expectedSource = categoryProtocol(scope).proofSource;
+	const winning = candidateRecord(forest, expectedSource, scope.flagTemplate);
 	const lines = [
 		"# CTF Run Report",
 		"",
@@ -139,9 +211,11 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 		`**${verification.verdict}** — ${verification.reason}`,
 		...(verification.acceptedFlag === undefined ? [] : ["", `Flag: \`${verification.acceptedFlag}\``]),
 		"",
-		"## Scope",
+		"## Challenge",
 		"",
-		`- Target: \`${scope.target}\``,
+		`- Direction: ${scope.category}`,
+		`- Description: ${scope.description}`,
+		`- Target: ${scope.target === undefined ? "unspecified (description-driven)" : `\`${scope.target}\``}`,
 		`- Additional scope: ${scope.allowed.length === 0 ? "none" : scope.allowed.map((entry) => `\`${entry}\``).join(", ")}`,
 		`- Constraints: ${scope.constraints.length === 0 ? "none" : scope.constraints.join("; ")}`,
 	];
@@ -151,10 +225,22 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 			"## Winning Lineage",
 			"",
 			`- Lineage: ${winning.record.lineage.join(" → ")}`,
-			`- Target: \`${String(winning.record.payload.target)}\``,
+			`- Proof source: ${String(winning.record.payload.source)}`,
+			...(winning.record.payload.target === undefined
+				? []
+				: [`- Target: \`${String(winning.record.payload.target)}\``]),
 			`- Command: \`${String(winning.record.payload.command)}\``,
 			`- Observation (${winning.observation.id}): ${String(winning.observation.payload.summary)}`,
 		);
+	}
+
+	// F13 multi-slot mode: every operator-confirmed slot with its tree label.
+	const flagSlots = forest.flagSlots ?? [];
+	if (flagSlots.length > 0) {
+		lines.push("", "## Flag Slots", "", "| Slot | Flag | Tree | Record |", "| --- | --- | --- | --- |");
+		for (const entry of flagSlots) {
+			lines.push(`| ${entry.slot} | \`${entry.flag}\` | ${entry.tree} | ${entry.recordId} |`);
+		}
 	}
 
 	for (const tree of Object.values(forest.trees)) {
@@ -208,6 +294,24 @@ interface TerminalDeps {
 	readonly models: Models;
 	readonly model: Model<Api>;
 	readonly budgets: Budgets;
+	/** Tool-worker layer; docker workers replace the per-command container boundary. */
+	readonly workers?: ToolWorkerManager;
+}
+
+/** F13: the confirmed slots with their proof commands for verify to reproduce. */
+function slotProofs(
+	forest: Forest,
+): { slot: string; candidateFlag: string; command: string; recordId: string; tree: string }[] {
+	return (forest.flagSlots ?? []).map((entry) => {
+		const record = forest.trees[entry.tree]?.records[entry.recordId];
+		return {
+			slot: `${entry.tree}:${entry.slot}`,
+			candidateFlag: entry.flag,
+			command: String(record?.payload.command ?? ""),
+			recordId: entry.recordId,
+			tree: entry.tree,
+		};
+	});
 }
 
 async function terminalTurn(
@@ -216,9 +320,14 @@ async function terminalTurn(
 	systemPrompt: string,
 	promptText: string,
 ): Promise<unknown | undefined> {
-	const env = new NodeExecutionEnv({ cwd: deps.runDir });
+	const host = new NodeExecutionEnv({ cwd: deps.runDir });
+	// Tool-worker layer (same rule as the tree agents): a docker worker takes
+	// over verify's proof-command reruns; the container boundary is skipped.
+	const worker = await deps.workers?.forWorkdir(deps.worktree);
+	const viaWorker = worker?.kind === "docker" ? worker : undefined;
+	const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 	const sessionsRoot = join(deps.runDir, "terminal", role, "sessions");
-	const store = createJsonlSessionStore({ fs: env, sessionsRoot });
+	const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 	const session = await createSessionRepository({ store }).create({
 		id: role,
 		cwd: deps.runDir,
@@ -226,7 +335,15 @@ async function terminalTurn(
 	});
 	const toolName = role === "verify" ? "submit_verification" : "submit_writeup";
 	const tools: AgentHarnessTool<RunnerToolContext>[] = [createCaptureTool(toolName)];
-	if (role === "verify") tools.unshift(createReadTool());
+	// F12: verify re-RUNS the proof command — bash joins read, gated by the
+	// same §13.6 scope policy hook every tree agent's bash passes through.
+	if (role === "verify")
+		tools.unshift(
+			viaWorker === undefined
+				? createIsolatedBashTool(deps.scope, deps.runDir, agentWorkDir(deps.runDir, role))
+				: createBashTool(),
+			createReadTool(),
+		);
 	const toolContext: RunnerToolContext = {
 		env,
 		agentID: role,
@@ -248,8 +365,10 @@ async function terminalTurn(
 		toolContext,
 		systemPrompt,
 		streamOptions,
-		activeToolNames: role === "verify" ? ["read", toolName] : [toolName],
+		activeToolNames: role === "verify" ? ["read", "bash", toolName] : [toolName],
 	});
+	// verify's bash passes the identical scope gate as every tree agent (§13.6)
+	if (role === "verify") harness.on("tool_call", createPolicyHook(deps.scope));
 	harness.on("tool_result", (event) => {
 		if (event.toolName !== toolName) return undefined;
 		captured = event.details;
@@ -266,13 +385,27 @@ async function terminalTurn(
 }
 
 export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: Forest }): Promise<TerminalResult> {
-	const candidate = candidateRecord(deps.forest);
+	const expectedSource = categoryProtocol(deps.scope).proofSource;
+	const candidate = candidateRecord(deps.forest, expectedSource, deps.scope.flagTemplate);
+	// F13 multi-slot mode: verify reproduces every confirmed slot's proof.
+	// F25 auto (flagCount 0) behaves the same — every confirmed slot is replayed.
+	const proofs = deps.scope.flagCount === 0 || (deps.scope.flagCount ?? 1) > 1 ? slotProofs(deps.forest) : [];
 	const verifyInput =
-		candidate === undefined
-			? "No record passed the deterministic remote-flag gate. Return unresolved with a concrete reason."
-			: `Re-check this candidate and its referenced observation:\n${JSON.stringify(candidate, null, 2)}`;
-	const rawVerification = await terminalTurn(deps, "verify", verifySystemPrompt(deps.scope), verifyInput);
-	const verification = resolveVerification(rawVerification, deps.forest);
+		proofs.length > 0
+			? `Independently reproduce EVERY confirmed flag slot below: re-run each proof command yourself and require each candidateFlag verbatim in its fresh output; report one slotResults entry per slot.\n${JSON.stringify(proofs, null, 2)}`
+			: candidate === undefined
+				? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
+				: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
+	// F17: the verify role gets its own scratch directory, created idempotently.
+	const verifyWorkDir = agentWorkDir(deps.runDir, "verify");
+	await mkdir(verifyWorkDir, { recursive: true });
+	const rawVerification = await terminalTurn(
+		deps,
+		"verify",
+		verifySystemPrompt(deps.scope, executionWorkDir(deps.scope, verifyWorkDir)),
+		verifyInput,
+	);
+	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);
 	const rawWriteup = await terminalTurn(
 		deps,

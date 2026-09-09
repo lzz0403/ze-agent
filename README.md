@@ -1,113 +1,183 @@
-<p align="center">
-  <a href="https://pi.dev">
-    <img alt="pi logo" src="https://pi.dev/logo-auto.svg" width="128">
-  </a>
-</p>
-<p align="center">
-  <a href="https://discord.com/invite/3cU7Bz4UPx"><img alt="Discord" src="https://img.shields.io/badge/discord-community-5865F2?style=flat-square&logo=discord&logoColor=white" /></a>
-  <a href="https://www.npmjs.com/package/@earendil-works/pi-coding-agent"><img alt="npm" src="https://img.shields.io/npm/v/@earendil-works/pi-coding-agent?style=flat-square" /></a>
-</p>
+# 澤agent（ze-agent）
 
-> New issues and PRs from new contributors are auto-closed by default. Maintainers review auto-closed issues daily. See [CONTRIBUTING.md](CONTRIBUTING.md).
+**面向 CTF 的自主解题引擎**：递归 Tree-GoT 森林 · 多 Agent 协作 · DSH 风格 Web 控制台 · 可选 Docker 工具执行层
 
-# Pi Agent Harness
+[English](#english) · 中文（默认）
 
-This is the home of the Pi agent harness project including our self extensible coding agent.
+> 本项目基于 [Pi agent harness](https://github.com/earendil-works/pi)（MIT）深度改造，移除了编码助手模式，专注 CTF 解题与渗透测试场景。
 
-* **[@earendil-works/pi-coding-agent](packages/coding-agent)**: Interactive coding agent CLI
-* **[@earendil-works/pi-agent-core](packages/agent)**: Agent runtime with tool calling and state management
-* **[@earendil-works/pi-ai](packages/ai)**: Unified multi-provider LLM API (OpenAI, Anthropic, Google, …)
+---
 
-To learn more about Pi:
+## 这是什么
 
-* [Visit pi.dev](https://pi.dev), the project website with demos
-* [Read the documentation](https://pi.dev/docs/latest), but you can also ask the agent to explain itself
+给 ze-agent 一段题目描述（和可选的靶机地址），它会自动侦察、拆解攻击面、并行探索多条路线、挖出 flag，并在你确认后完成验证与 writeup。整个过程可以在浏览器里实时观看、随时插手。
 
-## All Packages
+- **六种题目方向**：Web / Pwn / RE / Crypto / Misc / Pentest（渗透支持多主机、多 flag）
+- **递归 Tree-GoT 森林**：主 Agent 侦察播种，多棵执行树并行递归分解，预算与死亡归因全自动管理
+- **人在回路**：flag 必须过确定性闸门再经你确认才算数；你可以随时给任何 agent 指路、唤醒、关闭
+- **完整留痕**：每一次运行的对话流、证据黑板、工件和 writeup 全部落盘可追溯
 
-| Package | Description |
-|---------|-------------|
-| **[@earendil-works/pi-ai](packages/ai)** | Unified multi-provider LLM API (OpenAI, Anthropic, Google, etc.) |
-| **[@earendil-works/pi-agent-core](packages/agent)** | Agent runtime with tool calling and state management |
-| **[@earendil-works/pi-coding-agent](packages/coding-agent)** | Interactive coding agent CLI |
-| **[@earendil-works/pi-tui](packages/tui)** | Terminal UI library with differential rendering |
+## 特性一览
 
-For Slack/chat automation and workflows see [earendil-works/pi-chat](https://github.com/earendil-works/pi-chat).
+| 特性 | 说明 |
+| --- | --- |
+| 🌲 递归森林执行 | 种子 → 树 → 子 agent 逐级分解；停滞自动唤醒、失败熔断、死亡向上归因 |
+| 🚩 flag 双阶段闸门 | 确定性校验（格式正则 + 证明来源）→ 操作员确认队列；杜绝幻觉 flag |
+| 🔢 flag 数量模式 | 单 flag（默认）/ 固定多槽 / **Auto 不限量**——确认不停止运行，手动收尾 |
+| 💬 DSH 风格对话页 | 对话 / 解题 / 混合三模式合一；会话历史侧边栏；先选工作区再对话 |
+| 📡 实况流 | 主 agent 与树内各 agent 的对话、工具调用、thinking 实时分页回放 |
+| 🐳 Docker 工具层 | 可选的 tool worker（RPC）在容器里执行命令；没有 Docker 也能正常用 |
+| 🧩 Skill 系统 | 技能库注入提示词；平台 Skill 可从 API 文档生成草稿 |
+| 🏁 混合平台模式 | 对接 CTF 平台：自动发现题目、下载附件、证据达标后自动提交 |
 
-## Permissions & Containerization
+## 总体架构
 
-Pi does not include a built-in permission system for restricting filesystem, process, network, or credential access. By default, it runs with the permissions of the user and process that launched it.
+```mermaid
+flowchart TB
+    subgraph ENTRY["入口"]
+        UI["浏览器控制台<br/>http://127.0.0.1:4317<br/>对话页 · 运行页 · 设置"]
+        CLI["CLI<br/>npx tsx src/cli.ts"]
+    end
 
-If you need stronger boundaries, containerize or sandbox Pi. See [packages/coding-agent/docs/containerization.md](packages/coding-agent/docs/containerization.md) for three patterns:
+    ENTRY --> SUP["Supervisor 常驻进程<br/>管理多次运行 · 并发上限 · 中止"]
 
-- **Gondolin extension**: keep `pi` and provider auth on the host while routing built-in tools and `!` commands into a local Linux micro-VM.
-- **Plain Docker**: run the whole `pi` process in a local container for simple isolation.
-- **OpenShell**: run the whole `pi` process in a policy-controlled sandbox.
+    SUP --> ENG["Engine 引擎<br/>回合调度 · 预算 · flag 闸门 · 巡逻"]
 
-## Contributing
+    subgraph FOREST["森林 Forest（每次运行一片）"]
+        MAIN["主 Agent<br/>侦察 · 路由 · 播种/补种"]
+        T1["树 t1<br/>根 agent 递归分解子 agent"]
+        T2["树 t2 … tN<br/>互相隔离 · 只靠结构化事实协作"]
+    end
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [AGENTS.md](AGENTS.md) for project-specific rules (for both humans and agents).  Longer term plans for Pi can also be found in [RFCs](https://rfc.earendil.com/keyword/pi/).
-
-## Development
-
-```bash
-npm install --ignore-scripts  # Install all dependencies without running lifecycle scripts
-npm run build         # Refresh model data, then build all packages
-npm run build:offline # Rebuild using existing model data without network access
-npm run check         # Lint, format, and type check
-./test.sh            # Run tests (skips LLM-dependent tests without API keys)
-./pi-test.sh         # Run pi from sources (can be run from any directory)
+    ENG --> FOREST
+    FOREST -->|"bash / read / write / edit"| TW["Tool Worker（RPC）<br/>Docker 容器 · 无 Docker 时退化为本地"]
+    ENG --> LLM["LLM API<br/>Kimi 兼容端点 · 按角色配模型"]
+    ENG --> DISK[".ctf/&lt;runID&gt;/<br/>forest.json · live.jsonl · writeup.md"]
 ```
 
-## Building standalone binaries from release source
+## 一次解题运行的生命周期
 
-GitHub releases include a versioned source archive covered by the release's `SHA256SUMS` file. Extract it and run the same build script used for the official standalone binaries:
-
-```bash
-VERSION="<release-version>"
-tar -xzf "pi-${VERSION}-source.tar.gz"
-cd "pi-${VERSION}"
-./scripts/build-binaries.sh --offline-model-data --platform linux-x64 --out "$PWD/out"
+```mermaid
+flowchart LR
+    A["💬 描述题目<br/>（对话页发送）"] --> B["Intake 确认范围<br/>方向 · target · flag 数量"]
+    B --> C["主 Agent 侦察<br/>产出攻击面种子"]
+    C --> D["播种成树<br/>多树并行递归执行"]
+    D --> E["agent 挖出<br/>flag 候选"]
+    E --> F{"⚙️ 确定性闸门<br/>格式匹配 + 证明可重放"}
+    F -->|"拒绝（附原因回传）"| D
+    F -->|"通过"| G["👤 操作员确认队列<br/>确认 / 拒绝 / 分配槽位"]
+    G -->|"确认"| H["🚩 槽位落账<br/>Auto 模式：运行继续"]
+    H --> I["手动收尾 → verify 重放证明<br/>→ 生成 writeup.md"]
 ```
 
-The source archive includes the generated provider model data used for the release. `--offline-model-data` builds with that snapshot instead of refreshing it from live provider catalogs. The script still installs dependencies, builds the monorepo, compiles the Bun executable, and stages its runtime assets. Package maintainers who provide dependencies separately can pass `--skip-install --skip-deps`.
+## 快速开始
 
-## Supply-chain hardening
+要求：Node.js ≥ 20（推荐 [tsx](https://github.com/privatenumber/tsx)），渗透/工具隔离场景另需 Docker。
 
-We treat npm dependency changes as reviewed code changes.
+```bash
+# 1. 配置模型（首次启动会生成 ~/.ze-agent/ze-agent.json）
+#    关键字段：model / baseUrl / credentials（或 ZE_KIMI_TOKEN 环境变量）
 
-- Direct external dependencies are pinned to exact versions. Internal workspace packages remain version-ranged.
-- `.npmrc` sets `save-exact=true` and `min-release-age=2` to avoid same-day dependency releases during npm resolution.
-- `package-lock.json` is the dependency ground truth. Pre-commit blocks accidental lockfile commits unless `PI_ALLOW_LOCKFILE_CHANGE=1` is set.
-- `npm run check` verifies pinned direct deps, native TypeScript import compatibility, and the generated coding-agent shrinkwrap.
-- The published CLI package includes `packages/coding-agent/npm-shrinkwrap.json`, generated from the root lockfile, to pin transitive deps for npm users.
-- Release smoke tests use `npm run release:local` to build, pack, and create isolated npm and Bun installs outside the repo before tagging a release.
-- Local release installs, documented npm installs, and `pi update --self` use `--ignore-scripts` where supported.
-- CI installs with `npm ci --ignore-scripts`, and a scheduled GitHub workflow runs `npm audit --omit=dev` plus `npm audit signatures --omit=dev`.
-- Shrinkwrap generation has an explicit allowlist for dependency lifecycle scripts; new lifecycle-script deps fail checks until reviewed.
+# 2. 启动常驻控制台
+cd packages/ze-agent
+npx tsx src/cli.ts --serve
 
-## Share your OSS coding agent sessions
+# 3. 浏览器打开 http://127.0.0.1:4317
+#    对话页选择工作区 → 选「解题」模式 → 描述题目 → 发送
+```
 
-If you use Pi or other coding agents for open source work, please share your sessions.
+渗透运行默认要求命令在容器内执行（只读挂载 `/workspace`、独立可写 `/work`、丢弃 capabilities、资源限额）：
 
-Public OSS session data helps improve coding agents with real-world tasks, tool use, failures, and fixes instead of toy benchmarks.
+```bash
+docker build -f Dockerfile.attack -t ze-agent-attack:latest packages/ze-agent
+```
 
-For the full explanation, see [this post on X](https://x.com/badlogicgames/status/2037811643774652911).
+## 三种工作模式（对话页左下角切换）
 
-To publish sessions, use [`badlogic/pi-share-hf`](https://github.com/badlogic/pi-share-hf). Read its README.md for setup instructions. All you need is a Hugging Face account, the Hugging Face CLI, and `pi-share-hf`.
+| 模式 | 用途 |
+| --- | --- |
+| **对话** | 自由聊天 + bash/read/write/edit 工具，直接操作当前工作区 |
+| **解题** | 消息正文即题目描述，发送即启动一次完整解题运行；方向、target、flag 数量在方向弹层里设置 |
+| **混合** | 对接 CTF 平台的 Campaign 自动解题，同时仍可自由对话 |
 
-You can also watch [this video](https://x.com/badlogicgames/status/2041151967695634619), where I show how I publish my `pi-mono` sessions.
+## flag 数量怎么定
 
-I regularly publish my own `pi-mono` work sessions here:
+- **1（默认）**：确认第一个 flag 即收尾，适合普通单 flag 题；
+- **N（2-32）**：每棵树各自填满 flag1..flagN 槽位，全部填满才结束；
+- **Auto**：不限数量，agent 找到多少收多少，确认 flag **不会**停止运行——收尾在运行页「森林」点「中止运行」。渗透多靶机场景推荐用这个。
 
-- [badlogicgames/pi-mono on Hugging Face](https://huggingface.co/datasets/badlogicgames/pi-mono)
+## 目录结构
+
+```
+packages/
+├── ze-agent/          # CTF 引擎与 Web 控制台（本项目主体）
+│   ├── src/ctf/       #   引擎 / 森林 / flag 闸门 / 工具层 / Web 服务
+│   ├── docs/          #   用户手册（中英双语）
+│   └── Dockerfile.attack
+├── ai / agent / tui/… # Pi harness 上游包（LLM 适配、agent 运行时等）
+```
+
+## 文档
+
+- 用户手册：[English](packages/ze-agent/docs/USER_MANUAL.md) · [中文](packages/ze-agent/docs/USER_MANUAL.zh-CN.md)
+- 详细说明：[packages/ze-agent/README.md](packages/ze-agent/README.md)
+- 架构设计：[docs/ctf-tree-goh-architecture.md](docs/ctf-tree-goh-architecture.md)
 
 ## License
 
-MIT
+[MIT](LICENSE) · 基于 Pi agent harness（Copyright © 2025 Mario Zechner）
 
-<p align="center">
-  <a href="https://pi.dev">pi.dev</a> domain graciously donated by
-  <br /><br />
-  <a href="https://exe.dev"><img src="packages/coding-agent/docs/images/exy.png" alt="Exy mascot" width="48" /><br />exe.dev</a>
-</p>
+---
+---
+
+<a id="english"></a>
+
+# ze-agent
+
+**An autonomous CTF-solving engine**: recursive Tree-GoT forest · multi-agent collaboration · DSH-style web console · optional Docker execution layer
+
+> A heavy derivative of the [Pi agent harness](https://github.com/earendil-works/pi) (MIT), stripped of the coding-assistant modes and focused on CTF solving and pentest workflows.
+
+Give ze-agent a challenge description (and optionally a target), and it reconnoiters, decomposes the attack surface, explores multiple routes in parallel, digs out flags, and — once you confirm — verifies them and writes the writeup. Everything is watchable and steerable live in the browser.
+
+## Highlights
+
+- **Six categories**: Web / Pwn / RE / Crypto / Misc / Pentest (multi-host, multi-flag)
+- **Recursive Tree-GoT forest**: the main agent scouts and seeds; execution trees decompose recursively with budgets, stall wake-ups, circuit breakers, and death attribution handled for you
+- **Human in the loop**: flags must pass a deterministic gate (format regex + proof source) and then your confirmation queue — no hallucinated flags; steer, wake, or kill any agent at any time
+- **Flag count modes**: single (default) / fixed N per tree / **Auto** (open-ended — confirmations never stop the run; you end it manually)
+- **Chat console**: free chat / solve / mixed platform modes in one page, session sidebar, workspace-first workflow, live run cards with paged history
+- **Docker tool worker (RPC)**: commands run inside a hardened container; everything degrades gracefully to local tools without Docker
+- **Full audit trail**: forest state, live transcripts, artifacts, and `writeup.md` persist under `.ctf/<runID>/`
+
+## Quick start
+
+Requires Node.js ≥ 20 (plus Docker for pentest isolation).
+
+```bash
+# 1. Configure the model — first boot seeds ~/.ze-agent/ze-agent.json
+#    (model / baseUrl / credentials, or ZE_KIMI_TOKEN)
+
+# 2. Start the resident control plane
+cd packages/ze-agent
+npx tsx src/cli.ts --serve
+
+# 3. Open http://127.0.0.1:4317 — pick a workspace, switch to 解题 (solve),
+#    describe the challenge, send
+```
+
+Build the hardened attack image for pentest runs:
+
+```bash
+docker build -f Dockerfile.attack -t ze-agent-attack:latest packages/ze-agent
+```
+
+## Documentation
+
+- User manual: [English](packages/ze-agent/docs/USER_MANUAL.md) · [中文](packages/ze-agent/docs/USER_MANUAL.zh-CN.md)
+- Details: [packages/ze-agent/README.md](packages/ze-agent/README.md)
+- Architecture: [docs/ctf-tree-goh-architecture.md](docs/ctf-tree-goh-architecture.md)
+
+## License
+
+[MIT](LICENSE) · Based on the Pi agent harness (Copyright © 2025 Mario Zechner)

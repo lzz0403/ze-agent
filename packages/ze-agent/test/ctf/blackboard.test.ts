@@ -30,7 +30,7 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		const forest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
 		expect(forest.runID).toBe("run-1");
 		expect(forest.trees).toEqual([]);
-		expect(forest.budgets.maxTrees).toBe(4);
+		expect(forest.budgets.maxTrees).toBe(6);
 		expect(forest.budgets.patrolIntervalSec).toBe(120);
 
 		const loaded = await store.loadForest();
@@ -41,6 +41,98 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 	it("refuses to clobber an existing run directory", async () => {
 		await BlackboardStore.createRun(worktree, "run-1");
 		await expect(BlackboardStore.createRun(worktree, "run-1")).rejects.toThrow("already exists");
+	});
+
+	it("persists run timing: startedAt at creation, finishedAt through saveForest (F12)", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1", undefined, 1_700_000_000_000);
+		let forest = await store.loadForest();
+		expect(forest.startedAt).toBe(1_700_000_000_000);
+		expect(forest.finishedAt).toBeUndefined();
+
+		await store.saveForest({ ...forest, finishedAt: 1_700_000_600_000 });
+		forest = await store.loadForest();
+		expect(forest.startedAt).toBe(1_700_000_000_000);
+		expect(forest.finishedAt).toBe(1_700_000_600_000);
+
+		// the injected timestamp is optional — the default is the wall clock
+		const store2 = await BlackboardStore.createRun(worktree, "run-2");
+		expect(typeof (await store2.loadForest()).startedAt).toBe("number");
+	});
+
+	it("persists campaign, steering, wall, verification, credential, and session state", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-domain", undefined, 1000);
+		const forest = await store.loadForest();
+		await store.saveForest({
+			...forest,
+			campaign: { phase: "paused-hard-wall", changedAt: 2000, reason: "global-waf:target" },
+			directions: [{ id: "direction-1", text: "switch vhost", at: 2001 }],
+			hardWalls: [
+				{
+					signature: "global-waf:target",
+					kind: "global-waf",
+					asset: "target",
+					trees: [],
+					detectedAt: 2000,
+					status: "active",
+				},
+			],
+			flagVerifications: [{ recordId: "t1/r3", tree: "t1/a0", status: "passed", at: 2002 }],
+			credentials: [
+				{
+					id: "credential:a",
+					tree: "t1/a0",
+					recordId: "t1/r4",
+					principal: "alice",
+					secretType: "key",
+					secretRef: "artifact/key",
+					status: "valid",
+					refs: ["t1/r3"],
+					ts: 2003,
+				},
+			],
+			sessions: [
+				{
+					id: "session:a",
+					tree: "t1/a0",
+					recordId: "t1/r5",
+					asset: "asset:a",
+					sessionType: "ssh",
+					status: "active",
+					refs: ["t1/r3"],
+					ts: 2004,
+				},
+			],
+		});
+		const loaded = await store.loadForest();
+		expect(loaded.campaign?.phase).toBe("paused-hard-wall");
+		expect(loaded.directions?.[0].id).toBe("direction-1");
+		expect(loaded.hardWalls?.[0].status).toBe("active");
+		expect(loaded.flagVerifications?.[0].status).toBe("passed");
+		expect(loaded.credentials?.[0].secretRef).toBe("artifact/key");
+		expect(loaded.sessions?.[0].sessionType).toBe("ssh");
+	});
+
+	it("migrates legacy verified flag records to candidate on load", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-legacy-flag");
+		const tree = makeTree();
+		const legacy: Tree = {
+			...tree,
+			records: {
+				...tree.records,
+				"t1/r4": {
+					id: "t1/r4",
+					tree: tree.root,
+					lineage: [tree.root],
+					author: tree.root,
+					kind: "flag",
+					ts: 1,
+					refs: ["t1/r2"],
+					payload: { status: "verified", source: "remote", candidateFlag: "flag{legacy}" },
+				},
+			},
+		};
+		await store.saveTree(legacy);
+		expect((await store.loadTree(tree.root))?.records["t1/r4"].payload.status).toBe("candidate");
 	});
 
 	it("rejects runIDs that would escape or nest (§17)", async () => {
@@ -85,6 +177,26 @@ describe("tree blackboard round-trip (§4.1)", () => {
 		expect(manifest.trees).toEqual(["t1/a0"]);
 		expect(manifest.flag).toBe("flag{round-trip}");
 		expect(manifest.records).toBeUndefined();
+	});
+
+	it("confirmed flag slots round-trip through the manifest (F13)", async () => {
+		const store = await BlackboardStore.createRun(worktree, "run-1");
+		const flagSlots = [
+			{ slot: "flag1", flag: "flag{one}", tree: "t1/a0", recordId: "t1/r3", at: 1 },
+			{ slot: "flag2", flag: "flag{two}", tree: "t2/a0", recordId: "t2/r7", at: 2 },
+		];
+		const forest = await store.loadForest();
+		await store.saveForest({ ...forest, flagSlots });
+
+		expect((await store.loadForest()).flagSlots).toEqual(flagSlots);
+		const manifest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
+		expect(manifest.flagSlots).toEqual(flagSlots);
+
+		// a forest without slots stays slot-less on disk — no phantom field
+		await store.saveForest({ ...(await store.loadForest()), flagSlots: undefined });
+		const bare = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
+		expect(bare.flagSlots).toBeUndefined();
+		expect((await store.loadForest()).flagSlots).toBeUndefined();
 	});
 });
 

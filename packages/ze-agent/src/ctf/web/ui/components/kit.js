@@ -91,6 +91,7 @@ export const EVENT_META = {
 	plant: { tone: "green", glyph: "❧", label: "plant" },
 	turn: { tone: "blue", glyph: "↻", label: "turn" },
 	wake: { tone: "cyan", glyph: "⏾", label: "wake" },
+	kill: { tone: "red", glyph: "⊗", label: "kill" },
 	patrol: { tone: "purple", glyph: "◎", label: "patrol" },
 	revive: { tone: "amber", glyph: "♻", label: "revive" },
 	refill: { tone: "amber", glyph: "↺", label: "refill" },

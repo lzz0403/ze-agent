@@ -14,8 +14,11 @@
  * sessions/ directory, still durable (§14.10).
  */
 
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { agentWorkDir } from "./blackboard.ts";
+import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { type SubmitTurnResultInput, SubmitTurnResultSchema } from "./output.ts";
 import {
@@ -28,6 +31,7 @@ import {
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	type ExecutionEnv,
 	type Model,
 	type Models,
 	NodeExecutionEnv,
@@ -37,15 +41,19 @@ import {
 	type Usage,
 } from "./pi.ts";
 import { treeAgentSystemPrompt } from "./prompts.ts";
+import { WorkerExecutionEnv } from "./tool-worker/env.ts";
+import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import { safeArtifactPath } from "./tree/paths.ts";
 import type { Budgets, TreeAgent } from "./tree/types.ts";
+import type { LiveAgentRef } from "./web/live.ts";
 
 // ---------------------------------------------------------------------------
 // toolContext shared by every engine tool (§13.6)
 // ---------------------------------------------------------------------------
 
 export interface RunnerToolContext {
-	readonly env: NodeExecutionEnv;
+	/** ExecutionEnv: bash may route to a docker worker; FS always stays on host. */
+	readonly env: ExecutionEnv;
 	readonly agentID: string;
 	readonly lineage: readonly string[];
 	readonly runDir: string;
@@ -67,7 +75,7 @@ export function createSubmitTurnResultTool(): CtfTool<typeof SubmitTurnResultSch
 		description:
 			"End the turn by submitting its structured result. Call exactly once per turn, after all work is done. " +
 			"action=executed (observations/claims), decomposed (forward-only next-step ideas), " +
-			"exhausted (four-field report), flag (remoteExploit proof).",
+			"exhausted (four-field report), flag (solutionProof with local or remote evidence).",
 		parameters: SubmitTurnResultSchema,
 		execute: async (_toolCallId, params) => ({
 			content: [{ type: "text" as const, text: "turn result recorded" }],
@@ -158,7 +166,7 @@ function ipv4ToInt(ip: string): number | undefined {
 
 /** Compile the confirmed scope into host/CIDR matchers (target included). */
 export function scopeMatchers(scope: ConfirmedScope): ScopeMatcher[] {
-	const entries = [scope.target, ...scope.allowed];
+	const entries = [...(scope.target !== undefined ? [scope.target] : []), ...scope.allowed];
 	const matchers: ScopeMatcher[] = [];
 	for (const raw of entries) {
 		const entry = raw.trim().toLowerCase().replace(/\.$/, "");
@@ -284,11 +292,18 @@ export function extractHosts(command: string): string[] {
 
 /** Out-of-scope block reason, or undefined when every host is in scope. */
 export function scopeViolation(command: string, scope: ConfirmedScope): string | undefined {
+	if (scope.target === undefined) {
+		// No explicit target: the challenge description is the scope document —
+		// the agent derives the target from it. §17 only gates DEFINED scopes.
+		return undefined;
+	}
 	const matchers = scopeMatchers(scope);
-	if (matchers.length === 0) return undefined;
 	for (const host of extractHosts(command)) {
 		if (!hostAllowed(host, matchers)) {
-			return `out-of-scope host "${host}" — the confirmed scope only covers ${[scope.target, ...scope.allowed].join(", ")} (§17)`;
+			return `out-of-scope host "${host}" — the confirmed scope only covers ${[
+				...(scope.target !== undefined ? [scope.target] : []),
+				...scope.allowed,
+			].join(", ")} (§17)`;
 		}
 	}
 	return undefined;
@@ -339,12 +354,22 @@ export type TurnOutcome =
 			readonly details: SubmitTurnResultInput;
 			readonly usage?: Usage;
 			readonly rejections: readonly string[];
+			readonly toolEvidence: readonly CapturedToolEvidence[];
 	  }
 	| { readonly type: "parseFailure"; readonly reason: string }
 	| { readonly type: "infraFailure"; readonly reason: string };
 
 export interface SubmissionValidation {
 	readonly rejections: readonly string[];
+}
+
+export interface CapturedToolEvidence {
+	readonly tool: string;
+	readonly input: string;
+	readonly outputPreview: string;
+	readonly outputSha256: string;
+	readonly isError: boolean;
+	readonly fullOutputPath?: string;
 }
 
 export type ValidateSubmission = (details: unknown) => SubmissionValidation;
@@ -358,6 +383,7 @@ export interface AgentHandle {
 	validateSubmission?: ValidateSubmission;
 	submitCount: number;
 	rejections: readonly string[];
+	toolEvidence: CapturedToolEvidence[];
 }
 
 export interface AgentRunnerDeps {
@@ -368,10 +394,15 @@ export interface AgentRunnerDeps {
 	readonly models: Models;
 	readonly model: Model<any>;
 	readonly budgets: Budgets;
+	/** Tool-worker layer; docker workers replace the per-command container boundary. */
+	readonly workers?: ToolWorkerManager;
 	/** System prompt override (tests); defaults to treeAgentSystemPrompt. */
 	readonly systemPromptFor?: (agent: TreeAgent) => string;
 	/** Role tool gating (§6); defaults to every tool. */
 	readonly activeToolNames?: readonly string[];
+	/** Live stream tap (web 实况 view): fired when an agent harness is created/discarded. */
+	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
+	readonly onAgentHarnessClosed?: (agentID: string) => void;
 }
 
 export class AgentRunner {
@@ -393,9 +424,19 @@ export class AgentRunner {
 
 	private async createHarness(agent: TreeAgent, sessionId: string): Promise<AgentHandle> {
 		const { deps } = this;
-		const env = new NodeExecutionEnv({ cwd: deps.worktree });
+		const host = new NodeExecutionEnv({ cwd: deps.worktree });
+		// Tool-worker layer: when a docker worker is enabled, bash executes inside
+		// the long-lived tool container (workspace mounted at /workspace) and the
+		// per-command container boundary is skipped — the worker IS the boundary.
+		const worker = await deps.workers?.forWorkdir(deps.worktree);
+		const viaWorker = worker?.kind === "docker" ? worker : undefined;
+		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "trees", agent.tree, "sessions");
-		const store = createJsonlSessionStore({ fs: env, sessionsRoot });
+		// F17: the agent's scratch directory — created idempotently here and
+		// re-ensured by the engine every turn.
+		const workDir = agentWorkDir(deps.runDir, agent.id);
+		await mkdir(workDir, { recursive: true });
+		const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: sessionId,
 			cwd: deps.worktree,
@@ -412,7 +453,7 @@ export class AgentRunner {
 		// Mixed context types across built-in and engine tools: the harness
 		// binds `toolContext` per turn; the union collapses to any here.
 		const tools: AgentHarnessTool<any, any, any>[] = [
-			createBashTool(),
+			viaWorker === undefined ? createIsolatedBashTool(deps.scope, deps.worktree, workDir) : createBashTool(),
 			createReadTool(),
 			createWriteTool(),
 			createEditTool(),
@@ -431,6 +472,7 @@ export class AgentRunner {
 					lineage: agent.lineage,
 					scope: deps.scope,
 					skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
+					workDir: viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : "/workspace",
 				});
 
 		const handle: AgentHandle = {
@@ -448,11 +490,33 @@ export class AgentRunner {
 			sessionFile: sessionsRoot,
 			submitCount: 0,
 			rejections: [],
+			toolEvidence: [],
 		};
 
 		const policy = createPolicyHook(deps.scope);
 		handle.harness.on("tool_call", (event) => policy(event));
 		handle.harness.on("tool_result", (event) => {
+			if (event.toolName !== "submit_turn_result" && event.toolName !== "load_skill") {
+				const redact = (value: string) =>
+					value
+						.replace(
+							/(authorization|token|password|passwd|secret|cookie)(["'\s:=]+)[^\s,"'}]+/gi,
+							"$1$2[REDACTED]",
+						)
+						.slice(0, 2048);
+				const output = event.content
+					.map((item) => (item.type === "text" ? item.text : "[image output]"))
+					.join("\n");
+				const details = event.details as { fullOutputPath?: unknown } | undefined;
+				handle.toolEvidence.push({
+					tool: event.toolName,
+					input: redact(JSON.stringify(event.input)).slice(0, 1024),
+					outputPreview: redact(output),
+					outputSha256: createHash("sha256").update(output).digest("hex"),
+					isError: event.isError,
+					...(typeof details?.fullOutputPath === "string" ? { fullOutputPath: details.fullOutputPath } : {}),
+				});
+			}
 			if (event.toolName !== "submit_turn_result") return undefined;
 			handle.captured = event.details;
 			handle.submitCount++;
@@ -472,6 +536,7 @@ export class AgentRunner {
 				terminate: false,
 			};
 		});
+		deps.onAgentHarness?.({ id: agent.id, tree: agent.tree, role: "tree" }, handle.harness);
 		return handle;
 	}
 
@@ -492,6 +557,7 @@ export class AgentRunner {
 		handle.validateSubmission = validateSubmission;
 		handle.submitCount = 0;
 		handle.rejections = [];
+		handle.toolEvidence = [];
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
@@ -510,6 +576,7 @@ export class AgentRunner {
 					details: handle.captured as SubmitTurnResultInput,
 					usage: message.usage,
 					rejections: handle.rejections,
+					toolEvidence: [...handle.toolEvidence],
 				};
 			}
 			if (message.stopReason === "error") {
@@ -569,16 +636,21 @@ export class AgentRunner {
 	private discardHandle(agentID: string): void {
 		const handle = this.handles.get(agentID);
 		if (!handle) return;
+		this.deps.onAgentHarnessClosed?.(agentID);
 		handle.harness.requestShutdown();
 		this.handles.delete(agentID);
 	}
 
+	/** F15: abort one agent's in-flight turn (operator shutdown); the session stays on disk. */
+	shutdown(agentID: string): void {
+		this.discardHandle(agentID);
+	}
+
 	/** §7/§14.16: abort every in-flight turn; sessions stay on disk. */
 	async shutdownAll(): Promise<void> {
-		for (const handle of this.handles.values()) {
-			handle.harness.requestShutdown();
+		for (const agentID of [...this.handles.keys()]) {
+			this.discardHandle(agentID);
 		}
-		this.handles.clear();
 		await Promise.resolve();
 	}
 }

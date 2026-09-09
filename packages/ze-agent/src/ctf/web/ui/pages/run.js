@@ -9,8 +9,9 @@ import * as consoleTab from "./tabs/consoleTab.js";
 import * as forestTab from "./tabs/forestTab.js";
 import * as graphTab from "./tabs/graphTab.js";
 import * as eventsTab from "./tabs/eventsTab.js";
+import * as liveTab from "./tabs/liveTab.js";
 
-const TABS = { console: consoleTab, forest: forestTab, graph: graphTab, events: eventsTab };
+const TABS = { console: consoleTab, live: liveTab, forest: forestTab, graph: graphTab, events: eventsTab };
 
 export async function mount(el, params) {
 	const { id, tab } = params;
@@ -25,6 +26,7 @@ export async function mount(el, params) {
 		tab: active,
 		tabs: [
 			["console", "控制台", `#/runs/${idEnc}/console`],
+			["live", "实况", `#/runs/${idEnc}/live`],
 			["forest", "森林", `#/runs/${idEnc}/forest`],
 			["graph", "图谱", `#/runs/${idEnc}/graph`],
 			["events", "事件", `#/runs/${idEnc}/events`],

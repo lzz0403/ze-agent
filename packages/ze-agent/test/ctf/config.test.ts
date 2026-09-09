@@ -69,6 +69,102 @@ describe("resolveBudgets precedence (§9: CLI > ze-agent.json > defaults)", () =
 });
 
 describe("validation", () => {
+	it("accepts explicit operating modes and rejects unknown modes", () => {
+		expect(parseZeAgentConfig(JSON.stringify({ mode: "normal" }), "test").mode).toBe("normal");
+		expect(parseZeAgentConfig(JSON.stringify({ mode: "platform" }), "test").mode).toBe("platform");
+		expect(() => parseZeAgentConfig(JSON.stringify({ mode: "hybrid" }), "test")).toThrow(ConfigError);
+	});
+
+	it("infers platform mode for legacy platform configs", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({ platform: { serverHost: "https://ctf.example", accessKey: "secret" } }),
+			"test",
+		);
+		expect(parsed.mode).toBe("platform");
+	});
+
+	it("accepts a forced exact k3-256k platform model", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({
+				platform: {
+					serverHost: "https://ctf.example",
+					accessKey: "secret",
+					pollIntervalSec: 30,
+					autoStartEnvironments: true,
+					manualReviewRemainingAttempts: 5,
+				},
+				platformModel: {
+					model: "k3-256k",
+					baseUrl: "https://gateway.example/exact",
+					baseUrlMode: "exact",
+					api: "anthropic",
+					token: "model-secret",
+				},
+			}),
+			"test",
+		);
+		expect(parsed.platform?.serverHost).toBe("https://ctf.example");
+		expect(parsed.platform?.manualReviewRemainingAttempts).toBe(5);
+		expect(parsed.platformModel?.model).toBe("k3-256k");
+	});
+
+	it("rejects an out-of-range platform review threshold", () => {
+		expect(() =>
+			parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						serverHost: "https://ctf.example",
+						accessKey: "secret",
+						manualReviewRemainingAttempts: 50,
+					},
+				}),
+				"test",
+			),
+		).toThrow(ConfigError);
+	});
+
+	it("accepts and validates the mixed platform concurrency limit", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({
+				platform: {
+					serverHost: "https://ctf.example",
+					accessKey: "secret",
+					maxConcurrentExercises: 4,
+				},
+			}),
+			"test",
+		);
+		expect(parsed.platform?.maxConcurrentExercises).toBe(4);
+		expect(() =>
+			parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						serverHost: "https://ctf.example",
+						accessKey: "secret",
+						maxConcurrentExercises: 0,
+					},
+				}),
+				"test",
+			),
+		).toThrow(ConfigError);
+	});
+
+	it("accepts user-selected platform models and base URL mode", () => {
+		expect(
+			parseZeAgentConfig(
+				JSON.stringify({
+					platformModel: {
+						model: "provider/custom-model",
+						baseUrl: "https://gateway.example",
+						baseUrlMode: "base",
+						api: "anthropic",
+						token: "secret",
+					},
+				}),
+				"test",
+			),
+		).toMatchObject({ platformModel: { model: "provider/custom-model", baseUrlMode: "base" } });
+	});
 	it("rejects invalid CLI entries with the §9 key list", () => {
 		expect(parseBudgetFlag("maxTrees=4")).toEqual({ key: "maxTrees", value: 4 });
 		expect(parseBudgetFlag("nope=1").problem).toContain("unknown budget");
@@ -138,6 +234,8 @@ describe("validation", () => {
 			JSON.stringify({
 				model: "k3",
 				baseUrl: "https://api.kimi.com/coding",
+				baseUrlMode: "exact",
+				api: "openai",
 				token: "tok-abc",
 				credentials: "C:/creds/kimi.json",
 			}),
@@ -145,21 +243,39 @@ describe("validation", () => {
 		);
 		expect(config.model).toBe("k3");
 		expect(config.baseUrl).toBe("https://api.kimi.com/coding");
+		expect(config.baseUrlMode).toBe("exact");
+		expect(config.api).toBe("openai");
 		expect(config.token).toBe("tok-abc");
 		expect(config.credentials).toBe("C:/creds/kimi.json");
+		expect(parseZeAgentConfig(JSON.stringify({ api: "anthropic" }), "t").api).toBe("anthropic");
 		expect(() => parseZeAgentConfig(JSON.stringify({ model: "" }), "t")).toThrow(ConfigError);
 		expect(() => parseZeAgentConfig(JSON.stringify({ baseUrl: "ftp://x" }), "t")).toThrow(ConfigError);
+		expect(() => parseZeAgentConfig(JSON.stringify({ api: "gemini" }), "t")).toThrow(ConfigError);
+		expect(() => parseZeAgentConfig(JSON.stringify({ baseUrlMode: "exact" }), "t")).toThrow(ConfigError);
+		expect(() => parseZeAgentConfig(JSON.stringify({ baseUrl: "https://x", baseUrlMode: "raw" }), "t")).toThrow(
+			ConfigError,
+		);
+		expect(() => parseZeAgentConfig(JSON.stringify({ api: 42 }), "t")).toThrow(ConfigError);
 		expect(() => parseZeAgentConfig(JSON.stringify({ token: 42 }), "t")).toThrow(ConfigError);
 		expect(() => parseZeAgentConfig(JSON.stringify({ credentials: "  " }), "t")).toThrow(ConfigError);
 	});
 
 	it("propagates the model API fields through resolved config", async () => {
 		await writeConfig(
-			JSON.stringify({ model: "k3-turbo", baseUrl: "https://api.example.com", token: "tok", credentials: "c.json" }),
+			JSON.stringify({
+				model: "k3-turbo",
+				baseUrl: "https://api.example.com",
+				baseUrlMode: "exact",
+				api: "openai",
+				token: "tok",
+				credentials: "c.json",
+			}),
 		);
 		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
 		expect(resolved.model).toBe("k3-turbo");
 		expect(resolved.baseUrl).toBe("https://api.example.com");
+		expect(resolved.baseUrlMode).toBe("exact");
+		expect(resolved.api).toBe("openai");
 		expect(resolved.token).toBe("tok");
 		expect(resolved.credentials).toBe("c.json");
 	});
@@ -170,7 +286,7 @@ describe("validation", () => {
 		const config = parseZeAgentConfig(text, "ze-agent.example.json");
 		expect(config.model).toBe("k3");
 		expect(config.maxConcurrentRuns).toBe(2);
-		expect(config.budgets?.maxTrees).toBe(4);
+		expect(config.budgets?.maxTrees).toBe(6);
 	});
 });
 

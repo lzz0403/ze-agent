@@ -6,6 +6,9 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
 import type { EngineEvent } from "../engine.ts";
 import type { IntakeIo } from "../intake.ts";
+import type { PlatformCampaignApi } from "../platform/campaign.ts";
+import type { PlatformSkillGenerator } from "../platform/generator.ts";
+import type { ToolWorkerManager } from "../tool-worker/manager.ts";
 import type {
 	ActiveRun,
 	ApiContext,
@@ -16,7 +19,9 @@ import type {
 	SupervisorApi,
 } from "./api.ts";
 import { handleApi } from "./api.ts";
+import type { ChatApi } from "./chat.ts";
 import { WebEventBus } from "./events.ts";
+import type { LiveHub } from "./live.ts";
 import { UI_EMBEDDED } from "./ui-embedded.ts";
 
 export interface WebServerOptions {
@@ -31,6 +36,13 @@ export interface WebServerOptions {
 	readonly settings?: SettingsApi;
 	/** User skill library reads (§13.9); absent in F6 posture. */
 	readonly skills?: SkillsApi;
+	/** Free-chat service (#/chat 对话页); absent in F6 posture. */
+	readonly chat?: ChatApi;
+	/** Tool-worker manager: GET /api/worker status + POST /api/worker/reprobe. */
+	readonly workers?: ToolWorkerManager;
+	/** Live agent stream hub: GET /api/runs/:id/live SSE (the 实况 view). */
+	readonly live?: LiveHub;
+	readonly platformSkillGenerator?: PlatformSkillGenerator;
 }
 
 export interface WebControlPlane {
@@ -45,6 +57,7 @@ export interface WebControlPlane {
 	unregisterRun(runID: string): void;
 	/** Look up a registered run's controls (the supervisor's wake path). */
 	getRun(runID: string): ActiveRun | undefined;
+	registerPlatform(platform: PlatformCampaignApi): void;
 	publishEngineEvent(runID: string, event: EngineEvent): void;
 	close(): Promise<void>;
 }
@@ -209,6 +222,144 @@ function handleSse(req: IncomingMessage, res: ServerResponse, context: ApiContex
 	res.once("close", close);
 }
 
+/**
+ * The 实况 stream: per-run token-level agent frames from the LiveHub. Unlike
+ * the engine-event SSE above, frames are JSON data-only (no event:/id:) and
+ * the hub replays its per-run ring buffer on subscribe, so a late viewer
+ * gets immediate context. Runs unknown to the hub simply stream heartbeats.
+ */
+async function handleLiveSse(
+	req: IncomingMessage,
+	res: ServerResponse,
+	context: ApiContext,
+	runID: string,
+): Promise<void> {
+	const requestUrl = new URL(req.url ?? "/", "http://localhost");
+	if (
+		context.token !== undefined &&
+		req.headers.authorization !== `Bearer ${context.token}` &&
+		requestUrl.searchParams.get("token") !== context.token
+	) {
+		res.writeHead(401, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "unauthorized" }));
+		return;
+	}
+	if (context.live === undefined) {
+		res.writeHead(404, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "live stream not available" }));
+		return;
+	}
+	// F22: cold-load the persisted stream (live.jsonl) before subscribing, so
+	// the replay covers history from before a restart/eviction.
+	await context.live.load(runID);
+	res.writeHead(200, {
+		"content-type": "text/event-stream; charset=utf-8",
+		"cache-control": "no-cache, no-transform",
+		connection: "keep-alive",
+		"x-accel-buffering": "no",
+	});
+	res.write(": connected\n\n");
+	// Last-Event-ID (EventSource auto-reconnect) wins; ?after= anchors the
+	// initial connect so the client can fetch history first, then resume the
+	// stream without a replay burst (F24).
+	const afterParam = requestUrl.searchParams.get("after");
+	const lastSeq = Number(req.headers["last-event-id"] ?? afterParam ?? 0);
+	const unsubscribe = context.live.subscribe(
+		runID,
+		(frame) => {
+			res.write(`id: ${frame.seq}\ndata: ${JSON.stringify(frame)}\n\n`);
+		},
+		Number.isFinite(lastSeq) ? lastSeq : 0,
+	);
+	const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 15_000);
+	const close = () => {
+		clearInterval(heartbeat);
+		unsubscribe();
+	};
+	req.once("close", close);
+	res.once("close", close);
+}
+
+/** The live routes' bearer-token check (same rule as the run-event SSE). */
+function liveAuthorized(req: IncomingMessage, requestUrl: URL, context: ApiContext): boolean {
+	return (
+		context.token === undefined ||
+		req.headers.authorization === `Bearer ${context.token}` ||
+		requestUrl.searchParams.get("token") === context.token
+	);
+}
+
+/** F24: 404 + undefined-narrowing shared by the two live JSON routes. */
+function liveOr404(res: ServerResponse, context: ApiContext): LiveHub | undefined {
+	if (context.live !== undefined) return context.live;
+	res.writeHead(404, { "content-type": "application/json" });
+	res.end(JSON.stringify({ error: "live stream not available" }));
+	return undefined;
+}
+
+/**
+ * F24: dsh-style paged history over the full live stream —
+ * GET /api/runs/:id/live/history?agent=<id>&beforeSeq=<n>&limit=<m>.
+ */
+async function handleLiveHistory(
+	req: IncomingMessage,
+	res: ServerResponse,
+	context: ApiContext,
+	runID: string,
+): Promise<void> {
+	const requestUrl = new URL(req.url ?? "/", "http://localhost");
+	if (!liveAuthorized(req, requestUrl, context)) {
+		res.writeHead(401, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "unauthorized" }));
+		return;
+	}
+	const live = liveOr404(res, context);
+	if (live === undefined) return;
+	const agent = requestUrl.searchParams.get("agent") ?? undefined;
+	const beforeSeqRaw = requestUrl.searchParams.get("beforeSeq");
+	const beforeSeq = beforeSeqRaw === null ? undefined : Number(beforeSeqRaw);
+	const limitRaw = requestUrl.searchParams.get("limit");
+	const limit = limitRaw === null ? undefined : Number(limitRaw);
+	if (
+		(beforeSeqRaw !== null && !Number.isInteger(beforeSeq)) ||
+		(limitRaw !== null && (!Number.isInteger(limit) || (limit as number) < 1))
+	) {
+		res.writeHead(400, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "beforeSeq/limit must be positive integers" }));
+		return;
+	}
+	const page = await live.history(runID, {
+		...(agent !== undefined ? { agent } : {}),
+		...(beforeSeq !== undefined ? { beforeSeq } : {}),
+		...(limit !== undefined ? { limit } : {}),
+	});
+	res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+	res.end(JSON.stringify(page));
+}
+
+/**
+ * F24: the 实况 roster from the full stream (incl. agents absent from the
+ * ring-buffer tail) — GET /api/runs/:id/live/agents.
+ */
+async function handleLiveAgents(
+	req: IncomingMessage,
+	res: ServerResponse,
+	context: ApiContext,
+	runID: string,
+): Promise<void> {
+	const requestUrl = new URL(req.url ?? "/", "http://localhost");
+	if (!liveAuthorized(req, requestUrl, context)) {
+		res.writeHead(401, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "unauthorized" }));
+		return;
+	}
+	const live = liveOr404(res, context);
+	if (live === undefined) return;
+	const { agents, tail } = await live.agents(runID);
+	res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+	res.end(JSON.stringify({ agents, tail }));
+}
+
 export async function startWebControlPlane(options: WebServerOptions): Promise<WebControlPlane> {
 	const host = options.host ?? "127.0.0.1";
 	if (
@@ -223,15 +374,23 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 	const pendingID = `pending-${Date.now().toString(36)}`;
 	const intake = new BrowserIntake(pendingID, events);
 	const activeRuns = new Map<string, ActiveRun>();
+	let platform: PlatformCampaignApi | undefined;
 	const context: ApiContext = {
 		worktree: options.worktree,
 		events,
 		...(options.token !== undefined ? { token: options.token } : {}),
 		intake,
 		getRun: (runID: string) => activeRuns.get(runID),
+		getPlatform: () => platform,
 		...(options.supervisor !== undefined ? { supervisor: options.supervisor } : {}),
 		...(options.settings !== undefined ? { settings: options.settings } : {}),
 		...(options.skills !== undefined ? { skills: options.skills } : {}),
+		...(options.chat !== undefined ? { chat: options.chat } : {}),
+		...(options.workers !== undefined ? { workers: options.workers } : {}),
+		...(options.live !== undefined ? { live: options.live } : {}),
+		...(options.platformSkillGenerator !== undefined
+			? { platformSkillGenerator: options.platformSkillGenerator }
+			: {}),
 	};
 	const server = createServer(async (req, res) => {
 		try {
@@ -240,6 +399,22 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 			const eventMatch = /^\/api\/runs\/([^/]+)\/events$/.exec(url.pathname);
 			if (req.method === "GET" && eventMatch !== null) {
 				handleSse(req, res, context, decodeURIComponent(eventMatch[1]));
+				return;
+			}
+			const liveMatch = /^\/api\/runs\/([^/]+)\/live$/.exec(url.pathname);
+			if (req.method === "GET" && liveMatch !== null) {
+				await handleLiveSse(req, res, context, decodeURIComponent(liveMatch[1]));
+				return;
+			}
+			// F24: dsh-style paged live history + roster (the 实况 tab).
+			const liveHistoryMatch = /^\/api\/runs\/([^/]+)\/live\/history$/.exec(url.pathname);
+			if (req.method === "GET" && liveHistoryMatch !== null) {
+				await handleLiveHistory(req, res, context, decodeURIComponent(liveHistoryMatch[1]));
+				return;
+			}
+			const liveAgentsMatch = /^\/api\/runs\/([^/]+)\/live\/agents$/.exec(url.pathname);
+			if (req.method === "GET" && liveAgentsMatch !== null) {
+				await handleLiveAgents(req, res, context, decodeURIComponent(liveAgentsMatch[1]));
 				return;
 			}
 			const response = await handleApi(await requestFrom(req, origin), context);
@@ -266,6 +441,9 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 		url: `http://${host.includes(":") ? `[${host}]` : host}:${port}`,
 		events,
 		intake,
+		registerPlatform(value: PlatformCampaignApi): void {
+			platform = value;
+		},
 		registerRun(run: ActiveRun): void {
 			activeRuns.set(run.run.runID, run);
 			events.publish({ type: "run", message: `run ${run.run.runID} attached`, runID: run.run.runID });

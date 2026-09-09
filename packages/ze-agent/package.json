@@ -26,7 +26,7 @@
 	],
 	"scripts": {
 		"clean": "shx rm -rf dist",
-		"build": "node scripts/build-web.mjs && tsgo -p tsconfig.build.json && shx chmod +x dist/cli.js",
+		"build": "node scripts/build-web.mjs && node scripts/build-skills.mjs && tsgo -p tsconfig.build.json && shx chmod +x dist/cli.js",
 		"build:binary": "npm --prefix ../ai run build:offline && npm --prefix ../agent run build && npm run build && bun build --compile ./dist/cli.js --outfile dist/ze-agent",
 		"test": "vitest --run test/ctf",
 		"prepublishOnly": "npm run clean && npm run build"

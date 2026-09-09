@@ -10,6 +10,7 @@
  */
 
 import { ideaPayloadOf } from "./merge.ts";
+import { synthesisEvidence } from "./synthesis.ts";
 import {
 	type BlackboardRecord,
 	DEFAULT_PROJECTION_CAPS,
@@ -22,7 +23,12 @@ import {
 const byNewestFirst = (a: BlackboardRecord, b: BlackboardRecord): number => b.ts - a.ts;
 
 /** §4.3 projection for one agent. Throws when the agent is not in the tree. */
-export function projectionFor(tree: Tree, agentID: string, caps: ProjectionCaps = DEFAULT_PROJECTION_CAPS): Projection {
+export function projectionFor(
+	tree: Tree,
+	agentID: string,
+	caps: ProjectionCaps = DEFAULT_PROJECTION_CAPS,
+	forest?: Forest,
+): Projection {
 	const agent = tree.agents[agentID];
 	if (!agent) throw new Error(`projectionFor: agent "${agentID}" is not in tree "${tree.root}"`);
 
@@ -41,6 +47,7 @@ export function projectionFor(tree: Tree, agentID: string, caps: ProjectionCaps 
 	const deadIdeas: BlackboardRecord[] = [];
 	// (4) refill turns: the exhaustion reports of the agent's children.
 	const childExhaustions: BlackboardRecord[] = [];
+	const toolEvidence: BlackboardRecord[] = [];
 	const childSet = new Set(agent.children);
 
 	for (const record of Object.values(tree.records)) {
@@ -59,6 +66,9 @@ export function projectionFor(tree: Tree, agentID: string, caps: ProjectionCaps 
 			case "exhaustion":
 				if (childSet.has(record.author)) childExhaustions.push(record);
 				break;
+			case "tool-evidence":
+				toolEvidence.push(record);
+				break;
 			default:
 				break;
 		}
@@ -68,6 +78,7 @@ export function projectionFor(tree: Tree, agentID: string, caps: ProjectionCaps 
 	claims.sort(byNewestFirst);
 	deadIdeas.sort(byNewestFirst);
 	childExhaustions.sort((a, b) => a.ts - b.ts);
+	toolEvidence.sort(byNewestFirst);
 
 	return {
 		lineage,
@@ -75,6 +86,13 @@ export function projectionFor(tree: Tree, agentID: string, caps: ProjectionCaps 
 		claims: claims.slice(0, caps.claims),
 		deadIdeas: deadIdeas.slice(0, caps.deadIdeas),
 		childExhaustions,
+		sharedFacts: [...(forest?.sharedFacts ?? [])].sort((a, b) => b.ts - a.ts).slice(0, caps.sharedFacts),
+		synthesisEvidence: synthesisEvidence(tree, agentID).slice(-caps.synthesisEvidence),
+		directions: [...(forest?.directions ?? [])]
+			.filter((direction) => direction.tree === undefined || direction.tree === tree.root)
+			.sort((a, b) => b.at - a.at)
+			.slice(0, caps.directions),
+		toolEvidence: toolEvidence.slice(0, caps.toolEvidence),
 	};
 }
 

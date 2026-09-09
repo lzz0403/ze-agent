@@ -6,7 +6,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { generateRunID, type IntakeIo, type IntakeOptions, parseScopeFile, runIntake } from "../../src/ctf/intake.ts";
+import {
+	deriveTargetFromDescription,
+	generateRunID,
+	type IntakeIo,
+	type IntakeOptions,
+	parseScopeFile,
+	runIntake,
+} from "../../src/ctf/intake.ts";
 
 let worktree: string;
 let skillsDir: string;
@@ -43,6 +50,8 @@ function scriptedIo(answers: string[]): IntakeIo & { output: string } {
 function baseOptions(overrides: Partial<IntakeOptions> = {}): IntakeOptions {
 	return {
 		worktree,
+		category: "web",
+		description: "Test the authorized challenge",
 		skillsDir,
 		includeUserConfig: false,
 		now: () => new Date(2026, 7, 2, 10, 12, 12),
@@ -58,13 +67,19 @@ describe("runIntake state machine (§16/F2)", () => {
 
 		expect(result.outcome).toBe("run");
 		expect(result.run!.runID).toBe("run-20260802-101212-abcd");
-		expect(result.scope).toEqual({ target: "https://target.htb", allowed: [], constraints: [] });
+		expect(result.scope).toEqual({
+			category: "web",
+			description: "Test the authorized challenge",
+			target: "https://target.htb",
+			allowed: [],
+			constraints: [],
+		});
 
 		// exit criterion: confirming a scope creates the zero-tree forest on disk
 		const forestPath = join(worktree, ".ctf", "run-20260802-101212-abcd", "forest.json");
 		const forest = JSON.parse(await readFile(forestPath, "utf8"));
 		expect(forest).toMatchObject({ runID: "run-20260802-101212-abcd", trees: [] });
-		expect(forest.budgets.maxTrees).toBe(4);
+		expect(forest.budgets.maxTrees).toBe(6);
 	});
 
 	it("CLI budget flags land in the run's forest.json", async () => {
@@ -75,13 +90,45 @@ describe("runIntake state machine (§16/F2)", () => {
 		expect(forest.budgets.maxTrees).toBe(2);
 	});
 
+	it("--flag-template lands on the confirmed scope and the confirm render (§6.1)", async () => {
+		const io = scriptedIo(["", "", "yes"]);
+		const result = await runIntake(
+			io,
+			baseOptions({ target: "https://target.htb", flagTemplate: "flag\\{[0-9a-f]{32}\\}" }),
+		);
+		expect(result.scope?.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+		expect(io.output).toContain("flag format: flag\\{[0-9a-f]{32}\\}");
+
+		// the scope file is the fallback when the CLI flag is absent
+		const scopeFile = join(worktree, "templated-scope.json");
+		await writeFile(scopeFile, JSON.stringify({ flagTemplate: "HTB\\{.+\\}" }), "utf8");
+		const io2 = scriptedIo(["", "", "yes"]);
+		const result2 = await runIntake(
+			io2,
+			baseOptions({ target: "https://target.htb", scopeFile, random: () => "ef01" }),
+		);
+		expect(result2.scope?.flagTemplate).toBe("HTB\\{.+\\}");
+	});
+
 	it("confirm(no) loops back to collect; a re-entered scope runs", async () => {
-		const io = scriptedIo(["", "", "no", "https://other.htb", "extra.htb, 10.10.10.0/24", "no ddos", "yes"]);
+		const io = scriptedIo([
+			"",
+			"",
+			"no",
+			"web",
+			"Re-entered challenge description",
+			"https://other.htb",
+			"extra.htb, 10.10.10.0/24",
+			"no ddos",
+			"yes",
+		]);
 		const result = await runIntake(io, baseOptions({ target: "https://target.htb" }));
 
 		expect(io.output).toContain("back to collect");
 		expect(result.outcome).toBe("run");
 		expect(result.scope).toEqual({
+			category: "web",
+			description: "Re-entered challenge description",
 			target: "https://other.htb",
 			allowed: ["extra.htb", "10.10.10.0/24"],
 			constraints: ["no ddos"],
@@ -105,11 +152,29 @@ describe("runIntake state machine (§16/F2)", () => {
 		expect(result.reason).toContain("target");
 	});
 
-	it("an empty target answer is re-asked until non-empty", async () => {
-		const io = scriptedIo(["", "  ", "https://target.htb", "", "", "yes"]);
+	it("an empty target leaves the scope description-driven (no network gate)", async () => {
+		const io = scriptedIo(["", "", "yes"]);
 		const result = await runIntake(io, baseOptions());
 		expect(result.outcome).toBe("run");
-		expect(result.scope!.target).toBe("https://target.htb");
+		expect(result.scope!.target).toBeUndefined();
+		expect(result.scope!.category).toBe("web");
+		expect(io.output).toContain("unrestricted");
+	});
+
+	it("treats a blank CLI description as missing and trims supplied values", async () => {
+		const io = scriptedIo(["Analyze the local binary", "", "", "yes"]);
+		const result = await runIntake(io, baseOptions({ description: "   ", target: "  " }));
+		expect(result.scope).toMatchObject({ description: "Analyze the local binary" });
+		expect(result.scope).not.toHaveProperty("target");
+	});
+
+	it("does not authorize scope-file hosts when the target is empty", async () => {
+		const scopeFile = join(worktree, "local-scope.json");
+		await writeFile(scopeFile, JSON.stringify({ scope: ["example.com"] }), "utf8");
+		const io = scriptedIo(["", "", "yes"]);
+		const result = await runIntake(io, baseOptions({ scopeFile }));
+		expect(result.scope!.allowed).toEqual([]);
+		expect(io.output).toContain("network access remains disabled");
 	});
 
 	it("--scope-file pre-seeds target, scope entries and constraints (no re-ask when given)", async () => {
@@ -129,6 +194,8 @@ describe("runIntake state machine (§16/F2)", () => {
 
 		expect(result.outcome).toBe("run");
 		expect(result.scope).toEqual({
+			category: "web",
+			description: "Test the authorized challenge",
 			target: "https://file.htb",
 			allowed: ["file.htb", "10.0.0.0/8"],
 			constraints: ["no brute force on /login"],
@@ -178,7 +245,10 @@ describe("runIntake state machine (§16/F2)", () => {
 		const io = scriptedIo(["", "", "yes"]);
 		const result = await runIntake(io, baseOptions({ target: "https://target.htb" }));
 		expect(result.outcome).toBe("run");
-		expect(result.skills!.map((s) => s.name)).toEqual(["web-sqli"]);
+		const names = result.skills!.map((s) => s.name);
+		expect(names).toContain("web-sqli");
+		// the bundled base library is always present (§13.7)
+		expect(names).toContain("ctf-web");
 		expect(io.output).toContain("skill warning");
 		expect(io.output).toContain("description is required");
 	});
@@ -198,6 +268,57 @@ describe("scope file parser", () => {
 		expect(parsed.scope).toBeUndefined();
 		expect(parsed.problems).toHaveLength(2);
 	});
+
+	it("accepts a compiling flagTemplate and rejects a broken one (§6.1)", () => {
+		const ok = parseScopeFile(JSON.stringify({ flagTemplate: "flag\\{[0-9a-f]{32}\\}" }), "f");
+		expect(ok.problems).toEqual([]);
+		expect(ok.scope?.flagTemplate).toBe("flag\\{[0-9a-f]{32}\\}");
+
+		const bad = parseScopeFile(JSON.stringify({ flagTemplate: "(" }), "f");
+		expect(bad.scope).toBeUndefined();
+		expect(bad.problems[0]).toContain('"flagTemplate" does not compile as a regex');
+
+		const empty = parseScopeFile(JSON.stringify({ flagTemplate: "  " }), "f");
+		expect(empty.scope).toBeUndefined();
+		expect(empty.problems[0]).toContain('"flagTemplate" must be a non-empty regex string');
+	});
+
+	it("accepts the pentest category and a 0-32 integer flagCount (F13/F25: 0 = auto)", () => {
+		const ok = parseScopeFile(JSON.stringify({ category: "pentest", flagCount: 3 }), "f");
+		expect(ok.problems).toEqual([]);
+		expect(ok.scope?.category).toBe("pentest");
+		expect(ok.scope?.flagCount).toBe(3);
+
+		const auto = parseScopeFile(JSON.stringify({ flagCount: 0 }), "f");
+		expect(auto.problems).toEqual([]);
+		expect(auto.scope?.flagCount).toBe(0);
+
+		for (const bad of [-1, 33, 1.5, "3", true]) {
+			const parsed = parseScopeFile(JSON.stringify({ flagCount: bad }), "f");
+			expect(parsed.scope).toBeUndefined();
+			expect(parsed.problems[0]).toContain('"flagCount" must be an integer between 0 and 32');
+		}
+	});
+
+	it("CLI --flag-count beats the scope file; the confirmed scope carries it (F13)", async () => {
+		const scopeFile = join(worktree, "scope.json");
+		await writeFile(
+			scopeFile,
+			JSON.stringify({ description: "from file", target: "https://t.htb", flagCount: 4 }),
+			"utf8",
+		);
+
+		const io = scriptedIo(["", "", "yes"]);
+		const result = await runIntake(io, baseOptions({ scopeFile, flagCount: 2 }));
+		expect(result.outcome).toBe("run");
+		expect(result.scope?.flagCount).toBe(2);
+
+		const io2 = scriptedIo(["", "", "yes"]);
+		const result2 = await runIntake(io2, baseOptions({ scopeFile, random: () => "ef01" }));
+		expect(result2.scope?.flagCount).toBe(4);
+		// the confirm summary shows the slot count
+		expect(io2.output).toContain("flag slots:  4");
+	});
 });
 
 describe("generateRunID", () => {
@@ -205,5 +326,30 @@ describe("generateRunID", () => {
 		const id = generateRunID(new Date(2026, 0, 2, 3, 4, 5), () => "zz99");
 		expect(id).toBe("run-20260102-030405-zz99");
 		expect(id).toMatch(/^[a-z0-9-]+$/);
+	});
+});
+
+describe("deriveTargetFromDescription (F21)", () => {
+	it("takes the first absolute URL, stripped of trailing punctuation", () => {
+		expect(deriveTargetFromDescription("Attack http://challenge.imxbt.cn:31482/ and win.")).toBe(
+			"http://challenge.imxbt.cn:31482/",
+		);
+		expect(deriveTargetFromDescription("目标是 https://ctf.example.com:8443/login。")).toBe(
+			"https://ctf.example.com:8443/login",
+		);
+	});
+
+	it("falls back to the first host:port or IPv4:port pair", () => {
+		expect(deriveTargetFromDescription("service at ctf.lab:31337, binary attached")).toBe("ctf.lab:31337");
+		expect(deriveTargetFromDescription("nc 10.10.11.42:1337 to start")).toBe("10.10.11.42:1337");
+	});
+
+	it("returns undefined when the description names no target", () => {
+		expect(deriveTargetFromDescription("Reverse the attached ./chall binary")).toBeUndefined();
+		expect(deriveTargetFromDescription("")).toBeUndefined();
+	});
+
+	it("ignores a bare scheme with no host", () => {
+		expect(deriveTargetFromDescription("see http://。 then host ctf.lab:9000")).toBe("ctf.lab:9000");
 	});
 });

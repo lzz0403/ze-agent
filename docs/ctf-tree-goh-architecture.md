@@ -1,7 +1,11 @@
 # CTF Recursive Tree-GoT Architecture (Pi Edition)
 
-> Status: implemented (v1) — P0–F7 complete. Phase status markers live in
-> §16 and §19; live-smoke outcomes are recorded with F5/F6/F7 there.
+> Status: pentest architecture upgrade implemented — structured fact sharing,
+> asset graph + execution forest, evidence-scored synthesis, deterministic
+> campaign control, live steering, hard-wall escalation, tool evidence,
+> separated flag states, category protocols, expanded skills, campaign state,
+> Credential/Session entities, and a fail-closed pentest container boundary.
+> F11 Slice A observability remains a separate UI/runtime telemetry track.
 >
 > Base: a fork of **pi** (`pi-main`), rebuilt into a **dedicated CTF agent** —
 > the binary boots straight into the CTF engine. It is not a pi feature,
@@ -148,6 +152,19 @@ chain's intermediate conclusions as its own premises, and it must not propose
 an idea whose fingerprint already exists on its tree's blackboard — alive or
 dead.
 
+### 2.9 Structured cross-tree facts and the asset graph
+
+Pentest collaboration uses a dual model. The recursive trees remain the
+execution model and keep observations, claims, plans, and free-form reasoning
+isolated per tree. A tree may explicitly publish only an evidence-backed
+structured `fact` record (`asset`, `service`, `finding`, `access`, or `route`)
+with references to observation/claim records already on that tree. The
+orchestrator validates and deduplicates those records into
+`Forest.sharedFacts`; later tree projections and the Main digest receive a
+bounded view of that registry. The asset attack graph is a pure projection of
+the registry, while the forest remains the execution-lineage graph. This gives
+horizontal collaboration without cross-tree thought leakage.
+
 ## 3. Roles
 
 ### 3.1 Main agent (strategic layer)
@@ -241,7 +258,8 @@ type RecordKind =
   | "idea" // proposed next step: title, prompt, fingerprint, status
   | "exhaustion" // agent -> parent: blockedAt, progress, missing, tried
   | "flag" // candidate flag with remote proof fields
-  | "direction" // user steering text broadcast to trees (F8, §14.27)
+  | "tool-evidence" // orchestrator-captured tool input/output digest
+  | "fact" // evidence-backed structured fact promoted across trees
   | "note" // free-form, low-priority
 
 type BlackboardRecord = {
@@ -327,26 +345,29 @@ and addressed to its parent. A valid exhaustion report doubles as a "no new
 idea" refill answer: if all child ideas of the reporter's own idea are dead,
 the orchestrator flips the reporter's idea immediately (5.2 step 3).
 
-### 5.2 Idea invalidation with the refill question
+### 5.2 Idea invalidation with evidence-scored synthesis
 
 When every child idea spawned from idea I (owned by agent X) has status
 `dead`:
 
-1. If X has been asked the refill question for I fewer than
-   `maxRefillsPerIdea` times (default 2), the orchestrator wakes X with the
-   explicit question: "All follow-up ideas of your step are dead. Reading
-   your children's exhaustion reports — especially their `missing` fields —
-   do you have a genuinely new next-step idea that is not on the blackboard?"
-2. If X produces an idea, it is merged and a new child is spawned — I lives
-   on; the AND is always evaluated over the current child set.
-3. If X confirms it has none (with the four-field exhaustion payload), or
-   the refill cap is already reached, the orchestrator flips I's `status` to
+1. A pure `synthesisViable(tree, ideaID)` pre-filter checks whether X's
+	 descendant subtree contains usable observation, exhaustion, or adjudicated
+	 claim evidence. A zero-evidence barrier skips the model turn.
+2. While X has used fewer than `maxRefillsPerIdea` synthesis attempts
+	 (default 2), the orchestrator wakes X with a bounded descendant-evidence
+	 projection. X may return at most one executable, forward-only idea whose
+	 `evidence` field cites records in that descendant subtree.
+3. If X produces a valid cited idea, it is merged and one child is spawned —
+	 I lives on; the AND is always evaluated over the current child set.
+4. If X confirms it has none (with the four-field exhaustion payload), the
+	 subtree has no usable evidence, or
+	 the refill cap is already reached, the orchestrator flips I's `status` to
    `dead` and fills `death` with the reason and references to the child idea
    records and exhaustion reports.
 
-(A structured **synthesis** variant of this turn — scoring and merging
-child outcomes into one aggregated continuation instead of an open question
-— is deferred as v2 candidate §20.1. v1 keeps the open refill question.)
+The topology remains a single-parent execution tree. Aggregation is an
+evidence-citing operation, not a DAG edge, and cross-tree inputs remain limited
+to structured global facts.
 
 ### 5.3 Upward reporting
 
@@ -397,13 +418,34 @@ this command outside the normal prompt path, §14.19):
   stated in its output.
 - Flag acceptance uses the `verifiedRemoteFlag` standard, reimplemented as a
   pure function in the tree module (§13.2):
-  `remoteExploit.status = "verified"`, a non-placeholder candidate flag, the
+  `remoteExploit.status = "candidate"`, a non-placeholder candidate flag, the
   remote target, the executed command, and a `remote` observation containing
   the same flag, with top-level and nested flags in agreement.
-- A verified flag record on any tree's blackboard ends the search phase for
-  the whole forest: the orchestrator halts remaining trees (their harness
-  sessions are aborted but preserved on disk for the report) and the main
-  agent runs the terminal phase.
+- When the scope carries a flag template (`--flag-template`, scope file, or
+  the launch wizard), the candidate must additionally full-match that regex
+  anchored (`^(?:template)$`); non-matching candidates fail the gate, and a
+  template that does not compile counts as a mismatch (§6.1).
+- The deterministic gate is only stage one (§14.9, F12): a gate-passed flag
+  record joins the operator queue and the search CONTINUES; only the human
+  operator's confirmation sets the flag, halts the remaining trees (their
+  harness sessions are aborted but preserved on disk for the report), and
+  starts the terminal phase. A rejection voids the candidate and wakes its
+  author with the reason.
+- Multi-flag challenges (F13/F14): when the scope carries `flagCount` > 1
+  (`--flag-count`, scope file, or the launch wizard; 1–32, default 1), the
+  run collects the slots `flag1..flagN` PER TREE instead of a single flag
+  (F14: slot uniqueness is `(tree, slot)` — every tree fills its own
+  `flag1..flagN`). A solutionProof names its target slot in its optional
+  `slot` field and may carry soft context (`target`/`port`/`service`/`vuln`)
+  that feeds the claimed-attack-surface views; the operator's confirmation
+  (`flag accept <recordID> [slot]`) fills exactly one slot in the
+  candidate's tree and the search CONTINUES — only every tree's slots
+  confirmed (and the operator queue drained) halts the forest and starts
+  the terminal phase. Confirmed slots persist as `Forest.flagSlots` in
+  `forest.json`. A gate-passed candidate also wakes its author
+  automatically (F14 continuation): the flag is a milestone, not the end —
+  the agent pushes deeper (privilege escalation, root flags, lateral
+  recon) while the operator decides.
 - Local placeholder flags stay in local-lab records and never qualify.
 
 ## 7. Supervision: Patrol and Wake
@@ -443,8 +485,12 @@ this command outside the normal prompt path, §14.19):
 
 Run as fresh, dedicated `AgentHarness` sessions with restricted tool sets:
 
-- **verify**: re-check the flag record against the proof standard; reject
-  local-only or placeholder results with a concrete reason. Read-only tools.
+- **verify**: independently reproduce the candidate's proof — re-run the flag
+  record's proof command (read + bash, the same §13.6 scope gate as every
+  tree agent) and accept only when the fresh output contains the candidate
+  verbatim; missing artifacts, unrunnable commands, or flag-less output are
+  `unresolved` with the gap named, and record-shape self-consistency alone
+  never accepts (F12).
 - **writeup**: reproducible steps along the winning lineage; per-tree digests
   including dead ideas and their death reasons; explicit verdict —
   remote-verified, local-only, or unresolved; references to blackboards,
@@ -463,17 +509,21 @@ is called done.
 
 | Budget                | Default | Meaning                                          |
 | --------------------- | ------- | ------------------------------------------------ |
-| `maxTrees`            | 4       | seed trees (plus later plantings count too)      |
+| `maxTrees`            | 6       | seed trees (plus later plantings count too)      |
 | `maxDepth`            | 5       | max lineage length in a tree                     |
 | `maxNodesPerTree`     | 16      | agents per tree                                  |
 | `maxTotalNodes`       | 48      | agents across the forest                         |
 | `maxIdeasPerTurn`     | 3       | decomposition fan-out per agent turn             |
 | `maxRefillsPerIdea`   | 2       | refill questions per idea before forced death    |
-| `maxConcurrentAgents` | 3       | agent turns running at once across the forest    |
+| `maxConcurrentAgents` | 6       | agent turns running at once across the forest    |
 | `agentTurnTimeoutSec` | 600     | per-turn timeout; a timeout is execution failure |
 | `maxAgentRespawns`    | 2       | same-session salvage continuations                |
 | `maxConsecutiveAgentFailures` | 3 | failed turns before the wake circuit opens     |
 | `patrolIntervalSec`   | 120     | main agent patrol cadence                        |
+| `mainReconTimeoutSec` | 180     | F11 Main Scout wall-time budget                  |
+| `mainReconMaxToolCalls` | 12    | F11 Main Scout tool-call budget                  |
+| `mainReconCommandTimeoutSec` | 90 | F11 per-command Scout cap                      |
+| `mainRouteTimeoutSec` | 60      | F11 submit-only Router timeout                   |
 
 Enforcement is **admission control at spawn time**: the orchestrator refuses
 child spawns that would exceed depth, per-tree, or total budgets; refused
@@ -517,6 +567,15 @@ type Forest = {
   readonly trees: Record<string, Tree>
   readonly budgets: Budgets
   readonly flag?: string
+  readonly flagSlots?: FlagSlot[] // F13/F14: { slot, flag, tree, recordId, target?/port?/service?/vuln?, at } per confirmed slot — F14: uniqueness is (tree, slot)
+  readonly leftoverSeeds?: SeedProposal[]
+  readonly sharedFacts?: SharedFact[]
+  readonly directions?: OperatorDirection[]
+  readonly hardWalls?: HardWallState[]
+  readonly flagVerifications?: FlagVerification[]
+  readonly credentials?: CredentialEntity[]
+  readonly sessions?: SessionEntity[]
+  readonly campaign?: CampaignState
 }
 ```
 
@@ -715,12 +774,21 @@ block it); death is final — never argue for or attempt revival.
 ```text
 <worktree>/.ctf/<runID>/
   forest.json
+  activity.jsonl                              # F11 durable run activity journal
+  main/status.json                            # F11 latest main-agent runtime state
+  main/sessions/**/*.jsonl                    # main AgentHarness session
   trees/<rootAgentID>/blackboard.json
   trees/<rootAgentID>/agents/<agentID>.json
-  trees/<rootAgentID>/sessions/<agentID>.jsonl   # AgentHarness session stores
+  trees/<rootAgentID>/sessions/**/*.jsonl     # tree AgentHarness sessions
   writeup.md
   exploit/  mirror/  source/  local-lab/
 ```
+
+The JSONL store chooses the encoded-cwd and timestamp portions of session
+paths; callers must discover session files recursively and must not assume a
+literal `<agentID>.jsonl` filename. `activity.jsonl` and `main/status.json`
+are added by F11 (§13.10). They are orchestrator-owned projections, never
+agent-writable files.
 
 ### 13.5 Prompt Architecture
 
@@ -851,15 +919,34 @@ attack image.
 
 ### 13.7 Skill System
 
-**Principle: skills are the user's own tradecraft library.** `ze-agent`
-ships the loading mechanism and format documentation — **never
-pre-written skill content**. All skill knowledge is user-authored.
+**Principle: a two-layer tradecraft library.** `ze-agent` ships a bundled
+base of skills embedded into its build artifacts, and the user layers
+their own tradecraft on top at `~/.ze-agent/skills/`. A same-named user
+skill overrides the bundled one.
 
 - **Separation of layers**: prompts = behavior rules; the blackboard =
   case facts; skills = reusable tradecraft.
-- **Locations**: `~/.ze-agent/skills/` is the primary, user-authored
-  library. The package ships only `skills/README.md` — the format guide
-  plus one commented template `SKILL.md` — and no generated playbooks.
+- **Locations**: `~/.ze-agent/skills/` is the user-authored increment.
+  `packages/ze-agent/skills-bundled/` is the bundled base (currently
+  `ctf-web` + `re-unicorn-emulation`). The package also ships
+  `skills/README.md` — the format guide plus one commented template
+  `SKILL.md` — for writing your own.
+- **Embedding**: `bun compile` binaries cannot read loose files
+  (`import.meta.url` points into the binary's virtual filesystem), so
+  `scripts/build-skills.mjs` compiles every file under `skills-bundled/`
+  into the generated, committed `src/ctf/skills-embedded.ts`
+  (`EMBEDDED_SKILLS: Record<relativePath, content>`) on every
+  `npm run build`. The compiled binary and the Docker image are therefore
+  self-contained — no skill volume mounts needed.
+- **Runtime materialization**: `load_skill` and relative skill attachments
+  need real on-disk paths, so `discoverSkills` first materializes the
+  embedded base to the cache directory `~/.ze-agent/skills-bundled/`
+  (`syncBundledSkills`, a full overwrite — a cache, not user data; stale
+  files from older versions cannot linger).
+- **Merge**: pi's `loadSourcedSkills` does not dedupe across sources, so
+  `discoverSkills` loads bundled first and user second and resolves
+  same-named skills by name — the user wins. Diagnostics from both tiers
+  are passed through with their source tag.
 - **Format** (pi-native): one directory per skill containing `SKILL.md`;
   frontmatter `name` (must match the directory), `description`, optional
   `disable-model-invocation`; the body carries the checklist, tool-command
@@ -879,10 +966,13 @@ pre-written skill content**. All skill knowledge is user-authored.
 
 An embedded HTTP + SSE server **inside the `ze-agent` process** — not a
 separate control-plane process (there is one local engine; a split control
-plane only buys file-watching latency and an IPC problem). Every byte it
-serves already exists — the forest manifest, per-tree blackboards,
-per-agent JSONL sessions, and the §14.22 event bus — so the web layer is a
-pure projection and adds no new state.
+plane only buys file-watching latency and an IPC problem). In the F6
+baseline every byte it serves already exists — the forest manifest,
+per-tree blackboards, per-agent JSONL sessions, and the §14.22 event bus —
+so the web layer is a pure projection. F11 deliberately adds one
+orchestrator-owned durable projection, `activity.jsonl`, because an
+in-memory-only event bus cannot explain a long-running or restarted agent
+(§13.10).
 
 - **Observation**: forest overview (per-tree alive/dead, running agents,
   record counts, budget gauges); tree detail (the agent/idea tree graph —
@@ -995,6 +1085,252 @@ posture (`--target`, `--web`) keeps working unchanged.
   F6's single `activeRun` becomes a per-run registry; controls address
   their run by `:id` exactly as before.
 
+### 13.10 Agent Observability and Main-Agent Phases (F11)
+
+F11 fixes two related live-run failures. First, the Main Agent already has a
+durable session under `main/sessions/`, but the API and all three structural
+views model only tree agents. The operator therefore sees an empty forest
+while Main is actually waiting on a model or running tools. Second, seed
+generation gives Main the full tool set and the shared 600-second turn
+timeout. A capable Main can spend the whole turn solving the challenge
+serially before it calls `submit_seeds`, leaving no useful work for the
+tree. The solution is to make runtime activity a first-class data source and
+to split seed generation into a bounded Scout followed by a tool-restricted
+Router. Tree agents keep their existing long-running tools and turn budget.
+
+#### 13.10.1 Activity data contract
+
+`src/ctf/activity.ts` owns one normalized record used by Main, tree agents,
+the SSE feed, persisted history, and the UI. The record describes observable
+runtime state; it is not a blackboard record and has no effect on evidence,
+death, scheduling, or flag verification.
+
+```ts
+type AgentPhase = "scout" | "route" | "patrol" | "task"
+
+type AgentRuntimeState =
+  | "queued"
+  | "waiting_model"
+  | "thinking"
+  | "running_tool"
+  | "submitting"
+  | "retrying"
+  | "idle"
+  | "done"
+  | "timeout"
+
+interface AgentActivity {
+  readonly seq: number                 // monotonic within one run
+  readonly ts: number
+  readonly runID: string
+  readonly agentID: "main" | string
+  readonly root?: string               // present for a tree agent
+  readonly role: "main" | "tree"
+  readonly phase: AgentPhase
+  readonly state: AgentRuntimeState
+  readonly summary: string
+  readonly tool?: {
+    readonly name: string
+    readonly callId: string
+    readonly preview?: string
+    readonly startedAt?: number
+    readonly elapsedMs?: number
+    readonly exitCode?: number
+    readonly isError?: boolean
+  }
+  readonly attempt?: number
+  readonly deadlineAt?: number
+}
+
+interface WebEvent {
+  readonly id: number                  // existing process-local SSE id
+  readonly ts: number
+  readonly type: string
+  readonly message: string
+  readonly runID?: string
+  readonly activity?: AgentActivity    // optional: old producers stay valid
+}
+```
+
+`type` and `message` remain mandatory, so old console events, tests, and UI
+renderers remain source- and wire-compatible. New activity events use
+`type: "agent_activity"`; the human-readable `message` is a fallback for
+old clients. `seq`, unlike the process-local SSE `id`, survives a supervisor
+restart and is the cursor used by the history endpoint.
+
+An `AgentActivityStore` serializes appends per run and writes each accepted
+record as one line to `<run>/activity.jsonl`. On open it reads the last valid
+sequence, skips malformed/truncated tail lines with a diagnostic, and
+continues at `seq + 1`. It also maintains an in-memory latest-record map by
+agent. Every Main transition atomically rewrites `<run>/main/status.json` so
+the graph has a cheap Main snapshot even before `forest.json` contains a
+tree. For an inactive historical run, a nonterminal last record means
+"last observed state", not proof that the agent is still executing; the API
+marks the run inactive and the UI labels the timestamp instead of showing a
+live pulse.
+
+Activity append is best-effort with respect to solving: a journal write
+failure publishes one ordinary error event and disables further persistence
+for that run, but it must not abort an agent turn. In-memory publication
+continues. `activity.jsonl` is diagnostic state, not the source of truth for
+the forest.
+
+#### 13.10.2 Harness-to-activity projection
+
+Both `MainAgent` and `AgentRunner` receive the same injected
+`AgentActivitySink`. After constructing a harness, they use the existing
+`AgentHarness.subscribe()` lifecycle stream; existing `tool_call` and
+`tool_result` policy hooks remain unchanged. The adapter maps only events it
+actually observes:
+
+```text
+turn dispatched                         queued
+before_provider_request                 waiting_model
+assistant message starts/updates        thinking
+tool_execution_start                    running_tool
+tool_execution_update / heartbeat       running_tool (elapsed updated)
+submit_seeds / submit_turn_result call  submitting
+retry scheduled / salvage prompt        retrying
+turn settles without more work          idle
+agent/run termination                   done
+deadline abort                          timeout
+```
+
+Streaming message updates are coalesced (at most one activity update per
+second per agent) and tool-output previews are not appended on every chunk.
+While a tool is running, a timer emits a heartbeat every 5 seconds with the
+same `callId`, `startedAt`, and updated `elapsedMs`, even if the tool prints
+nothing and no blackboard record changes. The timer is cleared in
+`tool_execution_end`, abort, timeout, and `finally`. This distinction is
+critical: "no new blackboard record" means no new durable CTF evidence; it
+does not mean the process or sub-agent is idle.
+
+The adapter must not claim access to hidden model reasoning. It may show a
+bounded excerpt only from text or `thinking` parts actually returned by the
+provider and persisted in the JSONL session. If the provider returns no
+thinking part, the state says `thinking` or `waiting_model` without invented
+content. Full provider-returned content and full tool results stay in the
+authorized transcript/artifact view.
+
+Before an activity reaches disk or SSE, recursively redact object keys
+matching `authorization`, `token`, `secret`, `password`, `cookie`, or
+`api[_-]?key`, plus bearer-token and credential-assignment patterns in
+strings. Then bound every `summary`/`preview` to 2 KiB UTF-8. Activity stores
+commands and results only as sanitized previews; it never duplicates full
+tool output.
+
+#### 13.10.3 Read API and freshness
+
+F11 adds the following read surfaces while keeping every F6/F7 route:
+
+```text
+GET /api/runs/:id/activity?after=<seq>&limit=<n>
+    -> { activities, nextSeq, current: { [agentID]: AgentActivity } }
+GET /api/runs/:id/agents/:agentID/transcript
+    -> unified Main/tree transcript response
+GET /api/runs/:id/agents/main/transcript
+    -> Main transcript; works before any tree exists
+```
+
+The unified transcript resolver special-cases `main` to recursively scan
+`main/sessions/`; for a tree agent it locates the owning tree and reuses the
+existing JSONL parser. The old
+`/trees/:root/agents/:aid/transcript` route delegates to the same function
+and remains supported. `GET /forest` is extended with `main` and
+`agentActivity` snapshots so Forest and Graph can render in one refresh.
+SSE sends each new `agent_activity` event immediately. On page load or SSE
+reconnect the client first reads durable activity after its last `seq`, then
+subscribes to SSE and de-duplicates by `seq`.
+
+Run-list `updatedAt` becomes the maximum mtime of `forest.json`,
+`activity.jsonl`, `main/status.json`, and `writeup.md` (missing files are
+ignored). Since every harness transition touches `activity.jsonl`, an
+actively thinking or tool-running run no longer appears stale merely because
+no blackboard merge occurred.
+
+#### 13.10.4 UI projection
+
+- **Events** renders actor, role, phase, state, tool, elapsed time, and the
+  sanitized summary. It has independent filters for Main/Tree and activity
+  kind. Existing string-only events still render through the current row.
+- **Forest** starts with a persistent Main status strip, followed by every
+  current tree agent. A row shows runtime state and last-seen age separately
+  from the blackboard/idea state. A long-running tool therefore reads, for
+  example, `t2/a4 · running_tool · bash · 02:14`, not "no output".
+- **Graph** always has `main` as the top node. Before seed submission it is a
+  valid one-node graph. After planting, dashed Main-to-root edges express
+  orchestration while the existing solid edges continue to express tree
+  lineage. Node subtitles show the latest runtime fact (`Ghidra · 02:14`,
+  `waiting model · 18s`) and do not resize nodes.
+- Clicking Main opens the unified Main transcript page. The current
+  transcript entry renderer is extracted and reused; Main gets role/phase,
+  current tool, elapsed time, and session path in its metadata rather than
+  tree-only fields such as idea record and lineage.
+- Event rows, status strips, and graph nodes use bounded text plus
+  `minmax(0, 1fr)`, fixed node dimensions, and overflow wrapping. Desktop
+  and mobile views must remain usable with long agent IDs, tool names, and
+  summaries.
+
+#### 13.10.5 Bounded Scout and restricted Router
+
+The Main harness still contains Bash, read, write, edit, artifact, and skill
+tools: Main must be able to inspect a supplied bundle, identify a binary,
+and make bounded probes of an authorized remote target. F11 does not remove
+that capability. It changes which tools are active for each Main phase and
+adds Main-only budgets:
+
+| Budget                         | Default | Meaning |
+| ------------------------------ | ------- | ------- |
+| `mainReconTimeoutSec`          | 180     | total wall time for one Scout pass |
+| `mainReconMaxToolCalls`        | 12      | maximum Scout tool executions |
+| `mainReconCommandTimeoutSec`   | 90      | maximum one Scout Bash execution |
+| `mainRouteTimeoutSec`          | 60      | Router prompt/retry timeout |
+
+The controller uses one persistent Main session and changes the harness's
+active tools only while it is idle:
+
+```text
+Scout:  bash read write edit save_artifact load_skill submit_seeds
+  | valid submit_seeds --------------------------------------> Tree Agents
+  | timeout / tool cap / clean end without valid seeds
+  v
+Router: submit_seeds
+  | valid submit_seeds --------------------------------------> Tree Agents
+  | one strict retry, still submit_seeds-only
+  v
+existing askUser direction escalation (§14.17)
+
+Patrol: patrol_decision
+```
+
+`renderSeedScoutTurn` tells Main to establish challenge shape and collect
+only enough evidence to choose diverse starting points; it should submit
+early and is not tasked with completing an exploit. All category,
+description, optional target, scope, and operator direction from intake stay
+in this prompt. A valid Scout `submit_seeds` ends seed generation directly.
+If Scout ends without valid seeds, reaches 12 tool calls, or reaches 180
+seconds, the controller aborts/waits for the harness to become idle, switches
+to `submit_seeds` only, and calls `renderSeedRouteTurn`. Router sees the same
+session history and must turn the observed facts into independent,
+priority-ordered entrances; it cannot perform another probe.
+
+The Scout counter is enforced in hooks, not only in prompt text. When the
+last allowed nonterminal tool result settles, the hook terminates the Scout
+turn through the harness's terminate patch — the result is persisted first —
+and the controller advances to Router. The Main Bash tool is wrapped so an
+absent or excessive requested timeout is clamped to
+`min(mainReconCommandTimeoutSec, Scout time remaining)`; a command can never
+outlive the Scout deadline. The phase timer is an orchestrator-side
+`abort()` backstop as well as a model stream timeout.
+
+Before every Main prompt the controller calls `setActiveTools()` with the
+phase allowlist and records the transition. In particular, the strict Router
+retry does not restore Bash/read/write/edit, and every patrol turn exposes
+only `patrol_decision`. Mid-run user steering that requests new seeds starts
+a fresh bounded Scout pass in the same persistent session. Tree-agent
+`activeToolNames` and `agentTurnTimeoutSec` are untouched, so reverse
+engineering, fuzzing, compilation, and other long tree work remain possible.
+
 ## 14. Implementation Decisions and Known Problems
 
 1. **Persistent multi-turn agents.** Solved by `AgentHarness`: one
@@ -1037,9 +1373,67 @@ posture (`--target`, `--web`) keeps working unchanged.
 8. **Cross-tree duplication.** Accepted as the cost of isolation; mitigated
    only at seed generation time by the main agent's own dedup and priority
    ordering.
-9. **Flag race.** The first verified flag record wins; the orchestrator
-   calls `abort()` on every other harness (their JSONL sessions stay on
-   disk) and preserves forest state for the report.
+9. **Flag race.** A gate-passed flag record no longer wins by itself — the
+   §6 gate is stage one of a two-stage gate (F12): the candidate joins the
+   run's persistent operator queue (`Forest.pendingFlags`, mirrored into
+   `forest.json`) and the forest KEEPS RUNNING, so other agents may submit
+   further candidates. Stage two is the human operator: `confirmFlag`
+   (CLI `flag accept <recordID>`, web `POST .../flags/accept`, or the
+   console-tab confirmation panel) sets the flag, halts scheduling, and
+   aborts the harnesses (their JSONL sessions stay on disk);
+   `rejectFlag` moves the candidate to `Forest.rejectedFlags` — the same
+   string never pends again — and wakes the author with the operator's
+   reason so the chain keeps working. While the queue is non-empty every
+   finish path is refused: the run owes the operator a decision and never
+   ends on its own. Gate failures are emitted as visible events naming the
+   failed check (they were silently ignored before F12). F13/F14 generalize
+   the queue to multi-flag challenges: with `flagCount` > 1 slots live in a
+   PER-TREE namespace (uniqueness is `(tree, slot)` — F14) — a confirmation
+   fills exactly one slot in the candidate's tree (`Forest.flagSlots`,
+   mirrored into `forest.json`) and scheduling continues; the halt fires
+   only when every tree's slots are confirmed and the operator queue is
+   drained, and a slot-less accept in multi-slot mode is refused with the
+   open slots named. A finish by exhaustion notes per-tree occupancy
+   (`flag slots by tree: <root> N/M, ...`). F14 adds two steering loops: a
+   gate-passed candidate auto-wakes its author to push deeper (the flag is
+   a milestone, not the end), and the claimed attack surface — confirmed
+   and pending candidates with their soft context
+   (`target`/`port`/`service`/`vuln`) — renders into the patrol digest, the
+   multi-slot tree-agent task/wake turns, and the Scout prompt, so no role
+   re-treads earned ground. F16 deduplicates by VALUE: a candidate whose
+   string is already confirmed (any tree, any slot) or already queued is
+   auto-passed at the gate (no queue entry, no gate failure, no rejection,
+   no continuation wake — single-slot mode dedups too), and a declaration
+   landing on an already-confirmed slot no longer fails the gate — the
+   candidate queues with its declaration and the operator picks an open
+   slot at confirm time (`confirmFlag` unchanged: argument ?? declared
+   slot; an occupied target errors with the tree's open slots named); only
+   an illegal slot name still fails the gate.
+   F20 closes the "spotted but never submitted" gap: the engine scans every
+   newly merged claim/observation/tool-evidence record for flag-shaped
+   strings (`tree/flag-sighting.ts`). The matcher is never a hardcoded
+   prefix — the §6.1 scope template wins when set, otherwise the generic
+   `WORD{...}` brace shape — and placeholder vocabulary is filtered by the
+   same `isLocalPlaceholderFlag` the gate uses. A sighting is MARKED when
+   the template matched, the brace prefix itself is flag vocabulary
+   (`LILCTF{...}`, `FLAG{...}`), or flag talk surrounds the match; marked
+   sightings are synthesized into a §6 observation+flag record pair
+   (carrying the tool command when the carrier is tool-evidence) that the
+   deterministic gate evaluates in the same turn — a pass queues the
+   candidate for the operator with no agent involvement. A gate failure or
+   a BARE sighting (shape only, nothing marks it as a flag) steers the
+   tree with an engine-authored direction (`seededAt` preset, so the main
+   agent's reseeding pass ignores it) telling the agent to submit formally
+   with a solutionProof — the agent, who can judge the challenge context,
+   stays the arbiter of what IS the flag, which keeps shape-only false
+   positives out of the operator queue. Candidates already known (records,
+   queue, rejections, slots, the same batch, or an existing direction) are
+   never re-raised, and at most two sightings are filed per turn.
+   F21 derives an empty launch target from the challenge description
+   (`deriveTargetFromDescription`: first absolute URL, else first
+   host:port) so remote categories get the remote proof standard and the
+   §17 scope hook a concrete allowlist; an explicit target always wins,
+   and a description with nothing target-shaped stays description-driven.
 10. **Crash recovery.** `forest.json` plus per-tree `blackboard.json` plus
     per-agent JSONL sessions are sufficient to rebuild state — agent
     sessions being durable is strictly better than the original spec's
@@ -1094,8 +1488,12 @@ posture (`--target`, `--web`) keeps working unchanged.
     `model` (default for all roles), per-role overrides (`mainModel`,
     `treeModel`, `verifyModel`), `baseUrl`, and credentials (`token` direct
     or `credentials` file path, with `ZE_KIMI_TOKEN` /
-    `ZE_KIMI_CREDENTIALS` as env fallbacks). All harnesses share one
-    `Models` registry.
+    `ZE_KIMI_CREDENTIALS` as env fallbacks). The endpoint's wire protocol is
+    chosen by `api` (`"anthropic"` default, Anthropic-messages-compatible;
+    `"openai"` for OpenAI chat/completions-compatible third-party endpoints,
+    with `ZE_API` as env fallback) — never inferred from the model name, so
+    third-party endpoints keep their own bare model ids. All harnesses share
+    one `Models` registry.
 19. **Revival command path.** `revive <recordID> <reason>` typed in the
     engine's interactive session is intercepted by the input layer before
     prompt dispatch, validated against the record, and applied through
@@ -1124,10 +1522,10 @@ posture (`--target`, `--web`) keeps working unchanged.
     in a container (§17).
 25. **Hard-wall escalation.** A pure function over the forest (same family
     as `stalledTrees`) computes the wall signature: all live trees' newest
-    verified observations share one environmental blocker class —
-    `unreachable` (connect/TLS failures on baseline probes), `uniform-error`
+    independently evidenced facts share one environmental blocker class —
+    `target-unreachable` (connect/TLS failures on baseline probes), `uniform-error`
     (byte-identical or size-identical 5xx across ≥ N distinct paths and
-    methods), or `upstream-intercept` (WAF/IDC pages on Host variations).
+    methods), or `global-waf` (WAF/IDC pages on Host variations).
     When the signal trips, the engine pauses the scheduler (in-flight turns
     finish; nothing new is dispatched) and asks the user via the run's
     `askUser` channel: `continue` (snooze this signature for the run),
@@ -1232,6 +1630,56 @@ posture (`--target`, `--web`) keeps working unchanged.
     honesty unchanged) and user revival (§5.6) is unaffected. Motivated by
     a live run where a failed agent was woken into the same failure 10+
     times, burning all concurrency.
+34. **Main is a first-class observable agent (F11, planned).** Main already
+    has a persistent `AgentHarness` and JSONL session, so representing it
+    only as incidental console strings is a projection bug. F11 assigns it
+    the stable identity `agentID: "main"`, persists its latest runtime state
+    in `main/status.json`, exposes its transcript through the same resolver
+    used by tree agents, and places it above tree roots in Forest/Graph. Main
+    does not become a tree member and never receives a blackboard idea
+    record; this is an observation-model change, not a forest-semantics
+    change.
+35. **Runtime activity is separate from CTF evidence (F11, planned).**
+    `activity.jsonl` records model waits, provider-returned text/thinking
+    excerpts, tool lifecycle, heartbeats, retries, submissions, and
+    deadlines. It never enters `mergeRecords`, never keeps an idea alive,
+    and never proves a claim or flag. Conversely, blackboard silence is not
+    used to infer process silence. This separation makes a sub-agent running
+    a quiet 10-minute tool visible without weakening evidence discipline.
+    Only content actually returned by AgentHarness is shown; no hidden
+    reasoning is synthesized. All activity previews are redacted and
+    bounded per §13.10.2.
+36. **Durable history plus compatible live events (F11, planned).** The
+    existing `WebEvent { id, ts, type, message, runID? }` remains valid and
+    the 500-entry in-memory buffer remains a live-delivery optimization. New
+    events optionally carry `activity`; the authoritative diagnostic history
+    is the append-only run-scoped `activity.jsonl` with its own monotonic
+    `seq`. The UI hydrates from disk and then follows SSE. Persistence errors
+    degrade observability and surface an error event, but never fail the CTF
+    run.
+37. **Main capability is phase-bounded, not globally weakened (F11,
+    implemented).** Seed generation becomes Scout → Router. Scout retains the
+    full reconnaissance tools required for Web/Pwn/RE/Crypto/Misc intake but
+    is bounded by wall time, tool calls, and per-command time. Router reuses
+    Scout's session and can call only `submit_seeds`; patrol can call only
+    `patrol_decision`. These allowlists are enforced with
+    `AgentHarness.setActiveTools()` before each prompt plus hook-side budget
+    counters, because a prompt-only "stop investigating" rule did not stop
+    the observed 600-second serial-solving run. Tree agents retain the full
+    turn budget and tools.
+38. **Operator shutdown command path (F15, implemented).** `kill <agentID>`
+    — CLI input line, web console input, `POST /api/runs/:id/kill`, or the
+    forest-page shutdown form — kills one agent and its whole descendant
+    subtree: in-flight turns are aborted (`AgentRunner.shutdown`) and queued
+    turns dropped, then the ideas flip dead leaf-first through `killIdea`
+    (reason "operator shutdown"), which flips every subtree agent's state
+    and, at the root, the tree with its seed idea (§5.4). The childrenDead
+    guard makes post-order the only legal flip order. Two landing guards
+    keep a turn settling after the kill from undoing it: the failure paths
+    land the agent `dead` instead of flipping it back to `failed`, and a
+    post-kill decompose spawns nothing (the ideas stay on the blackboard
+    untried). Revival (§5.6, §14.19) remains the per-record way back — the
+    cascade never deletes anything.
 
 ## 15. Design Decisions Resolved
 
@@ -1257,6 +1705,11 @@ posture (`--target`, `--web`) keeps working unchanged.
   re-seed, never point-to-point agent messaging (F8, §14.26–27);
 - dead-end targets: deterministic hard-wall detection with user escalation,
   never silent budget burn (F8, §14.25).
+- runtime observability: durable, redacted activity is separate from CTF
+  evidence; Main is a first-class display/API identity (F11, §13.10);
+- Main delegation: a fully equipped but bounded Scout feeds a same-session,
+  submit-only Router; patrol is decision-only and tree budgets are unchanged
+  (F11, §14.37).
 
 Remaining tuning (values, prompt wording, display format) is
 implementation-time work, not design-blocking.
@@ -1423,7 +1876,7 @@ now", and the operator had no channel to feed context mid-run other than
 reviving dead records.
 
 Scope: (a) the §14.25 hard-wall detector — a pure forest-level function
-that trips on `unreachable` / `uniform-error` / `upstream-intercept`
+that trips on `target-unreachable` / `uniform-error` / `global-waf`
 signatures and escalates through `askUser` (continue / steer / abort),
 once per signature per run; (b) §14.26 free-text steering — non-command
 console and web-console input becomes a steering submission instead of an
@@ -1510,6 +1963,217 @@ materially, a timed-out attempt continues from its compacted session, and
 three consecutive failures surface `circuit open` instead of an endless
 wake loop.
 
+### F11: Agent observability and bounded Main-Agent reconnaissance
+
+**Status: planned.** Motivated by the Docker live run in which the browser
+appeared motionless while Main or a sub-agent was still executing. The
+current plane exposes tree blackboards and process-local console strings,
+but not Main's existing `main/sessions/**/*.jsonl` transcript, model waits,
+tool start/end, or quiet long-command progress. Seed generation also gives
+Main every tool for the whole shared 600-second timeout, allowing it to do a
+tree's work before delegation. §13.10 and §14.34–37 define the correction.
+
+Scope: (a) a redacted, bounded `AgentActivity` contract emitted from
+AgentHarness lifecycle events by both `MainAgent` and `AgentRunner`; (b) the
+durable `<run>/activity.jsonl` journal plus `<run>/main/status.json`, with SSE
+remaining backward-compatible; (c) Main as a first-class node and transcript
+in Events, Forest, and Graph, plus actual runtime state/elapsed tool time for
+every tree agent; (d) run freshness derived from activity as well as
+`forest.json`; (e) Main seed generation split into a fully equipped but
+bounded Scout and a same-session, `submit_seeds`-only Router; (f) patrol
+restricted to `patrol_decision`. The work changes no blackboard/death
+semantics and does not synthesize model reasoning.
+
+Exit: from a newly launched run, before any tree exists, the Graph contains
+the Main node and clicking it opens the live/persisted transcript. Events
+show `waiting_model`, provider-returned thinking/text when present, tool
+start, a heartbeat with increasing elapsed time, bounded/redacted result,
+submission, and completion for Main and tree agents. Forest shows a quiet
+long-running sub-agent as running rather than idle; history remains visible
+after a supervisor restart. In a forced non-submitting seed run, Scout stops
+at 180 seconds or 12 calls, Router inherits the session and can only submit
+seeds, its strict retry still cannot call reconnaissance tools, and patrol
+cannot call them either. A tree agent can still run a long RE/Pwn tool under
+`agentTurnTimeoutSec`. Focused tests, full suite, tsgo, Biome, build,
+desktop/mobile browser smoke, and a Docker live run are green.
+
+### F12: Operator-confirmed flags and a verification chain that re-runs proofs
+
+**Status: implemented.** Motivated by a live run in which a wrong flag passed
+the deterministic gate (record-shape self-consistency only), instantly halted
+the whole forest, and the read-only verify agent then stamped it
+`local-verified` without being able to re-run anything. §6/§14.9 redefine
+acceptance as a two-stage gate — deterministic gate, then human operator —
+and turn terminal verification into an actual reproduction.
+
+Scope: (a) `Forest.pendingFlags`/`rejectedFlags` persisted in `forest.json`;
+a gate-passed candidate pends instead of halting, gate failures emit named
+events, and a once-rejected candidate string never pends again; (b)
+`Engine.confirmFlag` (sets the flag, halts, terminal phase) and
+`Engine.rejectFlag` (records the reason, wakes the author with it); a
+non-empty queue blocks every finish path; (c) CLI `flag` / `flag accept` /
+`flag reject`, web `GET /api/runs/:id/flags` + `POST .../flags/accept` +
+`POST .../flags/reject`, and a console-tab confirmation panel (5s poll +
+SSE refresh); (d) the optional per-challenge flag template
+(`--flag-template`, scope file, launch wizard) enforced as an anchored
+full-match at the gate and stated in the tree-agent, Scout, and verify
+prompts; (e) the verify role gains `bash` through the same §13.6 scope gate
+and its prompt requires re-running the proof command — record-shape
+self-consistency is `unresolved`; tree-agent evidence discipline requires
+`save_artifact`-persisted proof and verbatim output quotes; (f) run timing —
+`Forest.startedAt` (stamped by `createRun`) and `Forest.finishedAt` (stamped
+once in `runForest`'s finally, covering flag/finished/aborted) persist in
+`forest.json` and surface through the runs API (a runID-timestamp fallback
+covers pre-F12 runs), the web list/detail headers (locally ticking
+elapsed), and the CLI start/end lines.
+
+Exit: covered by focused tests (gate template anchoring, pending/confirm/
+reject/re-pend, finish barrier, console parsing, API endpoints) plus the
+full suite and tsgo.
+
+### F13: Multi-flag challenges — operator-confirmed flag slots
+
+**Status: implemented.** Pentest-style engagements award several
+independent flags (one per machine or service); F12's single-flag halt
+ended such runs on the first confirmation. §6/§14.9 generalize acceptance
+into per-slot confirmation: the run ends when every slot is
+operator-confirmed, not when the first flag lands.
+
+Scope: (a) `Scope.flagCount` (1–32, default 1) via CLI `--flag-count`, the
+scope file, and the launch wizard — which also gains a `pentest` category
+(pre-fills 3 slots) whose scope block carries a pentest playbook line
+(recon first, multi-target discipline, one flag per machine/service); (b)
+`Forest.flagSlots` persisted in `forest.json`; a solutionProof's optional
+`slot` field names its target `flag1..flagN`, a confirmation fills exactly
+one slot and the run continues, only the last open slot halts into the
+terminal phase, and a slot-less accept in multi-slot mode is refused with
+the open slots named; (c) CLI `flag accept <recordID> [slot]` with the
+`flag` list leading with slot occupancy, web `GET /flags` (now carrying
+`flagCount` and `slots`) and `POST .../flags/accept` accepting an optional
+slot, the console tab's slot grid and per-candidate slot pills, and the
+workspace hero's `slots N/M` progress; (d) the scope block in every prompt
+(tree agent, Scout/Router, verify), the tree-agent skeleton, the verify
+prompt's per-slot `slotResults`, and the main-agent forest digest all state
+slot occupancy when `flagCount` > 1.
+
+Exit: covered by focused tests (slot confirm/refuse, manifest round-trip,
+console parsing and rendering, API endpoints) plus the full suite and tsgo.
+
+### F14: Pentest depth — per-tree slots, continuation, claimed surface
+
+**Status: implemented.** F13's global slot namespace under-drove pentest
+engagements: one tree's confirmed `flag2` blocked every other tree's
+`flag2`, nothing pushed a successful agent deeper, and no role could see
+which host:port/vuln was already earned. F14 turns multi-flag mode into a
+campaign loop.
+
+Engine: slots live in a per-tree namespace (uniqueness `(tree, slot)`; a
+confirmation fills the candidate's own tree, rival candidates for the same
+(tree, slot) are superseded out of the queue); a gate-passed candidate
+schedules a continuation wake for its author ("Milestone, not the end —
+keep going deeper": privilege escalation, root flags, lateral recon, the
+host's remaining services); solutionProof records, pending candidates, and
+confirmed slots carry soft context (`target`/`port`/`service`/`vuln`) end
+to end; and the patrol digest leads with per-tree slot occupancy plus a
+claimed-attack-surface section so the main agent steers away from earned
+ground. Single-slot runs are byte-identical to F13.
+
+Prompts: pentest tree agents carry the full playbook (own your host:port,
+submit with slot + context for dedup, milestone-not-end, whoami →
+privilege-escalation child → root flag, lateral targets owned by the parent's
+own child agents (in-tree, filling the tree's slots), decompose every direction); the Scout's pentest doctrine seeds
+one tree per confirmed service port (`nmap -sV` inside the hard bounds,
+seed titles `host:port service`, priority by exploitability, the whole
+`maxTrees` budget when the ports justify it); and the claimed attack
+surface rides every multi-slot task/wake turn and the Scout turn. The
+launch wizard pre-fills the pentest budgets (`maxTrees` 6 / `maxDepth` 6 /
+concurrency 4, editable).
+
+Surface: the CLI `flag` list and the console tab group slot occupancy per
+tree with per-slot context; `GET /flags` additionally returns the tree
+list; pending candidates show their context on both.
+
+Exit: covered by focused tests (per-tree confirm/supersede, continuation
+wake, context plumbing, playbook/Scout/claimed prompts, console and API
+rendering) plus the full suite (362 tests) and tsgo.
+
+### F15: Operator shutdown — targeted agent kill with subtree cascade
+
+**Status: implemented.** The operator could revive dead ground (§5.6) but
+could not stop a live branch: a tree agent grinding a dead end kept its
+budget until exhaustion or a global abort. F15 adds the targeted kill
+(§14.38).
+
+Engine: `killAgent(agentID)` collects the agent's subtree pre-order, aborts
+in-flight turns (`AgentRunner.shutdown`, the single-agent variant of the
+§14.16 shutdown-all) and drops queued turns, then flips the ideas dead
+leaf-first through `killIdea` (reason "operator shutdown") — the
+childrenDead guard makes post-order the only legal order, and killing the
+root kills the seed idea and the tree with it (§5.4). Two landing guards
+keep a turn settling after the kill from resurrecting the branch: the
+failure paths land `dead` instead of `failed`, and a post-kill decompose
+spawns no children (the proposed ideas stay on the blackboard untried
+instead of growing agents under a dead branch).
+
+Surface: CLI `kill <agentID>` beside revive/flag; web console input line and
+`POST /api/runs/:id/kill`; a shutdown form with a confirmation dialog beside
+the forest-page wake form; a `kill` event on the bus (event feed meta, SSE
+vocabulary, tree-page refresh all wired). Revival (§5.6) brings any killed
+record back individually — the cascade never deletes.
+
+Exit: covered by focused tests (mid-tree cascade, root kill, queued-turn
+drop, running-abort landing, spawn guard, error surface, revive-after-kill,
+CLI parse/dispatch, API route, supervisor console drive) plus the full suite
+(the current package test suite) and tsgo.
+
+### F16: Flag value dedup + operator slot choice
+
+**Status: implemented.** A live pentest run showed five trees all landing
+the same Shiro flag value — the value filled five trees' `flag1` slots and
+the queue saw the same string again and again. F16 deduplicates by VALUE
+and frees the slot declaration from gate duty.
+
+Gate: a candidate whose string matches any confirmed slot (any tree, any
+slot) or any queued candidate is auto-passed — no queue entry, no gate
+failure, no rejection, no continuation wake (single-slot mode dedups
+against the queue too); a declaration landing on an already-confirmed slot
+no longer fails the gate — the candidate queues with its declaration;
+only an illegal slot name (outside `flag1..flagN`) still fails.
+`confirmFlag` is unchanged (target = argument ?? declared slot; an
+occupied target errors with the tree's open slots named), so the operator
+picks the slot at confirm time: the console's accept dialog now always
+offers the choice in multi-slot mode (the tree's open slots listed,
+default = declared slot when open else the first open one), and the CLI
+help notes that an occupied declaration requires naming an open slot.
+
+### F17: Forest layout hygiene — exclusive seeds, replant checks, scratch dirs
+
+**Status: implemented.** The same run scattered 50+ unowned scratch files
+across the workspace root and planted five trees onto one port. F17
+governs the forest's layout, on both axes.
+
+Seed exclusivity: the Scout turn and the main-agent system prompt now
+require pairwise mutually exclusive seeds (one per host:port; a second on
+the same port only for a genuinely different vulnerability class or path
+family), one seed for a single-service target (alternative angles fold
+into its prompt/rationale), and priority ordered strictly by dependency
+(connectivity > service enumeration > exploitation > post-exploitation).
+The patrol decision prompt adds the replant constraint: a leftover seed is
+checked against the claimed attack surface and the live trees' territory
+before planting — overlapping ground is never planted.
+
+Scratch directories: every agent/role gets `<runDir>/work/<id>` (`t1/a0` →
+`work/t1-a0`; the Scout `work/scout`, verify `work/verify`), created
+idempotently at harness creation and re-ensured by the engine every turn;
+the tree-agent, Scout and verify system prompts name the directory and
+forbid loose files in the workspace root (proof artifacts still go through
+save_artifact).
+
+Exit: covered by focused tests (value dedup vs pending/confirmed, both
+modes, occupied-slot queueing + operator reassignment, exclusivity/replant
+prompt text, workDir prompt lines + directory creation) plus the full
+suite and tsgo.
+
 ## 17. Safety Constraints
 
 - Only user-provided paths and authorized CTF targets; generated ideas may
@@ -1524,6 +2188,9 @@ wake loop.
   validation on every artifact write.
 - Agent output is untrusted: validated and normalized field by field; no
   command is executed merely because another agent's record listed it.
+- The terminal verify agent's bash (F12: it re-runs proof commands) passes
+  the identical `tool_call` scope gate as every tree agent — reproduction
+  never widens the authorized scope.
 - Agents never read or write blackboard files directly — prompt rule plus
   `tool_call` hook enforcement.
 - Local placeholder flags are rejected as final results.
@@ -1605,6 +2272,102 @@ wake loop.
 - every tree-agent turn template carries the agent's step string verbatim
   for `parentStep` (F10, §13.5);
 - run files confined to the workspace run directory.
+
+### F11 observability and Main-phase tests
+
+**Activity/store unit tests** (`activity.test.ts`, `events.test.ts`):
+
+- `AgentActivityStore` assigns monotonically increasing run-scoped `seq`
+  values, serializes concurrent appends, resumes after restart, and ignores a
+  malformed/truncated final JSONL line with a diagnostic;
+- latest-by-agent projection distinguishes `main` and tree agents with the
+  same lifecycle sequence, and a historical inactive run labels a
+  nonterminal record as last-observed rather than live;
+- structured redaction removes nested credential keys, bearer tokens,
+  cookies, and credential assignments before truncation; summaries and tool
+  previews are at most 2 KiB UTF-8;
+- `WebEventBus` accepts both the old string-only event shape and an
+  `agent_activity` event; old history/filter behavior remains green;
+- an activity-store write failure emits one error and disables durable
+  appends without rejecting the active turn or recursively emitting errors.
+
+**Harness projection tests** (`agent-activity.test.ts`, runner/Main tests):
+
+- `before_provider_request`, returned assistant content, tool start/update/
+  end, retry, settle, and timeout produce the state transitions in
+  §13.10.2 for both roles;
+- a long silent fake tool produces 5-second heartbeats whose `elapsedMs`
+  increases without a blackboard write; its timer is gone after completion,
+  abort, and timeout (fake timers, no real wait);
+- only provider-returned text/`thinking` parts appear in summaries; when no
+  such part exists the adapter emits state only and does not invent a
+  reasoning summary;
+- repeated streaming chunks are coalesced and full tool output is absent
+  from `activity.jsonl` while the JSONL transcript still contains it;
+- submission and timeout activities carry attempt/phase/deadline metadata,
+  and one agent's events cannot overwrite another agent's current state.
+
+**API/UI tests** (`web.test.ts` plus browser smoke):
+
+- `GET /api/runs/:id/agents/main/transcript` works after Main's first session
+  write and before `forest.json` contains any tree; the unified tree-agent
+  route and legacy tree-scoped route return equivalent transcript data;
+- activity pagination is ordered, honors `after`/`limit`, de-duplicates
+  durable bootstrap plus SSE by `seq`, and survives constructing a new web
+  server over the same run directory;
+- `GET /forest` returns Main and latest-agent activity, and run-list
+  `updatedAt` advances on Main/tree activity even when `forest.json` mtime
+  does not change;
+- Events renders old string-only rows and structured rows; actor/role/state
+  filters compose correctly and long previews wrap instead of changing the
+  page width;
+- Forest always shows Main, displays all active agents and current tool
+  elapsed time separately from idea status, and continues to update from
+  heartbeat events without blackboard refreshes;
+- Graph renders a clickable Main-only graph before seeds, adds dashed
+  Main-to-root edges after planting, keeps solid lineage edges, and clicking
+  Main opens its transcript; graph pan/zoom position is not reset on every
+  heartbeat;
+- Playwright screenshots at desktop and mobile widths show no overlap or
+  horizontal page overflow in Events, Forest, Graph, or Main transcript.
+
+**Main convergence tests** (`main-agent.test.ts`, `prompts.test.ts`, engine
+integration):
+
+- Scout exposes exactly `bash/read/write/edit/save_artifact/load_skill/
+  submit_seeds`; it can inspect local files and make an authorized remote
+  probe, proving F11 did not globally remove Main's tools;
+- Scout stops and transitions to Router at `mainReconTimeoutSec` or
+  `mainReconMaxToolCalls`, including a silent tool at the deadline; both
+  paths emit a budget-exhaustion/phase-transition activity;
+- Main Bash calls with no timeout or an excessive timeout are clamped to the
+  lesser of `mainReconCommandTimeoutSec` and remaining Scout time;
+- a valid Scout `submit_seeds` skips Router; an empty/invalid/end-turn Scout
+  keeps the same session and enters Router with only `submit_seeds` active;
+- Router can submit valid seeds using observations already in Scout's
+  session, cannot call Bash/read/write/edit/save/load, and its one strict
+  retry remains submit-only before §14.17 user escalation;
+- a later steering re-seed gets a fresh Scout budget without replacing the
+  persistent Main session; concurrent Main prompts remain impossible;
+- patrol exposes only `patrol_decision`, and switching back from patrol to a
+  later Scout occurs only while the harness is idle;
+- tree agents retain their existing tools and `agentTurnTimeoutSec`; a fake
+  long RE/Pwn command is not cancelled by any Main-only budget.
+
+**F11 live acceptance**:
+
+1. Build the binary and attack image; launch a Docker run from the browser
+   with a fixture whose Main uses at least one quiet 20-second command.
+2. Before seeds appear, verify Main-only Graph, transcript navigation,
+   waiting/tool/heartbeat states, and a changing run-list timestamp.
+3. After planting, verify live Main-to-root edges and one tree-agent tool in
+   Events/Forest/Graph; restart only the supervisor and verify the durable
+   activity history is restored.
+4. Run a model/stub that never calls `submit_seeds`; verify the configured
+   call/time boundary, same-session Router, submit-only strict retry, and
+   user-direction escalation.
+5. Inspect `activity.jsonl` for bounded previews/no fixture secret, then run
+   the full verification commands below and desktop/mobile browser smoke.
 
 ### Verification commands
 
@@ -1794,9 +2557,9 @@ skill dropped into `~/.ze-agent/skills/` is discovered and listed.
 4. Tests: store round-trip, confinement (`../..` escapes rejected), queue
    serialization under concurrent mutations, intake transitions.
 5. Skills scaffold (§13.7): `skills/README.md` format guide plus one
-   commented template `SKILL.md` (no pre-written content — skills are
-   user-authored), and `~/.ze-agent/skills/` discovery via
-   `loadSourcedSkills`.
+   commented template `SKILL.md`, the bundled base in `skills-bundled/`
+   embedded by `scripts/build-skills.mjs`, and two-layer discovery
+   (bundled + `~/.ze-agent/skills/`, user wins) via `loadSourcedSkills`.
 
 Exit: F2 tests green; confirming a scope in the CLI creates
 `<worktree>/.ctf/<runID>/forest.json` on disk; a skill dropped into
@@ -1965,16 +2728,16 @@ launch → console control → abort → cap refusal, all from the browser.
 
 ### 19.12 Phase F8: User-in-the-Loop — Hard-Wall Escalation and Live Steering (2–3 days)
 
-**Status: planned.** Spec: §7 (hard-wall escalation), §4.2/§4.3 (the
+**Status: implemented.** Spec: §7 (hard-wall escalation), §4.2/§4.3 (the
 `direction` record kind and projection rule), §14.25–27. Design drivers
 are the two live-run autopsies (§16 F8): a dead-end target must surface to
 the operator early, and the operator must be able to feed context mid-run
 without reviving records by hand.
 
-1. `src/ctf/tree/wall.ts` (new) — `hardWallSignal(forest) -> WallSignature
-   | undefined`, a pure function next to `stalledTrees`: per class
-   (`unreachable`, `uniform-error`, `upstream-intercept`), require that
-   every live tree's newest verified observations match the class, with
+1. `src/ctf/hard-wall.ts` — `detectHardWall(forest) -> HardWallState |
+   undefined`, a pure function next to `stalledTrees`: per class
+   (`target-unreachable`, `uniform-error`, `global-waf`), require that
+   every live tree independently attests the same confirmed structured fact, with
    `uniform-error` additionally requiring ≥ N (default 6) distinct
    path/method probes with identical status+size. No LLM anywhere in this
    file.
@@ -2092,7 +2855,188 @@ uncorrected rejections, materially fewer parse failures, salvage
 continuation after timeouts, and `circuit open` instead of an endless
 wake loop.
 
-### 19.15 Dependencies and Parallelization
+### 19.15 Phase F11: Agent Observability and Bounded Main-Agent Reconnaissance (5–7 days)
+
+**Status: Slice B (Main Scout/Router convergence) implemented; Slice A
+(agent observability) planned.** Spec: §13.10, §14.34–37, §16 F11, and the
+F11 test matrix in §18. Implement this phase in two reviewable vertical slices:
+observability first (so the current Docker behavior becomes measurable),
+then Main Scout/Router convergence (so its effect is visible through the new
+instrumentation). Do not modify `packages/agent` or `packages/ai`; all needed
+lifecycle events and `setActiveTools()` already exist on `AgentHarness`.
+Slice B landed ahead of Slice A: the four §13.10.5 budgets, the Scout →
+Router phase controller with hook-enforced tool-call cap and bash clamp,
+the split Scout/Router prompts, and the submit-only strict retry and
+patrol-only allowlists are in place, along with the §18 Main-convergence
+tests. The activity emission points named below remain unwired — Slice A
+adds the observability surface and the Docker before/after acceptance.
+
+#### Slice A — durable, role-neutral agent observability
+
+1. **Add the activity contract and sanitization.** Create
+   `src/ctf/activity.ts` with the §13.10.1 types, `sanitizeActivityValue`, a
+   UTF-8-safe 2 KiB preview helper, and `AgentActivityStore`. The store takes
+   a `runDir`, initializes its sequence from the last valid
+   `activity.jsonl` record, serializes appends with a promise queue, keeps a
+   latest-by-agent map, and exposes `list({ after, limit })` plus `current()`.
+   Use the same temp+rename/`.bak` helper as forest writes for
+   `main/status.json`; append the journal directly as newline-delimited JSON.
+   Cap API `limit` (for example 1–1000) so a browser cannot load an unbounded
+   run into memory.
+
+2. **Extend, do not replace, the event bus.** In `src/ctf/web/events.ts`, add
+   optional `activity` to `WebEvent` and preserve all current fields and the
+   500-event process buffer. An activity publish performs: normalize →
+   redact → bound → durable append → `main/status.json` update when
+   `agentID === "main"` → normal listener fan-out. Keep persistence outside
+   `WebEventBus` itself if necessary to avoid making every existing
+   `publish()` asynchronous; an injected `AgentActivitySink` may own the
+   append and then call the bus. The chosen ordering must guarantee that the
+   same normalized record/`seq` reaches disk and SSE.
+
+3. **Build one AgentHarness observer.** Add
+   `src/ctf/agent-activity.ts` (or keep the adapter beside `activity.ts`) with
+   `observeHarness(harness, identity, phase, sink) -> unsubscribe`. Consume
+   `harness.subscribe()` events (`before_provider_request`, message
+   lifecycle, `tool_execution_start/update/end`, retry/settled/abort) and
+   map them per §13.10.2. Do not add another hook that competes with policy
+   or submit hooks. Keep per-call start timestamps in a map, coalesce model
+   chunks, and own one 5-second heartbeat timer per running call. Always
+   clear subscriptions/timers on handle disposal.
+
+4. **Instrument both runtime owners.** Add an optional
+   `activitySink`/identity to `MainAgentDeps` and `AgentRunnerDeps`.
+   `MainAgent.harness()` attaches identity `{ agentID: "main", role:
+   "main" }`; `AgentRunner.createHandle()` attaches `{ agentID, root, role:
+   "tree" }`. Turn entry/exit code supplies phase (`task` for tree turns,
+   current controller phase for Main), attempt, and deadline. Instrument
+   scheduler queue/dispatch in `engine.ts`, since a harness cannot observe
+   time spent waiting before `prompt()`. Wire one per-run store/sink from
+   `run.ts` and `web/supervisor.ts`; never instantiate a separate store per
+   agent.
+
+5. **Expose Main and durable history through the API.** Refactor the private
+   transcript reader in `src/ctf/web/api.ts` into a role-neutral helper:
+   recursively discover JSONL, parse invalid lines as today, and accept
+   either `main/sessions/` or a located tree `sessions/` root. Add
+   `/agents/:agentID/transcript` and `/activity`; make the legacy tree route
+   delegate. Extend `forestView()` with `main` and `agentActivity`. Resolve
+   archived runs entirely from disk. Change `listRuns()` freshness to the
+   maximum existing mtime listed in §13.10.3, not only `forest.json`.
+
+6. **Hydrate before following SSE.** In `ui/lib/sse.js` (and the run
+   workspace loader), fetch persisted activity, seed the shared buffer and
+   current-by-agent map, then attach the existing one-SSE-per-run stream.
+   Track the highest activity `seq`; ignore duplicate SSE records and fetch
+   `after=<seq>` after reconnect. Existing events without `activity` have no
+   `seq` and continue down their old path. Do not recreate form controls
+   during hydration or heartbeat refresh.
+
+7. **Upgrade the Events and Forest views.** In
+   `ui/components/eventfeed.js` and `ui/pages/tabs/eventsTab.js`, add the
+   structured columns and Main/Tree + state/type filters while retaining the
+   current string row. In `forestTab.js`, render a Main status band even when
+   `trees` is empty, followed by a compact runtime list for current tree
+   agents. Runtime state, tool elapsed time, last seen, agent forest state,
+   and idea state must be separate labels; never infer one from another.
+   Heartbeat updates should patch only the affected row.
+
+8. **Make Main the graph root.** Change
+   `ui/components/graph.js#setData` to accept `{ main, trees,
+   agentActivity }`, reserve one fixed-size Main node above the existing
+   clusters, and draw dashed edges from Main to each planted tree root.
+   Preserve solid lineage edges, deterministic cluster layout, pan/zoom,
+   first-fit-only behavior, and stable node dimensions. `graphTab.js` routes
+   Main clicks to the unified transcript and updates subtitles/status in
+   place; a heartbeat must not recompute/focus the whole viewport. The empty
+   state now means no Main status is available, not "no trees".
+
+9. **Reuse the transcript renderer.** Extract JSONL entry rendering from
+   `ui/pages/agent.js` into a component used for both roles. Add a Main route
+   such as `#/runs/:id/agents/main`; Main metadata shows phase/runtime/tool
+   and omits tree-only fields. Keep provider-returned thinking collapsible
+   and explicitly sourced from the transcript. Never label a generated
+   summary as hidden thought. Update `app.css` for fixed graph node geometry,
+   wrapping event columns, mobile filters, and reduced-motion behavior, then
+   rebuild `ui-embedded.ts` with the existing frontend build command.
+
+Slice A exit: the Main-only pre-seed state, Main transcript, tree tool
+heartbeat, restart hydration, old events, redaction, freshness, and
+desktop/mobile tests in §18 are green. Run this slice against the reported
+Docker scenario before changing Main behavior and retain the activity log as
+the before-state evidence.
+
+#### Slice B — converge Main from reconnaissance to delegation
+
+**Slice B status: implemented** (budgets, phase controller, hook-enforced
+caps, prompt split, allowlist lock-down, §18 Main-convergence tests). The
+activity emission mentioned in items 11–12 and the Docker acceptance in
+item 15 ride on Slice A and remain open.
+
+10. **Add and plumb Main-only budgets.** Extend `Budgets` and
+    `DEFAULT_BUDGETS` in `tree/types.ts` with the four §13.10.5 keys; let the
+    existing `BUDGET_KEYS` path carry them through `config.ts`, CLI overrides,
+    settings validation, launch overrides, and budget updates. Add labels to
+    `ui/lib/schema.js` and both user manuals. Reject non-positive/non-finite
+    values; require the tool-call limit to be an integer. These values do
+    not alter `agentTurnTimeoutSec`.
+
+11. **Introduce an explicit Main phase controller.** In `main-agent.ts`,
+    replace the generic seed call to `turn()` with `runScout()` and
+    `runRouter()` helpers over the same `MainHandle`. A small phase transition
+    method waits for idle, calls `setActiveTools()` with the exact allowlist,
+    resets phase-local counters/deadline, and emits activity. Keep all tool
+    objects installed once; only active names change. Guard the method so a
+    second Main prompt cannot race the first.
+
+12. **Enforce Scout budgets at runtime.** Count Scout tool executions by
+    `toolCallId` in the existing tool hooks so streaming updates cannot
+    double-count. A valid `submit_seeds` still terminates normally. When the
+    last allowed nonterminal result settles, mark the budget reason, abort
+    Scout, await idle, and enter Router. The 180-second timer follows the
+    same path. Wrap the Main Bash tool's `execute` input so its timeout is
+    clamped to the configured command cap and the remaining Scout deadline;
+    do not rely on the model to provide `timeout`. Clear phase timers and
+    counters in `finally` and on shutdown.
+
+13. **Split seed prompts without losing intake context.** In `prompts.ts`,
+    split `renderSeedGenerationTurn` into a Scout prompt and Router prompt.
+    Scout receives the normalized direction, required description, optional
+    target, confirmed scope, user steering, loaded-skill index, and budgets;
+    it asks for enough reconnaissance to choose entrances and permits early
+    `submit_seeds`. Router states the remaining time/count, points to the
+    same-session observations, forbids more reconnaissance, and requires
+    diverse prioritized seeds. Preserve seed schema/normalization and
+    category-neutral language for Web/Pwn/RE/Crypto/Misc.
+
+14. **Lock Router and Patrol capabilities.** Router activates only
+    `submit_seeds`; its one strict retry is another Router prompt without
+    changing tools. After that, reuse the existing §14.17 direction
+    escalation. `patrolDecision()` activates only `patrol_decision` before
+    every patrol. A steering-triggered re-seed creates a new Scout budget and
+    phase in the same session. Add assertions/tests on active tool names at
+    each prompt boundary so a future refactor cannot accidentally restore
+    the full set during strict retry or patrol.
+
+15. **Verify convergence and non-regression.** Add fake-harness/fake-timer
+    tests for every boundary in §18, then run one Docker acceptance with a
+    normal model and one deterministic non-submitting stub. Confirm from the
+    new activity history that Scout transitions for the stated reason,
+    Router uses the same session, tree agents receive the work, and a tree's
+    long tool is unaffected. Run focused tests after each numbered item;
+    finish with the full suite, tsgo, Biome, frontend build, binary build,
+    attack-image rebuild, and browser smoke.
+
+**Explicit non-goals:** exposing provider-private chain of thought; storing
+unbounded command output in events; using activity as evidence; cancelling
+tree-agent tools at the Main deadline; moving agents to remote workers;
+changing death/revival/flag semantics; removing Main's Bash/read/write/edit
+capability during the bounded Scout phase.
+
+Exit: all §16 F11 and §18 F11 criteria, including the Docker before/after
+acceptance, are satisfied.
+
+### 19.16 Dependencies and Parallelization
 
 ```text
 P0.1 ──────────────► F3
@@ -2100,14 +3044,20 @@ P0.2 ──────────────► F2
 P0.3 ──────────────► F2, F3
 F0 ──► F1 ──► F2 ──► F3 ──► F4 ──► F5 ──► F6 ──► F7 ──► F8
                                              F9 ────────┤ (independent)
-                                             F10 ───────┘ (turn layer)
+                                             F10 ───────┤ (turn layer)
+                                      F7 + F10 ──► F11 ┘ (runtime + UI)
 ```
 
 Solo order is P0 → F0 → … → F8; F9 is independent of F8 and was pulled
 forward on demand (it touches only `tunnel.ts`, `run.ts`, and the attack
 image); F10 is independent of both and touches only the turn layer
 (`agent-runner.ts`, `prompts.ts`, and the failure accounting in
-`engine.ts`). With two hands: F1 (pure algebra) can run in parallel with
+`engine.ts`). F11's UI/API slice requires F7; its lifecycle projection and
+Main convergence build on the stable F10 harness/turn behavior. Within F11,
+the activity store/API and Main-phase prompt/budget tests can be developed in
+parallel after the shared activity types are fixed, but observability is
+integrated and live-smoked before convergence changes land. With two hands:
+F1 (pure algebra) can run in parallel with
 F0+F2; the F5 residue strip can start any time after F3 is green, on a
 separate branch; F6's UI shell can start once F4's event shapes
 stabilize. F7 builds directly on F6's web layer and does not parallelize
@@ -2115,12 +3065,14 @@ with it. F8 follows F7 (its steering path reuses the web console input
 and the §14.17 ask channel); its `wall.ts` half is pure algebra and can
 start any time after F3. F8 and F10 both touch `engine.ts` but disjoint
 regions (patrol/scheduling vs turn outcome handling) and can proceed in
-either order.
+either order. F11 touches `main-agent.ts`, `agent-runner.ts`, web API/events,
+and the three run views, so it should not run concurrently with another
+change in those files without explicit ownership boundaries.
 
 Rough solo total: **4–6 weeks** at the estimates above, dominated by F3
-(F1–F7, F9, and F10 are complete; F8 adds 2–3 days).
+(F1–F7, F9, and F10 are complete; F8 adds 2–3 days and F11 adds 5–7 days).
 
-### 19.16 Risk Register
+### 19.17 Risk Register
 
 | Risk                                    | Early mitigation                                          |
 | --------------------------------------- | --------------------------------------------------------- |
@@ -2141,17 +3093,25 @@ Rough solo total: **4–6 weeks** at the estimates above, dominated by F3
 | wsrx child dies mid-run, target silently vanishes | connection-reset observations surface in evidence; original URL stays in scope constraints; child on the run's abort tree (§14.28) |
 | Salvage continuation balloons the session context | `compact()` before every resume prompt; cross-turn restarts stay fresh (§14.32) |
 | Rejection feedback ignored, model resubmits forever | 3-submit cap per turn, then terminate and partial-merge (§14.30) |
+| Activity log leaks credentials or grows without bound | redact before 2 KiB preview; paged API; no full output in events |
+| Heartbeats create excessive writes/UI churn | 5s tool heartbeat; 1s model coalescing; patch one row; clear timers |
+| Main budget interrupts a useful probe | 180s/12-call Scout; command clamp; same-session Router; configurable values |
+| Router/patrol regains recon tools | `setActiveTools` at every phase boundary; active-name tests on retries |
+| Persisted state looks live after a crash | active-run flag + last-observed timestamp; never infer liveness from history |
 
-## 20. V2 Candidates
+## 20. Follow-ups and Adopted Designs
 
 Accepted-in-principle directions that are deliberately **not** in v1. Each
 entry records the design as agreed, so adoption later is an implementation
 task, not a redesign.
 
+Section 20.1 is now adopted; the remaining entries are follow-ups.
+
 ### 20.1 Level-synchronized bottom-up synthesis (聚合轮)
 
-**Status:** v2 candidate. Replaces the open refill question (§5.2) with a
-structured synthesis turn; nothing else in the protocol changes.
+**Status:** implemented. The open refill question (§5.2) is now a bounded,
+evidence-scored synthesis turn; the scheduler kind remains `refill` for runtime
+compatibility.
 
 **Background.** v1 implements GoT-style generation (decompose), refinement
 (re-think / refill), and evaluation-driven search (death percolation), but
@@ -2196,15 +3156,10 @@ auditability intact; cross-tree isolation (§2.7) untouched. Supersedes the
 earlier multi-parent "synthesis node" (DAG-edge) idea, which was rejected
 in favor of this form.
 
-**Implementation surface when adopted:** tree module gains
-`synthesisViable` + subtree-`refs` validation (F1-sized change); worker
-prompt contract gains the synthesis-turn renderer (F3-sized); test matrix
-gains synthesis accept/reject/scope/cap cases (§18).
-
-**Why deferred:** v1 must prove the core loop first; synthesis adds an LLM
-turn at every death barrier, and its scoring prompt needs real-run data to
-tune. **Adoption trigger:** post-mortems of real runs showing losses where
-two chains' partial results were never combined.
+**Implementation:** `tree/synthesis.ts` supplies subtree discovery, evidence
+selection, scope checks, and the zero-evidence pre-filter; `merge.ts` validates
+idea evidence; the turn renderer requires one cited continuation or exhaustion;
+the engine re-enforces the rule after the submit retry cap before merging.
 
 ### 20.2 Prompt diet: schema-as-docs and a field-ops skill
 
@@ -2254,3 +3209,408 @@ Already deferred in-place; listed here for completeness:
 - Per-chain budget grants (§9) — if trees prove lopsided.
 - Text-parse fallback for turn output (§14.23) — only if live runs show
   models struggling with `submit_turn_result`.
+
+## 21. Pentest Architecture Upgrade Matrix
+
+The following capabilities are current implementation, in the requested
+sequence:
+
+1. **Structured global fact sharing:** only evidence-backed `fact` records
+   cross tree boundaries; observations, claims, plans, and free reasoning stay
+   isolated. Fact evidence input is loose-on-input/strict-on-storage: entries
+   are record IDs already on the tree, or inline `{quote}` excerpts that the
+   engine files as `observation` records on the author's tree and cites in
+   their place — stored facts always reference real records.
+2. **Asset graph + execution tree:** `buildAssetGraph` projects shared facts;
+   the recursive forest remains the single-parent execution model.
+3. **Cross-chain synthesis:** death barriers expose bounded descendant evidence
+   and accept at most one cited continuation.
+4. **Deterministic campaign control:** `controlCampaign` owns stalled wakes,
+   backlog planting, capacity, and exhaustion closure; Main is advisory.
+5. **Live steering:** global or tree-targeted operator directions persist in
+   `Forest.directions`, enter projections, and wake the target chain.
+6. **Hard-wall detection:** confirmed structured blocker facts must converge
+   across every live tree before scheduling pauses for operator resolution.
+7. **Tool evidence:** tool results are captured by the orchestrator as bounded,
+   redacted, SHA-256-addressed `tool-evidence` records.
+8. **Flag state separation:** blackboard records are candidates; deterministic
+   gate results live in `flagVerifications`; pending/rejected/confirmed states
+   are operator-layer entities. Terminal verification fails closed and all
+   confirmed multi-slots must reproduce.
+9. **Category protocols:** web, pwn, RE, crypto, misc, and pentest receive
+   category doctrine, recommended skills, and proof-source rules.
+10. **Skill expansion:** bundled network, web, pwn, RE, crypto, forensics,
+    privilege-escalation, and lateral-movement playbooks ship in the binary.
+11. **Campaign state machine:** `seeding`, `running`, `paused-hard-wall`,
+    `awaiting-operator`, `terminal`, `finished`, and `aborted` persist in the
+    manifest.
+12. **Credential/Session entities:** secret-safe credential references and
+    session lifecycle entities project into the asset graph; raw secrets are
+    rejected from shared facts.
+13. **Container boundary:** host-launched pentest command execution defaults to
+    required Docker isolation using the existing `ze-agent-attack:latest`
+    runtime with an overridden `/bin/bash` entrypoint, read-only workspace,
+    isolated writable scratch, dropped capabilities, pentest-only `NET_RAW` /
+    `NET_ADMIN`, no-new-privileges, PID/CPU/memory limits, tmpfs, and non-host
+    networking. The Compose deployment sets `ZE_CONTAINER_MODE=off` because
+    ze-agent already runs inside the attack-runtime boundary; this avoids a
+     host Docker socket and invalid nested bind-mount paths.
+
+## 22. Generational Agents and Layered Private Memory
+
+**Status:** adopted design; implementation follow-up. This section defines the
+context-growth solution for long-running CTF and pentest agents. It preserves
+cross-tree thought isolation: agents collaborate through cited structured facts,
+never copied free-form reasoning or complete transcripts.
+
+### 22.1 Lifetime model
+
+A persistent child session eventually accumulates tool output, failed payloads,
+decompiler listings, repeated hypotheses, and retry history. Summarizing it into
+another prose message only postpones the failure: the summary grows, loses
+provenance, and may reintroduce rejected ideas as facts.
+
+The logical agent and its LLM conversation therefore have different lifetimes.
+The agent remains `t1/a0` while disposable model sessions become epochs:
+
+```text
+t1/a0/e1 -> private checkpoint -> t1/a0/e2 -> private checkpoint -> ...
+```
+
+### 22.2 Four memory layers
+
+1. **Working window:** the most recent 24--40 messages or 60k--100k tokens.
+2. **Tree-private checkpoint:** structured conclusions and work state, readable
+   only inside the same execution tree; no hidden chain-of-thought transcript.
+3. **Shared facts and asset graph:** only the evidence-backed fact whitelist may
+   cross trees, retrieved from the current asset and direct dependencies.
+4. **Artifact store:** large logs, binaries, source, captures, decompilation, and
+   exploits stay on disk; prompts receive paths, hashes, record IDs, and excerpts.
+
+The private checkpoint contract is:
+
+```ts
+interface TreeCheckpoint {
+  objective: string;
+  confirmedFindings: readonly CitedFinding[];
+  rejectedHypotheses: readonly CitedRejection[];
+  attemptedActions: readonly CitedAction[];
+  unresolvedQuestions: readonly string[];
+  nextActions: readonly string[];
+  artifactRefs: readonly ArtifactRef[];
+  scopeWarnings: readonly string[];
+}
+```
+
+Every finding, rejection, and attempted action must cite a blackboard record,
+tool-evidence record, or artifact. Failed attempts become structured rejection
+records; their conversational explanation is not promoted into memory.
+
+### 22.3 Epoch rollover
+
+Before retirement, an epoch writes an incremental checkpoint whose references
+are validated and persisted beside the private session. The next epoch receives
+the confirmed scope, current execution node, checkpoint, relevant asset-graph
+facts, a small recent window, and cited artifact excerpts. Retired JSONL remains
+on disk for audit/writeup but is never injected wholesale.
+
+```text
+soft       55%  update the checkpoint
+hard       70%  finish the current safe action and roll epochs
+emergency  82%  stop starting tools and force handoff
+```
+
+Rollover may also occur after 30--50 tool calls, 20--30 minutes, repeated turns
+without new evidence, an attack-direction change, or a reconnaissance ->
+exploitation -> verification transition.
+
+### 22.4 Retrieval and invariants
+
+Retrieval starts from the current host, service, file, function, credential/
+session, or vulnerability-class node and expands only to direct dependencies.
+Every handoff preserves authorization scope, flag format and proof policy,
+remaining platform attempts and review threshold, rejected/submitted candidate
+hashes, confirmed endpoint and credential/session references, current execution
+node, hard-wall state, operator directions, and dangerous-operation constraints.
+
+The rule is: **do not replace a long conversation with another long prose
+summary**. Use short working context, cited private state, graph-selected facts,
+artifact references, and disposable epochs.
+
+## 23. DASCTF Platform Campaign Integration
+
+**Status:** implemented as the first concrete adapter. The current code follows
+`api_doc.md` and keeps competition credentials outside challenge-agent
+contexts. It is the compatibility baseline for the generic Platform Skill
+design in §24, not the intended long-term one-platform-only architecture.
+
+### 23.1 Trust and process boundary
+
+A deterministic `PlatformCampaign` coordinator is the only component that owns
+the platform AccessKey and calls the competition API. It discovers challenges,
+prepares environments, downloads attachments, launches runs, watches candidate
+flags, submits answers, and reconciles solved state. Challenge main/tree/verify
+agents receive challenge data and local attachment paths, but never receive the
+AccessKey and never submit directly.
+
+Each open unsolved challenge becomes an independent run with `maxTrees: 1`.
+This expresses the platform's one-challenge/one-solving-tree model while
+retaining recursive decomposition inside that tree.
+
+### 23.2 API mapping
+
+The typed client prefixes requests with `/slab-match/api/v1/agent` and sends
+`X-Agent-AccessKey`:
+
+| `api_doc.md` endpoint | Integration behavior |
+| --- | --- |
+| `GET /ctf/exercise-list` | Discovers categories/challenges, maps them to `web`, `pwn`, `re`, `crypto`, `misc`, or `pentest`, and synchronizes `hasSolved`. |
+| `GET /ctf/exercise?exerciseId=...` | Reads the statement, environment state, endpoints, accounts, port/proxy mappings, and attachments. |
+| `POST /ctf/build-exercise-env` | Starts an environment when required; detail polling waits for usable endpoints. |
+| `GET /match/notice/now-list` | Imports current notices into campaign state and challenge constraints. |
+| `POST /answer-panel/answer` | Submits normalized flag content and records the platform verdict. |
+
+The documented match-info, score overview, notice-detail, and environment-
+recovery endpoints are not required by the current solve loop and are not yet
+wired into `PlatformClient`. They can be added inside the adapter without
+changing the orchestration architecture.
+
+The live service exposed both the documented `attachment.files[]` shape and a
+single attachment object; the parser accepts both. Calls are serialized with a
+minimum interval, and HTTP 429 retries honor `Retry-After` or exponential
+backoff. Transport failures remain errors and are never treated as wrong flags.
+
+### 23.3 Challenge launch and exact model gateway
+
+The coordinator converts platform detail into normal run intake: description
+becomes the statement; endpoints, accounts, proxy mappings, expiry, notices,
+and downloaded files become constraints; and the mapped category selects its
+protocol and skills. Platform runs use the user-selected `platformModel.model`
+for main/tree/verify.
+
+The platform model accepts `baseUrlMode: "base"` or `"exact"`. Exact mode treats
+the configured Gateway URL as the complete request URL; base mode lets the
+selected OpenAI-like or Anthropic-like adapter append its standard path. Model
+credentials stay in supervisor configuration and are passed only to transport.
+
+### 23.4 Automatic flag submission
+
+The coordinator observes both live pending candidates and terminal verified
+flags from the run result or persisted `forest.json`. All candidates use one
+submission path, deduplicated by the SHA-256 hash of normalized flag content.
+Plaintext flags and credentials are not persisted in campaign state.
+
+Platform `hasSolved`, not local run completion, is the source of truth. A local
+flag alone never marks a challenge solved; list/detail reconciliation can do so
+after an accepted submission or a restart.
+
+Submission is automatic while the known remaining-attempt count is greater
+than `platform.manualReviewRemainingAttempts` (default 5). At or below the
+threshold, the candidate enters `awaiting-review` and the operator confirms it
+through the platform page or `POST /api/platform/exercises/:id/submit`. A value
+of `0` postpones review until the final known attempt. Platform rejection text
+is parsed for an updated remaining count; network failures do not consume the
+candidate as a rejection.
+
+### 23.5 Persistence and control plane
+
+Campaign state stores challenge IDs, categories, run IDs, statuses, candidate
+hashes, attempt counts, notices, and submission outcomes. It excludes the
+platform AccessKey, model API key, and plaintext flags. The supervisor exposes
+`GET /api/platform`, start/stop/sync actions, and reviewed submission; the Mixed
+Challenges page is a view/controller over those routes.
+
+### 23.6 Per-exercise lifecycle and concurrency
+
+The mixed campaign exposes `start`, `pause`, `resume`, and `close` per exercise.
+Pause is an engine scheduling gate: an already in-flight turn may settle, but
+the pump and main patrol start no further work until resume. The same run ID,
+forest, sessions, queue, and blackboards remain attached. Close aborts the run,
+persists the exercise as `closed`, and prevents polling from relaunching it;
+start explicitly clears that terminal control state and creates a fresh run.
+
+`platform.maxConcurrentExercises` is a validated integer from 1 to 32 (default
+2). In platform mode it supplies the supervisor run cap, so paused runs still
+consume a slot while closed and completed runs do not.
+
+## 24. Portable Platform Skill Standard
+
+**Status:** initial runtime implemented. Skill import, manifest parsing, generic
+client execution, DASCTF compatibility mode, shadow comparison, configurable
+platform models, and required-skill prompt injection are present. Strict tool-
+hook enforcement of the first `load_skill` call remains a follow-up. A competition platform
+must be installable as one uploaded `SKILL.md` instead of requiring platform-
+specific TypeScript changes. The file has two consumers with separate trust
+levels:
+
+- the **Agent** loads the Markdown instructions through `load_skill` to learn
+  platform semantics, workflow, flag rules, and operator constraints; and
+- the **Platform Coordinator** parses one restricted machine manifest embedded
+  in the file and performs authenticated HTTP deterministically.
+
+The Markdown never receives credential values and cannot execute JavaScript,
+shell, templates with arbitrary evaluation, or unrestricted HTTP requests.
+
+### 24.1 Single-file contract
+
+The file uses normal ze-agent Skill frontmatter. `description` is the automatic
+trigger surface and must state that the skill applies when a user configures or
+runs the named platform:
+
+```markdown
+---
+name: platform-example
+description: Operate Example CTF through its Agent API. Use when the configured
+  platform skill is platform-example or the target host matches Example CTF.
+---
+```
+
+The body must contain these human-readable sections:
+
+1. **Platform identity:** names, supported API version, and host-match hints.
+2. **Competition workflow:** discover, inspect, initialize, poll, solve, submit,
+   reconcile, and optionally recover.
+3. **Challenge interpretation:** category mapping, endpoint/account semantics,
+   attachment handling, notices, and flag format.
+4. **Submission policy:** normalization, accepted/rejected meaning, remaining-
+   attempt extraction, and when manual review is required.
+5. **Safety constraints:** authorization boundary, credential non-disclosure,
+   rate limits, allowed attachment hosts, and destructive-operation rules.
+6. **Machine manifest:** exactly one fenced `ze-agent-platform` JSON object.
+
+### 24.2 Machine manifest
+
+The minimum v1 manifest shape is:
+
+```ze-agent-platform
+{
+  "schemaVersion": 1,
+  "platformId": "example-ctf",
+  "displayName": "Example CTF",
+  "auth": { "placement": "header", "name": "X-Agent-AccessKey" },
+  "transport": {
+    "apiPrefix": "/api/v1/agent",
+    "minimumIntervalMs": 1500,
+    "maxRetries": 5
+  },
+  "operations": {
+    "listExercises": { "method": "GET", "path": "/ctf/exercise-list" },
+    "getExercise": {
+      "method": "GET",
+      "path": "/ctf/exercise",
+      "query": { "exerciseId": "${exerciseId}" }
+    },
+    "startEnvironment": {
+      "method": "POST",
+      "path": "/ctf/build-exercise-env",
+      "body": { "exerciseId": "${exerciseId}" }
+    },
+    "listNotices": { "method": "GET", "path": "/match/notice/now-list" },
+    "submitFlag": {
+      "method": "POST",
+      "path": "/answer-panel/answer",
+      "body": { "exerciseId": "${exerciseId}", "flag": "${flag}" }
+    }
+  },
+  "mapping": {
+    "exerciseList": { "mode": "grouped", "groups": "$", "items": "corpus" },
+    "fields": {
+      "groupName": "name",
+      "exerciseId": "id",
+      "exerciseName": "name",
+      "isOpen": "isOpen",
+      "hasSolved": "hasSolved"
+    },
+    "detail": {
+      "description": "description",
+      "attachments": "attachment",
+      "endpoints": "endpoints",
+      "isNeedInit": "isNeedInit",
+      "isNeedCheck": "isNeedCheck"
+    },
+    "submission": { "accepted": "isCorrect", "message": "message" }
+  },
+  "flag": {
+    "acceptedPatterns": ["^(?:flag|EXAMPLE)\\{[^{}]+\\}$"],
+    "submitInnerValue": true,
+    "manualReviewRemainingAttemptsDefault": 5
+  }
+}
+```
+
+Path selectors use a deliberately small property/index grammar, not JSONPath
+scripts. Operation methods are limited to `GET` and `POST`; paths must be
+relative; substitution variables come from a fixed allowlist such as
+`exerciseId` and `flag`; authentication comes only from supervisor settings.
+The parser rejects duplicate manifests, unknown top-level keys, absolute
+operation URLs, unsupported methods, executable expressions, and secret-like
+values in the file.
+
+### 24.3 Installation and selection
+
+The dedicated **Mixed Platform** page owns the **Import Platform Skill** input. Import performs
+the following deterministic steps:
+
+1. read one Markdown file with a bounded size;
+2. validate Skill frontmatter and the embedded manifest;
+3. reject names that escape `~/.ze-agent/skills/`;
+4. write it atomically to `~/.ze-agent/skills/<name>/SKILL.md` with a `.bak`;
+5. rediscover the Skill index; and
+6. make its name selectable as `platform.skill`.
+
+`serverHost`, AccessKey, model Gateway URL, and model API key remain settings,
+never Skill contents. One Skill can therefore be reused with development,
+qualification, and final-event hosts without editing the Markdown.
+
+Selection is explicit first and heuristic second. `platform.skill` wins. When
+it is absent, the supervisor may match the configured host against exactly one
+installed manifest. Zero matches is a configuration error; multiple matches
+require operator selection. The model is never allowed to choose which Skill
+receives a credential.
+
+The same page can upload bounded Markdown, text, or JSON API documentation and
+ask the separately configured platform model to produce a draft. The API
+document is delimited as untrusted data; platform/model credentials are never
+included. Generation terminates through one structured tool result, renders an
+editable `SKILL.md`, and immediately runs the same deterministic parser used by
+installation. Reported unresolved fields disable installation until the
+operator explicitly confirms that they were reviewed.
+
+The parser accepts only the v1 top-level keys shown above, exact operation and
+transport key sets, safe relative paths, string-valued query/body maps, the
+`${exerciseId}` and `${flag}` variable allowlist, bounded integer retry/rate
+settings, safe dotted mapping selectors, compilable flag regexes, and no
+secret-like values. This keeps generated Markdown advisory while the executable
+HTTP contract remains a narrow, deterministic data structure.
+
+### 24.4 Automatic Agent invocation
+
+After the coordinator selects a Platform Skill, every platform-launched run
+records its name in the constraints as a required Skill. Main Scout and tree
+prompts explicitly require `load_skill(<platform-skill>)` before reconnaissance
+or execution. Strict runtime rejection of other first actions is the remaining
+hardening step. Children can load the full Skill when their step needs
+platform-specific semantics.
+
+This is intentional invocation rather than keyword luck: configuration selects
+the Skill and the prompt names the exact required call. Once hard enforcement
+lands, runtime policy will also verify it was loaded. The
+Agent uses the prose instructions to interpret the platform, while discovery,
+environment lifecycle, attachment retrieval, and flag submission stay in the
+deterministic coordinator using the manifest.
+
+### 24.5 Migration from the current adapter
+
+The existing DASCTF client becomes the reference conformance fixture:
+
+1. express its endpoint and mapping behavior in a credential-free
+   `platform-dasctf/SKILL.md`;
+2. run the generic client and current typed client against the same mocked
+   `api_doc.md` responses;
+3. require identical normalized exercises, environment decisions, notices,
+   attachment metadata, flag payloads, and attempt counts;
+4. switch `PlatformCampaign` to the generic client; and
+5. delete the DASCTF-only mapping code only after the conformance suite passes.
+
+This preserves the already-debugged behavior while making future platform
+support a validated Skill upload rather than a code fork.

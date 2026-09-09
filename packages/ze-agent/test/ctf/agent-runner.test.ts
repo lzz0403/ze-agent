@@ -31,6 +31,8 @@ import {
 } from "./fakes.ts";
 
 const SCOPE: ConfirmedScope = {
+	category: "web",
+	description: "Probe the authorized web target",
 	target: "https://target.htb",
 	allowed: ["10.10.10.0/24", "extra.htb"],
 	constraints: [],
@@ -79,6 +81,29 @@ function makeRunner(scripts: Parameters<typeof createScriptedModels>[0], skills 
 }
 
 describe("runTurn — the §14.12 turn contract", () => {
+	it("captures bounded, hashed tool evidence outside model-authored observations", async () => {
+		const { runner } = makeRunner({
+			"t1/a0": [
+				() =>
+					fauxAssistantMessage(fauxToolCall("bash", { command: "printf tool-proof" }, { id: "bash-1" }), {
+						stopReason: "toolUse",
+					}),
+				submit({ action: "executed" }),
+			],
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "collect evidence");
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.toolEvidence).toHaveLength(1);
+		expect(outcome.toolEvidence[0]).toMatchObject({
+			tool: "bash",
+			input: '{"command":"printf tool-proof"}',
+			outputPreview: "tool-proof",
+			isError: false,
+		});
+		expect(outcome.toolEvidence[0].outputSha256).toMatch(/^[0-9a-f]{64}$/);
+	});
+
 	it("captures submit_turn_result details via the hook and ends the turn", async () => {
 		const { runner } = makeRunner({
 			"t1/a0": [submit({ action: "executed", observations: [{ summary: "port 80 open", source: "remote" }] })],
@@ -216,6 +241,21 @@ describe("policy hooks (§13.6, §14.4)", () => {
 });
 
 describe("scope parsing", () => {
+	it("does not gate networking when no target is configured (description-driven scope)", () => {
+		const local: ConfirmedScope = {
+			category: "re",
+			description: "Reverse the local chall binary",
+			allowed: ["example.com"],
+			constraints: [],
+		};
+		expect(scopeViolation("file ./chall", local)).toBeUndefined();
+		expect(scopeViolation("strings ./chall", local)).toBeUndefined();
+		// §17 gates only DEFINED scopes: with no explicit target the agent
+		// derives it from the challenge description, so network stays open.
+		expect(scopeViolation("curl https://example.com", local)).toBeUndefined();
+		expect(createPolicyHook(local)({ toolName: "bash", input: { command: "nmap 127.0.0.1" } })).toBeUndefined();
+	});
+
 	it("extracts URL hosts, IPv4 literals, and bare domains for network tools", () => {
 		expect(extractHosts("curl -s https://user:pw@target.htb:8080/x")).toContain("target.htb");
 		expect(extractHosts("nmap -sV 10.0.0.1 10.0.0.2")).toEqual(["10.0.0.1", "10.0.0.2"]);

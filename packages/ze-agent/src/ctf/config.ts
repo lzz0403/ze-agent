@@ -12,10 +12,16 @@
  *     "treeModel": "...",
  *     "verifyModel": "...",
  *     "baseUrl": "https://api.kimi.com/coding",  // endpoint (§14.18)
+ *     "api": "anthropic",                 // wire protocol: "anthropic" (default)
+ *                                         // or "openai" (chat/completions-compatible)
  *     "token": "…",                         // direct token (prefer "credentials")
  *     "credentials": "<path-to-json>",      // credentials file with access_token
  *     "webPort": 4317,
- *     "maxConcurrentRuns": 2                // supervisor run cap (§13.9, F7)
+ *     "maxConcurrentRuns": 2,               // supervisor run cap (§13.9, F7)
+ *     "toolWorker": { "mode": "auto", "image": "ze-agent-attack:latest" }
+ *                                         // tool worker: "auto" (docker when
+ *                                         // available, else local), "local",
+ *                                         // or "docker" (docker-worker-plan §3.2)
  *   }
  *
  * Model/API precedence (§14.18): CLI `--model` > config > ZE_* env > built-in
@@ -33,16 +39,50 @@ import { CONFIG_DIR_NAME } from "../config.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
 
 export interface ZeAgentConfig {
+	readonly mode?: "normal" | "platform";
 	readonly budgets?: Partial<Budgets>;
 	readonly model?: string;
 	readonly mainModel?: string;
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
 	readonly baseUrl?: string;
+	readonly baseUrlMode?: "base" | "exact";
+	readonly api?: "openai" | "anthropic";
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
 	readonly maxConcurrentRuns?: number;
+	readonly platform?: PlatformSettings;
+	readonly platformModel?: PlatformModelSettings;
+	readonly toolWorker?: ToolWorkerSettings;
+}
+
+/** Tool-worker settings (docker-worker-plan §3.2): bash execution surface. */
+export interface ToolWorkerSettings {
+	/** "auto": docker when the daemon+image are reachable, else local. */
+	readonly mode?: "auto" | "local" | "docker";
+	/** Worker image; defaults to ze-agent-attack:latest. */
+	readonly image?: string;
+}
+
+export interface PlatformSettings {
+	readonly serverHost: string;
+	readonly accessKey: string;
+	readonly adapter?: "dasctf" | "skill" | "compare";
+	readonly skill?: string;
+	readonly pollIntervalSec?: number;
+	readonly autoStartEnvironments?: boolean;
+	readonly manualReviewRemainingAttempts?: number;
+	readonly maxConcurrentExercises?: number;
+}
+
+export interface PlatformModelSettings {
+	readonly model: string;
+	readonly baseUrl: string;
+	readonly baseUrlMode: "base" | "exact";
+	readonly api: "openai" | "anthropic";
+	readonly token?: string;
+	readonly credentials?: string;
 }
 
 /** All problems found while reading config, reported together. */
@@ -86,17 +126,27 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 	}
 	const doc = raw as Record<string, unknown>;
 	const config: {
+		mode?: "normal" | "platform";
 		budgets?: Partial<Budgets>;
 		model?: string;
 		mainModel?: string;
 		treeModel?: string;
 		verifyModel?: string;
 		baseUrl?: string;
+		baseUrlMode?: "base" | "exact";
+		api?: "openai" | "anthropic";
 		token?: string;
 		credentials?: string;
 		webPort?: number;
 		maxConcurrentRuns?: number;
+		platform?: PlatformSettings;
+		platformModel?: PlatformModelSettings;
+		toolWorker?: ToolWorkerSettings;
 	} = {};
+
+	if (doc.mode !== undefined && doc.mode !== "normal" && doc.mode !== "platform")
+		problems.push(`${origin}: "mode" must be "normal" or "platform"`);
+	if (doc.mode === "normal" || doc.mode === "platform") config.mode = doc.mode;
 
 	if (doc.budgets !== undefined) {
 		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
@@ -136,6 +186,23 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			config.baseUrl = doc.baseUrl;
 		}
 	}
+	if (doc.baseUrlMode !== undefined) {
+		if (doc.baseUrlMode !== "base" && doc.baseUrlMode !== "exact") {
+			problems.push(`${origin}: "baseUrlMode" must be "base" or "exact"`);
+		} else {
+			config.baseUrlMode = doc.baseUrlMode;
+		}
+	}
+	if (doc.baseUrlMode === "exact" && config.baseUrl === undefined) {
+		problems.push(`${origin}: "baseUrlMode" "exact" requires "baseUrl"`);
+	}
+	if (doc.api !== undefined) {
+		if (doc.api !== "openai" && doc.api !== "anthropic") {
+			problems.push(`${origin}: "api" must be "openai" or "anthropic"`);
+		} else {
+			config.api = doc.api;
+		}
+	}
 	for (const field of ["token", "credentials"] as const) {
 		const value = doc[field];
 		if (value === undefined) continue;
@@ -168,8 +235,153 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			config.maxConcurrentRuns = doc.maxConcurrentRuns;
 		}
 	}
+	if (doc.toolWorker !== undefined) {
+		if (typeof doc.toolWorker !== "object" || doc.toolWorker === null || Array.isArray(doc.toolWorker)) {
+			problems.push(`${origin}: "toolWorker" must be an object ({ mode?, image? })`);
+		} else {
+			const toolWorker = doc.toolWorker as Record<string, unknown>;
+			const parsed: { mode?: "auto" | "local" | "docker"; image?: string } = {};
+			if (toolWorker.mode !== undefined) {
+				if (toolWorker.mode !== "auto" && toolWorker.mode !== "local" && toolWorker.mode !== "docker") {
+					problems.push(`${origin}: "toolWorker.mode" must be "auto", "local", or "docker"`);
+				} else {
+					parsed.mode = toolWorker.mode;
+				}
+			}
+			if (toolWorker.image !== undefined) {
+				if (typeof toolWorker.image !== "string" || toolWorker.image.trim() === "") {
+					problems.push(`${origin}: "toolWorker.image" must be a non-empty string`);
+				} else {
+					parsed.image = toolWorker.image.trim();
+				}
+			}
+			if (parsed.mode !== undefined || parsed.image !== undefined) config.toolWorker = parsed;
+		}
+	}
+	if (doc.platform !== undefined) {
+		if (typeof doc.platform !== "object" || doc.platform === null || Array.isArray(doc.platform)) {
+			problems.push(`${origin}: "platform" must be an object`);
+		} else {
+			const platform = doc.platform as Record<string, unknown>;
+			const serverHost = platform.serverHost;
+			const accessKey = platform.accessKey;
+			const adapter = platform.adapter;
+			const skill = platform.skill;
+			const pollIntervalSec = platform.pollIntervalSec;
+			const autoStartEnvironments = platform.autoStartEnvironments;
+			const manualReviewRemainingAttempts = platform.manualReviewRemainingAttempts;
+			const maxConcurrentExercises = platform.maxConcurrentExercises;
+			if (typeof serverHost !== "string" || !/^https?:\/\/\S+$/.test(serverHost))
+				problems.push(`${origin}: "platform.serverHost" must be an http(s) URL`);
+			if (typeof accessKey !== "string" || accessKey.trim() === "")
+				problems.push(`${origin}: "platform.accessKey" must be a non-empty string`);
+			if (adapter !== undefined && adapter !== "dasctf" && adapter !== "skill" && adapter !== "compare")
+				problems.push(`${origin}: "platform.adapter" must be "dasctf", "skill", or "compare"`);
+			if (skill !== undefined && (typeof skill !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(skill)))
+				problems.push(`${origin}: "platform.skill" must be a lowercase skill name`);
+			if ((adapter === "skill" || adapter === "compare") && typeof skill !== "string")
+				problems.push(`${origin}: "platform.skill" is required for adapter ${String(adapter)}`);
+			if (
+				pollIntervalSec !== undefined &&
+				(typeof pollIntervalSec !== "number" || !Number.isInteger(pollIntervalSec) || pollIntervalSec < 5)
+			)
+				problems.push(`${origin}: "platform.pollIntervalSec" must be an integer of at least 5`);
+			if (autoStartEnvironments !== undefined && typeof autoStartEnvironments !== "boolean")
+				problems.push(`${origin}: "platform.autoStartEnvironments" must be boolean`);
+			if (
+				manualReviewRemainingAttempts !== undefined &&
+				(typeof manualReviewRemainingAttempts !== "number" ||
+					!Number.isInteger(manualReviewRemainingAttempts) ||
+					manualReviewRemainingAttempts < 0 ||
+					manualReviewRemainingAttempts > 49)
+			)
+				problems.push(`${origin}: "platform.manualReviewRemainingAttempts" must be an integer from 0 to 49`);
+			if (
+				maxConcurrentExercises !== undefined &&
+				(typeof maxConcurrentExercises !== "number" ||
+					!Number.isInteger(maxConcurrentExercises) ||
+					maxConcurrentExercises < 1 ||
+					maxConcurrentExercises > 32)
+			)
+				problems.push(`${origin}: "platform.maxConcurrentExercises" must be an integer from 1 to 32`);
+			if (
+				typeof serverHost === "string" &&
+				/^https?:\/\/\S+$/.test(serverHost) &&
+				typeof accessKey === "string" &&
+				accessKey.trim() !== "" &&
+				(pollIntervalSec === undefined ||
+					(typeof pollIntervalSec === "number" && Number.isInteger(pollIntervalSec) && pollIntervalSec >= 5)) &&
+				(autoStartEnvironments === undefined || typeof autoStartEnvironments === "boolean") &&
+				(manualReviewRemainingAttempts === undefined ||
+					(typeof manualReviewRemainingAttempts === "number" &&
+						Number.isInteger(manualReviewRemainingAttempts) &&
+						manualReviewRemainingAttempts >= 0 &&
+						manualReviewRemainingAttempts <= 49)) &&
+				(maxConcurrentExercises === undefined ||
+					(typeof maxConcurrentExercises === "number" &&
+						Number.isInteger(maxConcurrentExercises) &&
+						maxConcurrentExercises >= 1 &&
+						maxConcurrentExercises <= 32))
+			) {
+				config.platform = {
+					serverHost,
+					accessKey,
+					...(adapter === "dasctf" || adapter === "skill" || adapter === "compare" ? { adapter } : {}),
+					...(typeof skill === "string" ? { skill } : {}),
+					...(typeof pollIntervalSec === "number" ? { pollIntervalSec } : {}),
+					...(typeof autoStartEnvironments === "boolean" ? { autoStartEnvironments } : {}),
+					...(typeof manualReviewRemainingAttempts === "number" ? { manualReviewRemainingAttempts } : {}),
+					...(typeof maxConcurrentExercises === "number" ? { maxConcurrentExercises } : {}),
+				};
+			}
+		}
+	}
+	if (doc.platformModel !== undefined) {
+		if (typeof doc.platformModel !== "object" || doc.platformModel === null || Array.isArray(doc.platformModel)) {
+			problems.push(`${origin}: "platformModel" must be an object`);
+		} else {
+			const model = doc.platformModel as Record<string, unknown>;
+			if (typeof model.model !== "string" || model.model.trim() === "")
+				problems.push(`${origin}: "platformModel.model" must be a non-empty string`);
+			if (typeof model.baseUrl !== "string" || !/^https?:\/\/\S+$/.test(model.baseUrl))
+				problems.push(`${origin}: "platformModel.baseUrl" must be an http(s) URL`);
+			if (model.baseUrlMode !== "base" && model.baseUrlMode !== "exact")
+				problems.push(`${origin}: "platformModel.baseUrlMode" must be "base" or "exact"`);
+			if (model.api !== "openai" && model.api !== "anthropic")
+				problems.push(`${origin}: "platformModel.api" must be "openai" or "anthropic"`);
+			if (model.token !== undefined && (typeof model.token !== "string" || model.token.trim() === ""))
+				problems.push(`${origin}: "platformModel.token" must be a non-empty string`);
+			if (
+				model.credentials !== undefined &&
+				(typeof model.credentials !== "string" || model.credentials.trim() === "")
+			)
+				problems.push(`${origin}: "platformModel.credentials" must be a non-empty string`);
+			if (model.token === undefined && model.credentials === undefined)
+				problems.push(`${origin}: "platformModel" requires token or credentials`);
+			if (
+				typeof model.model === "string" &&
+				model.model.trim() !== "" &&
+				typeof model.baseUrl === "string" &&
+				/^https?:\/\/\S+$/.test(model.baseUrl) &&
+				(model.baseUrlMode === "base" || model.baseUrlMode === "exact") &&
+				(model.api === "openai" || model.api === "anthropic") &&
+				((typeof model.token === "string" && model.token.trim() !== "") ||
+					(typeof model.credentials === "string" && model.credentials.trim() !== ""))
+			) {
+				config.platformModel = {
+					model: model.model,
+					baseUrl: model.baseUrl,
+					baseUrlMode: model.baseUrlMode,
+					api: model.api,
+					...(typeof model.token === "string" ? { token: model.token } : {}),
+					...(typeof model.credentials === "string" ? { credentials: model.credentials } : {}),
+				};
+			}
+		}
+	}
 
 	if (problems.length > 0) throw new ConfigError(problems);
+	if (config.mode === undefined) config.mode = config.platform === undefined ? "normal" : "platform";
 	return config;
 }
 
@@ -248,16 +460,21 @@ export interface ResolveBudgetsOptions {
 }
 
 export interface ResolvedConfig {
+	readonly mode: "normal" | "platform";
 	readonly budgets: Budgets;
 	readonly model?: string;
 	readonly mainModel?: string;
 	readonly treeModel?: string;
 	readonly verifyModel?: string;
 	readonly baseUrl?: string;
+	readonly baseUrlMode?: "base" | "exact";
+	readonly api?: "openai" | "anthropic";
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
 	readonly maxConcurrentRuns?: number;
+	readonly platform?: PlatformSettings;
+	readonly platformModel?: PlatformModelSettings;
 	/** The full parsed config file (undefined when no file was found/given). */
 	readonly file?: ZeAgentConfig;
 	/** Where `file` came from. */
@@ -349,16 +566,21 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 
 	if (problems.length > 0) throw new ConfigError(problems);
 	return {
+		mode: file?.mode ?? (file?.platform === undefined ? "normal" : "platform"),
 		budgets: { ...DEFAULT_BUDGETS, ...file?.budgets, ...cli },
 		...(file?.model !== undefined ? { model: file.model } : {}),
 		...(file?.mainModel !== undefined ? { mainModel: file.mainModel } : {}),
 		...(file?.treeModel !== undefined ? { treeModel: file.treeModel } : {}),
 		...(file?.verifyModel !== undefined ? { verifyModel: file.verifyModel } : {}),
 		...(file?.baseUrl !== undefined ? { baseUrl: file.baseUrl } : {}),
+		...(file?.baseUrlMode !== undefined ? { baseUrlMode: file.baseUrlMode } : {}),
+		...(file?.api !== undefined ? { api: file.api } : {}),
 		...(file?.token !== undefined ? { token: file.token } : {}),
 		...(file?.credentials !== undefined ? { credentials: file.credentials } : {}),
 		...(file?.webPort !== undefined ? { webPort: file.webPort } : {}),
 		...(file?.maxConcurrentRuns !== undefined ? { maxConcurrentRuns: file.maxConcurrentRuns } : {}),
+		...(file?.platform !== undefined ? { platform: file.platform } : {}),
+		...(file?.platformModel !== undefined ? { platformModel: file.platformModel } : {}),
 		...(file !== undefined ? { file } : {}),
 		...(file !== undefined && filePath !== undefined ? { filePath } : {}),
 	};

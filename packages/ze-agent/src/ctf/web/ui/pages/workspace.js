@@ -8,7 +8,7 @@
 import { debounce, h, patch } from "../lib/dom.js";
 import { api, post } from "../lib/api.js";
 import { acquire, release } from "../lib/sse.js";
-import { formatDateTime } from "../lib/fmt.js";
+import { fmtDuration, formatClock, formatDateTime } from "../lib/fmt.js";
 import { confirmDialog, gauge, metric, statusPill } from "../components/kit.js";
 import { toast } from "../components/toast.js";
 import { refreshRuns } from "../app.js";
@@ -24,6 +24,7 @@ const REFRESH_TYPES = new Set([
 	"abort",
 	"ask",
 	"wake",
+	"kill",
 	"patrol",
 	"run",
 ]);
@@ -49,6 +50,7 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 
 	const connDot = h("span", { class: "dot" });
 	const hero = h("div", { class: "hero" });
+	const timingSlot = h("div", { class: "muted small hero-timing" });
 	const metricsRow = h("div", { class: "grid metrics" });
 	const content = h("div", { class: "workspace-content" });
 
@@ -68,7 +70,7 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 					{},
 					h("div", { class: "eyebrow" }, h("span", { class: "conn-inline" }, connDot), "Run workspace"),
 					h("h2", { class: "mono run-title" }, runID),
-					h("div", { class: "hero-slot" }, hero),
+					h("div", { class: "hero-slot" }, hero, timingSlot),
 				),
 			),
 			metricsRow,
@@ -109,6 +111,10 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 					}, "中止运行")
 				: null;
 
+		// F13 multi-slot progress: confirmed slots out of the scope's flagCount.
+		const slotCount = forest?.flagCount ?? 1;
+		const slotProgress = slotCount > 1 ? pill(`slots ${(forest?.flagSlots ?? []).length}/${slotCount}`, "amber") : null;
+
 		patch(
 			hero,
 			h(
@@ -117,6 +123,7 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 				statusPill(lifecycle, { label: lifecycle === "active" ? "运行中" : END_LABELS[lifecycle] ?? "已结束" }),
 				result?.finishedAt ? h("span", { class: "muted small" }, `结束于 ${formatDateTime(result.finishedAt)}`) : null,
 				ctx.consoleView?.pendingQuestion ? pill("等待你的回答", "amber") : null,
+				slotProgress,
 				h("span", { class: "hero-actions" }, abortBtn),
 			),
 			flag ? h("div", { class: "flag-line mono" }, h("span", { class: "flag-glyph" }, "⚑"), flag) : null,
@@ -133,8 +140,25 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 				h("div", { class: "metric" }, h("div", { class: "metric-label" }, "节点预算"), gauge(s.totalAgents, forest.budgets?.maxTotalNodes ?? 0)),
 			);
 		}
+		renderTiming();
 	}
 
+	// F12 run timing: start/end/duration in the header. The elapsed figure
+	// ticks locally once a second while the run is live — no extra polling.
+	function renderTiming() {
+		const startedAt = ctx.forest?.startedAt ?? ctx.consoleView?.startedAt;
+		const finishedAt = ctx.forest?.finishedAt ?? ctx.consoleView?.result?.finishedAt;
+		if (!startedAt) {
+			patch(timingSlot);
+			return;
+		}
+		patch(
+			timingSlot,
+			finishedAt
+				? `开始 ${formatClock(startedAt)} · 结束 ${formatClock(finishedAt)} · 总耗时 ${fmtDuration(finishedAt - startedAt)}`
+				: `开始 ${formatClock(startedAt)} · 进行中 · 已运行 ${fmtDuration(Date.now() - startedAt)}`,
+		);
+	}
 	async function refresh() {
 		try {
 			const [forest, consoleView] = await Promise.all([
@@ -158,7 +182,13 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 	tabApi = (await mountTab(content, ctx)) || null;
 	await refresh();
 
+	const timingTimer = setInterval(() => {
+		const finishedAt = ctx.forest?.finishedAt ?? ctx.consoleView?.result?.finishedAt;
+		if (!finishedAt) renderTiming();
+	}, 1000);
+
 	return () => {
+		clearInterval(timingTimer);
 		offEvents();
 		offStatus();
 		tabApi?.unmount?.();

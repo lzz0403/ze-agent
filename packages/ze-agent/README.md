@@ -1,7 +1,8 @@
 # 澤agent
 
-`ze-agent` is a dedicated CTF agent built around a recursive Tree-GoT forest.
-The binary boots directly into authorized-target intake; it does not expose the
+`ze-agent` is a dedicated CTF agent for Web, Pwn, RE, Crypto, and Misc challenges,
+built around a recursive Tree-GoT forest. The binary boots directly into challenge
+intake; it does not expose the
 coding assistant modes, extension manager, package manager, RPC mode, or session
 UI inherited from the original fork.
 
@@ -10,19 +11,30 @@ UI inherited from the original fork.
 ## Run
 
 ```bash
-npx tsx src/cli.ts --target http://127.0.0.1:8080
+npx tsx src/cli.ts --category web --description "Audit the local challenge" --target http://127.0.0.1:8080
 ```
 
-The intake confirms the target, additional scope, constraints, and budgets
-before creating `.ctf/<runID>/`.
+The intake confirms the direction, required description, optional target,
+additional scope, constraints, and budgets before creating `.ctf/<runID>/`.
+Leave Target empty for a local/offline challenge; network access is then denied.
 
 ## Web control plane
+
+The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Mixed platform mode moves the Platform Skill, platform API, platform-model gateway, and Campaign controls into **混合赛题**; only settings relevant to the selected mode are shown.
+
+In mixed platform mode, one deterministic coordinator owns the platform AccessKey, discovers challenges and notices, starts environments, downloads attachments, and submits evidence-gated candidates. Every challenge is an isolated run with `maxTrees: 1`; challenge agents never receive the AccessKey or call platform APIs. Stopping a Campaign immediately exposes a primary **启动 Campaign** action.
+
+Each exercise has independent lifecycle controls. **Pause** lets in-flight work settle, freezes new scheduling, and resumes the same run. **Terminate** aborts that run permanently and marks the exercise closed; only an explicit restart creates a new run. `platform.maxConcurrentExercises` (1–32, default 2) controls how many exercise runs may remain active or paused at once.
+
+Platform model traffic uses the user-selected model and `baseUrlMode` (`base` or `exact`). Campaign state stores challenge/run IDs and candidate hashes, not platform/model secrets or plaintext flags.
+
+Platform Skills can be imported as existing `SKILL.md` files or generated as editable drafts from uploaded API documentation. Generation uses the separately configured platform model without sending platform or model credentials in the prompt. The draft must pass the restricted manifest parser; unresolved fields require explicit operator confirmation before installation.
 
 The embedded control plane is opt-in (`--web`, or implicitly via
 `--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
 
 ```bash
-npx tsx src/cli.ts --web --target http://127.0.0.1:8080
+npx tsx src/cli.ts --web --category web --description "Audit the local challenge" --target http://127.0.0.1:8080
 ```
 
 Open the printed URL to browse runs, watch the forest event stream, inspect
@@ -33,7 +45,7 @@ Use browser-driven intake when the scope confirmation should happen in the
 web UI (implies `--web`):
 
 ```bash
-npx tsx src/cli.ts --web-intake --target http://127.0.0.1:8080
+npx tsx src/cli.ts --web-intake --category web --description "Audit the local challenge" --target http://127.0.0.1:8080
 ```
 
 Binding outside localhost is intentionally explicit and requires a bearer
@@ -53,17 +65,19 @@ and role models:
 ```json
 {
   "budgets": {
-    "maxTrees": 4,
+    "maxTrees": 6,
     "maxDepth": 5,
     "maxNodesPerTree": 16,
     "maxTotalNodes": 48,
     "maxIdeasPerTurn": 3,
     "maxRefillsPerIdea": 2,
-    "maxConcurrentAgents": 3,
+    "maxConcurrentAgents": 6,
     "agentTurnTimeoutSec": 600,
     "maxAgentRespawns": 2,
     "maxConsecutiveAgentFailures": 3,
-    "patrolIntervalSec": 120
+    "patrolIntervalSec": 120,
+    "mainReconMaxToolCalls": 12,
+    "mainReconCommandTimeoutSec": 90
   },
   "mainModel": "kimi/k3",
   "treeModel": "kimi/k3",
@@ -84,7 +98,54 @@ token into a config file. The current live wiring is Kimi-compatible only;
 adapter supports the Kimi-compatible endpoint only; configure credentials with
 `ZE_KIMI_TOKEN` or `ZE_KIMI_CREDENTIALS` and optionally `ZE_BASE_URL`.
 
+For gateways whose URL is already the complete request endpoint, set
+`baseUrlMode` to `"exact"` (or `ZE_BASE_URL_MODE=exact`). The selected `api`
+still controls OpenAI-vs-Anthropic payload and response semantics, but no path
+suffix is appended to `baseUrl`.
+
 ## Artifacts
 
 Each confirmed run writes blackboards, durable agent sessions, artifacts, and a
 terminal `writeup.md` below `.ctf/<runID>/`.
+
+## Pentest collaboration model
+
+Pentest runs keep the recursive execution trees isolated: agents do not receive
+another tree's observations, claims, plans, or free-form reasoning. Cross-tree
+collaboration happens only through evidence-backed structured facts (`asset`,
+`service`, `finding`, `access`, `route`, `credential`, `session`). Unknown
+payload fields are rejected, so notes, plans, and reasoning cannot be smuggled
+through facts. Content-identical facts remain deduplicated while retaining each
+tree's independent evidence source. The orchestrator injects the bounded global
+fact registry into later turns and projects it as an asset attack graph. The web
+Graph page therefore shows two separate models: the asset graph for shared
+campaign knowledge and the forest graph for agent execution lineage.
+
+## Pentest Container Boundary
+
+Pentest runs started directly on a host default to required Docker command
+isolation. The command sandbox reuses the complete attack runtime rather than
+maintaining a second, reduced tool image. Build the attack image before
+launching a pentest campaign:
+
+```bash
+docker build -f Dockerfile.attack -t ze-agent-attack:latest .
+```
+
+The boundary mounts the project read-only at `/workspace`, gives each role an
+isolated writable `/work`, overrides the image entrypoint with `/bin/bash`,
+drops Linux capabilities, restores only `NET_RAW` and `NET_ADMIN` for targeted
+pentest work, enables `no-new-privileges`, applies PID/CPU/memory limits, and
+never uses host networking.
+
+The root `docker-compose.yml` already runs ze-agent inside that attack image,
+so it sets `ZE_CONTAINER_MODE=off`: the outer container is the execution
+boundary. This avoids mounting the host Docker socket or attempting unreliable
+nested bind mounts. Configuration for host-launched ze-agent:
+
+- `ZE_CONTAINER_IMAGE` — image name (default `ze-agent-attack:latest`).
+- `ZE_CONTAINER_MODE=required|off` — pentest defaults to `required`; `off` is
+  appropriate when an outer container already provides the boundary, otherwise
+  it is an explicit operator risk acceptance.
+- `ZE_CONTAINER_MEMORY_MB`, `ZE_CONTAINER_CPUS`, `ZE_CONTAINER_PIDS` — resource
+  limits.

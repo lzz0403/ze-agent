@@ -105,6 +105,23 @@ describe("projectionFor (§4.3)", () => {
 		expect(JSON.stringify(projection)).not.toContain("t2/");
 	});
 
+	it("includes global and matching tree operator directions only", () => {
+		const tree = makeTree();
+		const forest: Forest = {
+			runID: "run",
+			trees: { [tree.root]: tree },
+			budgets: DEFAULT_BUDGETS,
+			directions: [
+				{ id: "direction-1", text: "global pivot", at: 1 },
+				{ id: "direction-2", text: "focus this tree", tree: "t1/a0", at: 2 },
+				{ id: "direction-3", text: "other tree", tree: "t2/a0", at: 3 },
+			],
+		};
+		expect(
+			projectionFor(tree, "t1/a1", DEFAULT_PROJECTION_CAPS, forest).directions?.map((entry) => entry.id),
+		).toEqual(["direction-2", "direction-1"]);
+	});
+
 	it("throws for an agent outside the tree", () => {
 		expect(() => projectionFor(makeTree(), "t1/a99")).toThrow(/not in tree/);
 	});
