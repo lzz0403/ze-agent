@@ -69,6 +69,13 @@ describe("treeAgentSystemPrompt (§13.5 layer 1)", () => {
 		expect(prompt).toContain("Never file exhaustion in the same turn you propose ideas");
 		expect(prompt).toContain("Solo-grinding");
 	});
+
+	it("routes only non-secret questions through request_operator", () => {
+		const prompt = treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: SCOPE, skills: [] });
+		expect(prompt).toContain("Missing non-secret input only a human can provide");
+		expect(prompt).toContain("Never ask this channel for credentials");
+		expect(prompt).not.toContain("(a wordlist, a credential, a judgement call)");
+	});
 });
 
 describe("verifySystemPrompt proof-source policy", () => {
@@ -179,11 +186,38 @@ describe("renderProjection", () => {
 		expect(text).toContain("DEAD — all children exhausted");
 		expect(text).toContain("### Dead ideas (do NOT re-tread)");
 	});
+
+	it("renders semantic attempts and evidence-backed negative coverage", () => {
+		const tree = makeTree();
+		const projection = {
+			...projectionFor(tree, "t1/a0"),
+			targetAttempts: [
+				{
+					fingerprint: "target/service/technique",
+					target: "10.0.0.2",
+					port: "80",
+					service: "http",
+					technique: "directory-enumeration",
+					claimedBy: "t2/a0",
+					outcome: "negative" as const,
+					summary: "bounded common-route probe completed",
+					negative: { conclusion: "no matching routes", evidence: ["t2/r7"] },
+					startedAt: 1000,
+					updatedAt: 2000,
+				},
+			],
+		};
+		const text = renderProjection(projection);
+		expect(text).toContain("Forest-wide attempt ledger");
+		expect(text).toContain("10.0.0.2:80 service=http technique=directory-enumeration");
+		expect(text).toContain("NEGATIVE: no matching routes");
+	});
 });
 
 describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	const SCOUT_BUDGETS = {
 		maxTrees: 6,
+		mainReconTimeoutSec: 180,
 		mainReconMaxToolCalls: 12,
 		mainReconCommandTimeoutSec: 90,
 	};
@@ -196,7 +230,7 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 		expect(text).toContain("10.10.10.0/24");
 		expect(text).toContain("no brute force on /login");
 		expect(text).toContain("bounded reconnaissance pass, not a solve");
-		expect(text).toContain("no wall-clock cutoff"); // capability-bounded, not time-bounded
+		expect(text).toContain("180 seconds"); // total Scout wall clock
 		expect(text).toContain("12 tool executions"); // tool-call cap
 		expect(text).toContain("90 seconds"); // per-command cap
 		expect(text).toContain("payload wording are one seed"); // diversity contract
@@ -224,11 +258,7 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	});
 
 	it("renderSeedRouteTurn strict variant re-asks without restoring tools; direction is carried", () => {
-		const text = renderSeedRouteTurn(
-			SCOPE,
-			{ maxTrees: 6 },
-			{ strict: true, direction: "d" },
-		);
+		const text = renderSeedRouteTurn(SCOPE, { maxTrees: 6 }, { strict: true, direction: "d" });
 		expect(text).toContain("previous answer produced no valid seeds");
 		expect(text).toContain("exactly one submit_seeds call and nothing else");
 		expect(text).toContain("User direction");
@@ -246,6 +276,7 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 	};
 	const SCOUT_BUDGETS = {
 		maxTrees: 6,
+		mainReconTimeoutSec: 180,
 		mainReconMaxToolCalls: 12,
 		mainReconCommandTimeoutSec: 90,
 	};
@@ -270,9 +301,10 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 		const text = renderSeedScoutTurn(PENTEST_SCOPE, SCOUT_BUDGETS);
 		expect(text).toContain("## Pentest seeding doctrine");
 		expect(text).toContain("nmap -sV");
-		expect(text).toContain('"host:port service"');
+		expect(text).toContain("explicit target and port");
 		expect(text).toContain("Order priorities by exploitability");
-		expect(text).toContain("6 concrete per-port seeds");
+		expect(text).toContain("6 concrete service/hypothesis seeds");
+		expect(text).toContain("distinct hypotheses may share a port");
 
 		const web = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS);
 		expect(web).not.toContain("Pentest seeding doctrine");
@@ -325,6 +357,7 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 describe("F17 forest hygiene + scratch directories", () => {
 	const SCOUT_BUDGETS = {
 		maxTrees: 6,
+		mainReconTimeoutSec: 180,
 		mainReconMaxToolCalls: 12,
 		mainReconCommandTimeoutSec: 90,
 	};
@@ -332,23 +365,25 @@ describe("F17 forest hygiene + scratch directories", () => {
 	it("the Scout turn and the main-agent system prompt carry the seed-exclusivity doctrine", () => {
 		const scout = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS);
 		expect(scout).toContain("## Seed exclusivity (forest hygiene)");
-		expect(scout).toContain("MUTUALLY EXCLUSIVE by attack surface");
-		expect(scout).toContain("vulnerability classes or path families");
-		expect(scout).toContain("propose ONE seed for it");
+		expect(scout).toContain("MUTUALLY EXCLUSIVE boundary is target + service + technique + scope");
+		expect(scout).toContain("distinct hypothesis or scope");
+		expect(scout).toContain("same host:port is allowed");
+		expect(scout).toContain("target?, port?");
 		expect(scout).toContain(
 			"connectivity first, then service enumeration, then exploitation, then post-exploitation",
 		);
 
 		const system = mainAgentSystemPrompt(SCOPE, []);
-		expect(system).toContain("MUTUALLY EXCLUSIVE by attack surface");
-		expect(system).toContain("A single-service target gets ONE seed");
+		expect(system).toContain("true mutually exclusive boundary is target + service + technique + scope");
+		expect(system).toContain("Seeds may share one host:port");
 		expect(system).toContain("no prerequisites come first");
 	});
 
-	it("the patrol decision prompt constrains replanting to unclaimed ground", () => {
+	it("the patrol decision prompt distinguishes claimed flags from target-card coordination", () => {
 		const text = renderPatrolTurn("## Forest digest\n…");
 		expect(text).toContain("claimed attack surface");
-		expect(text).toContain("overlapping ground is never planted");
+		expect(text).toContain("shared host:port alone is only a coordination hint");
+		expect(text).toContain("target + service + technique + scope");
 	});
 
 	it("tree/Scout/verify system prompts carry their scratch directory when given one", () => {

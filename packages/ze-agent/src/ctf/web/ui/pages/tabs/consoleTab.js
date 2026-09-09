@@ -20,6 +20,7 @@ export async function mount(el, ctx) {
 	// --- data regions (safe to patch) -------------------------------------
 	const bannerSlot = h("div", { class: "banner-slot" });
 	const askSlot = h("div", { class: "ask-slot" });
+	const operatorSlot = h("div", { class: "operator-slot" });
 	const flagSlot = h("div", { class: "flag-slot" });
 
 	// --- persistent form regions (never re-created after mount) ------------
@@ -70,6 +71,7 @@ export async function mount(el, ctx) {
 			{ class: "console-tab" },
 			bannerSlot,
 			askSlot,
+			operatorSlot,
 			flagSlot,
 			h(
 				"div",
@@ -344,6 +346,56 @@ export async function mount(el, ctx) {
 		}
 	}
 
+	// F29: one pending operator request — auth cards get allow/deny buttons,
+	// question cards a free-text answer field.
+	function renderOperatorRequest(req) {
+		const answer = async (payload, btn) => {
+			if (btn) btn.disabled = true;
+			try {
+				await post(`/api/runs/${encodeURIComponent(runID)}/operator/${encodeURIComponent(req.id)}`, payload);
+				toast(`已回答 ${req.id}`);
+			} catch (error) {
+				toast(error.message, { error: true });
+				if (btn) btn.disabled = false;
+			}
+		};
+		if (req.kind === "auth") {
+			const mkBtn = (label, payload, cls, title) => {
+				const btn = h("button", { class: `btn small ${cls}`, type: "button", title }, label);
+				btn.addEventListener("click", () => answer(payload, btn));
+				return btn;
+			};
+			return h(
+				"div",
+				{ class: "card pending-question operator-auth" },
+				h("h3", {}, `危险操作授权 · ${req.agentID}`),
+				h("div", { class: "prompt" }, req.summary),
+				req.command ? h("pre", { class: "mono small" }, req.command) : null,
+				h(
+					"div",
+					{ class: "row" },
+					mkBtn("准许一次", { approved: true, scope: "once" }, "primary", "仅放行这一条命令"),
+					mkBtn("准许此目标", { approved: true, scope: "target" }, "", "该 agent 对此目标的同类操作不再询问"),
+					mkBtn("拒绝", { approved: false }, "danger", "拦截并让 agent 换方向（同类请求之后自动拒）"),
+				),
+			);
+		}
+		const input = h("input", { name: "text", required: true, autocomplete: "off", placeholder: "输入给 agent 的回答…" });
+		const form = h(
+			"form",
+			{ class: "card form pending-question" },
+			h("h3", {}, `Agent 求助 · ${req.agentID}`),
+			h("div", { class: "prompt" }, req.summary),
+			h("div", { class: "field" }, h("label", {}, "Answer"), input),
+			h("button", { class: "btn primary", type: "submit" }, "提交回答"),
+		);
+		form.addEventListener("submit", (event) => {
+			event.preventDefault();
+			answer({ text: input.value.trim() }, form.querySelector("button"));
+		});
+		return form;
+	}
+
 	function renderData() {
 		const view = ctx.consoleView;
 		const forest = ctx.forest;
@@ -396,6 +448,20 @@ export async function mount(el, ctx) {
 		} else if (!question) {
 			delete askSlot.dataset.question;
 			patch(askSlot);
+		}
+
+		// F29 operator request cards (dangerous-op auth + agent questions) —
+		// keyed on the pending id list; answered requests vanish on next poll.
+		const requests = view?.operatorRequests ?? [];
+		const reqKey = requests.map((req) => req.id).join(",");
+		if (requests.length === 0) {
+			if (operatorSlot.dataset.key !== undefined) {
+				delete operatorSlot.dataset.key;
+				patch(operatorSlot);
+			}
+		} else if (operatorSlot.dataset.key !== reqKey) {
+			operatorSlot.dataset.key = reqKey;
+			patch(operatorSlot, ...requests.map((req) => renderOperatorRequest(req)));
 		}
 
 		// input enablement follows run state without re-creating the form

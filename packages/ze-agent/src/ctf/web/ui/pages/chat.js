@@ -86,6 +86,7 @@ export async function mount(el, params) {
 	let running = false;
 	let abortCtrl = null;
 	let turn = null; // 流式中的当前助手轮次
+	let lastLaunchRunID = null; // F29：本会话最近一次解题 run（续输路由给它的主 agent）
 	const liveCards = []; // 运行卡片内嵌实况：{ source, feed }，loadHistory/卸载时统一关闭
 	let selectedWorkdir = localStorage.getItem("ze-chat-workdir") || "";
 
@@ -499,6 +500,7 @@ export async function mount(el, params) {
 		closeLiveCards();
 		clear(flow);
 		turn = null;
+		lastLaunchRunID = null; // 从历史里的 launch 记录重新推导
 		if (chatID === null) {
 			flow.append(hero());
 			return;
@@ -518,6 +520,8 @@ export async function mount(el, params) {
 				else if (item.role === "launch") {
 					flow.append(userRow(item.text ?? "", item.timestamp));
 					flow.append(launchRow(item.category, item.runID, "auto"));
+					// F29: follow-up solve input steers the session's latest run.
+					if (item.runID) lastLaunchRunID = item.runID;
 				}
 			}
 			followBottom(true);
@@ -527,6 +531,7 @@ export async function mount(el, params) {
 			if (error.status === 404) {
 				toast("会话不存在", { error: true });
 				chatID = null;
+				lastLaunchRunID = null;
 				history.replaceState(null, "", "#/chat");
 				flow.append(hero());
 			} else {
@@ -800,6 +805,7 @@ export async function mount(el, params) {
 		if (workdir) body.workdir = workdir;
 		try {
 			const result = await post("/api/runs", body);
+			lastLaunchRunID = result.runID;
 			const heroEl = flow.querySelector(".chat-hero");
 			if (heroEl) heroEl.remove();
 			input.value = "";
@@ -828,6 +834,38 @@ export async function mount(el, params) {
 			return;
 		}
 		if (mode === "solve") {
+			// F29：本会话已有活跃 run 时，续输作为全局方向发给它的主 agent
+			// （主 agent 在下一轮 patrol 里判别并安排），而不是再启动一个 run。
+			if (lastLaunchRunID) {
+				try {
+					const view = await api(`/api/runs/${encodeURIComponent(lastLaunchRunID)}/console`);
+					if (view.active && !view.result) {
+						await post(`/api/runs/${encodeURIComponent(lastLaunchRunID)}/steer`, { text });
+						input.value = "";
+						syncMirror();
+						flow.append(userRow(text, Date.now()));
+						flow.append(
+							h(
+								"div",
+								{ class: "chat-msg chat-asst" },
+								h(
+									"div",
+									{ class: "chat-status" },
+									`已作为全局方向发给 ${shortRunID(lastLaunchRunID)} 的主 agent，它会在下一轮调度中判别安排。`,
+								),
+							),
+						);
+						followBottom(true);
+						return;
+					}
+				} catch (error) {
+					if (error.status && error.status !== 404) {
+						toast(error.message, { error: true });
+						return;
+					}
+					// 404/网络异常：按无活跃 run 处理，落到新启动
+				}
+			}
 			await launchSolve(text);
 			return;
 		}

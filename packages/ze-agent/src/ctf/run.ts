@@ -28,11 +28,16 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { CredentialUseExecutor, SecretHandleResolver } from "./access-runtime/access-tools.ts";
+import type { ManagedSessionExecutors, TrustedSessionEndpointAlias } from "./access-runtime/managed-sessions.ts";
+import { openRunAccessRuntime, type RunAccessRuntime } from "./access-runtime/runtime.ts";
+import { generateSecretVaultKey } from "./access-runtime/secret-vault.ts";
 import { AgentRunner } from "./agent-runner.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
 import { Engine, type EngineResult } from "./engine.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { MainAgent } from "./main-agent.ts";
+import { OperatorRequestService } from "./operator-requests.ts";
 import {
 	type AgentHarness,
 	type Api,
@@ -260,6 +265,7 @@ export class InteractiveConsole {
 	private readonly ctl: AbortController;
 	private readonly print: (text: string) => void;
 	private readonly onAsk?: (question: string | undefined) => void;
+	private readonly operator?: OperatorRequestService;
 
 	constructor(
 		nextLine: () => Promise<string | undefined>,
@@ -267,12 +273,14 @@ export class InteractiveConsole {
 		ctl: AbortController,
 		print: (text: string) => void,
 		onAsk?: (question: string | undefined) => void,
+		operator?: OperatorRequestService,
 	) {
 		this.nextLine = nextLine;
 		this.engine = engine;
 		this.ctl = ctl;
 		this.print = print;
 		this.onAsk = onAsk;
+		this.operator = operator;
 	}
 
 	/** §14.17: route the engine's question to the user; the next line answers it. */
@@ -313,7 +321,7 @@ export class InteractiveConsole {
 				if (signal.aborted) return;
 				const line = await Promise.race([this.nextLine(), aborted]);
 				if (line === undefined || signal.aborted) return;
-				if (this.pendingAsk !== undefined && !/^(?:revive|flag|kill|wake)(?:\s|$)/i.test(line.trim())) {
+				if (this.pendingAsk !== undefined && !/^(?:revive|flag|kill|wake|answer)(?:\s|$)/i.test(line.trim())) {
 					const answer = this.pendingAsk;
 					this.pendingAsk = undefined;
 					answer(line);
@@ -395,6 +403,32 @@ export class InteractiveConsole {
 					this.print(
 						result.ok ? `manually waking ${wakeTarget}.` : `wake rejected: ${result.error ?? "unknown error"}`,
 					);
+					continue;
+				}
+				const answerCommand = /^answer\s+(q\d+)\s+([\s\S]+)$/i.exec(line.trim());
+				if (/^answer(?:\s|$)/i.test(line.trim()) && answerCommand === null) {
+					this.print("usage: answer <qN> allow [target] · answer <qN> deny [reason] · answer <qN> <free text>");
+					continue;
+				}
+				if (answerCommand !== null) {
+					if (this.operator === undefined) {
+						this.print("no operator channel on this run.");
+						continue;
+					}
+					const [, requestID, body] = answerCommand;
+					const payload = /^(allow|deny)\b/i.exec(body!.trim());
+					const result =
+						payload !== null
+							? this.operator.answer(requestID!, {
+									approved: payload[1]!.toLowerCase() === "allow",
+									scope: /\btarget\b/i.test(body!) ? "target" : "once",
+									note: body!
+										.replace(/^(allow|deny)\b/i, "")
+										.replace(/\btarget\b/i, "")
+										.trim(),
+								})
+							: this.operator.answer(requestID!, { text: body! });
+					this.print(result.ok ? `operator request ${requestID} answered.` : `answer rejected: ${result.error}`);
 					continue;
 				}
 				const command = line.trim().toLowerCase();
@@ -619,6 +653,13 @@ export interface ExecuteRunOptions {
 	 * run registry stay under the supervisor worktree unchanged.
 	 */
 	readonly execWorktree?: string;
+	/** Optional host integrations for the per-run encrypted credential/session layer. */
+	readonly accessRuntime?: RunAccessRuntime;
+	readonly accessExecutors?: ManagedSessionExecutors;
+	/** Host-owned aliases for logical targets whose executor transport endpoint has a different address. */
+	readonly trustedAccessEndpointAliases?: readonly TrustedSessionEndpointAlias[];
+	readonly resolveSecretHandle?: SecretHandleResolver;
+	readonly credentialUse?: CredentialUseExecutor;
 }
 
 function normalizeLiveModels(live: ExecuteRunOptions["live"]): LiveRoleModels | undefined {
@@ -673,78 +714,121 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	}
 
 	const ctl = new AbortController();
+	const onExternalAbort = () => ctl.abort();
 	if (options.signal !== undefined) {
 		if (options.signal.aborted) ctl.abort();
-		else options.signal.addEventListener("abort", () => ctl.abort(), { once: true });
+		else options.signal.addEventListener("abort", onExternalAbort, { once: true });
 	}
-	// F9/§14.28: a ws(s):// primary target is fronted by a local wsrx tunnel;
-	// the forest attacks the loopback endpoint, the remote URL stays visible
-	// as a scope constraint, and the tunnel dies with the run's abort tree.
-	let effectiveScope = scope;
-	if (scope.target !== undefined && isWebSocketTarget(scope.target)) {
-		let tunnel: TunnelHandle;
-		try {
-			tunnel = await startWsrxTunnel(scope.target, { signal: ctl.signal });
-		} catch (error) {
-			ctl.abort(); // drops the external-signal listener before the throw
-			throw error;
-		}
-		effectiveScope = scopeViaTunnel(scope, tunnel);
-		print(`WebSocket target — tunneling via wsrx: ${scope.target} → ${tunnel.localUrl}`);
-	}
-
-	const store = BlackboardStore.open(run.runDir);
-	// F23: chat-launched runs execute in the chat session's bound workspace;
-	// wizard/CLI runs keep the supervisor worktree.
-	const execWorktree = options.execWorktree ?? run.worktree;
-	const runner = new AgentRunner({
-		worktree: execWorktree,
-		runDir: run.runDir,
-		scope: effectiveScope,
-		skills,
-		models: live.models,
-		model: live.treeModel,
-		budgets,
-		...(options.workers !== undefined ? { workers: options.workers } : {}),
-		...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
-		...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
-	});
-	const mainAgent = new MainAgent({
-		worktree: execWorktree,
-		runDir: run.runDir,
-		scope: effectiveScope,
-		skills,
-		models: live.models,
-		model: live.mainModel,
-		budgets,
-		...(options.workers !== undefined ? { workers: options.workers } : {}),
-		...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
-		...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
-	});
-	let engine: Engine;
-	engine = await Engine.open({
-		store,
-		runner,
-		budgets,
-		scope: effectiveScope,
-		onEvent: (event) => {
-			print(renderProgress(event, engine.state, engine.state.budgets));
-			options.controlPlane?.publishEngineEvent(run.runID, event);
-		},
-	});
-	options.controlPlane?.registerRun({ run, scope: effectiveScope, store, engine, abort: ctl });
-
+	const ownsAccessRuntime = options.accessRuntime === undefined;
 	const onSigint = () => ctl.abort();
-	if (options.handleSigint !== false) process.once("SIGINT", onSigint);
-	const inputConsole = new InteractiveConsole(nextLine, engine, ctl, print, options.onAsk);
-	const startedAt = engine.state.startedAt ?? Date.now();
-	print(`run started: ${new Date(startedAt).toLocaleString()}`);
-	print(
-		'the forest is running. Enter free text to steer globally, or "steer [tN/a0] <direction>". Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
-			'(declared slot taken? name an open one), "flag reject <recordID> [reason]", "kill <agentID>", "quit". Ctrl+C aborts.',
-	);
-	const consoleDone = inputConsole.run();
+	let accessRuntime: RunAccessRuntime | undefined;
+	let consoleDone: Promise<void> | undefined;
+	let registrationAttempted = false;
+	let sigintInstalled = false;
 	try {
+		// F9/§14.28: a ws(s):// primary target is fronted by a local wsrx tunnel;
+		// the forest attacks the loopback endpoint, the remote URL stays visible
+		// as a scope constraint, and the tunnel dies with the run's abort tree.
+		let effectiveScope = scope;
+		if (scope.target !== undefined && isWebSocketTarget(scope.target)) {
+			const tunnel: TunnelHandle = await startWsrxTunnel(scope.target, { signal: ctl.signal });
+			effectiveScope = scopeViaTunnel(scope, tunnel);
+			print(`WebSocket target — tunneling via wsrx: ${scope.target} → ${tunnel.localUrl}`);
+		}
+
+		const store = BlackboardStore.open(run.runDir);
+		// F23: chat-launched runs execute in the chat session's bound workspace;
+		// wizard/CLI runs keep the supervisor worktree.
+		const execWorktree = options.execWorktree ?? run.worktree;
+		accessRuntime =
+			options.accessRuntime ??
+			(await openRunAccessRuntime({
+				runID: run.runID,
+				runDir: run.runDir,
+				// The default key is process-memory-only: every agent can inspect the
+				// challenge workspace, so no key file may live under that filesystem.
+				// Hosts that need restart persistence inject a pre-opened accessRuntime
+				// backed by their OS credential store.
+				encryptionKey: generateSecretVaultKey(),
+				executors: options.accessExecutors ?? {},
+				...(options.trustedAccessEndpointAliases === undefined
+					? {}
+					: { trustedEndpointAliases: options.trustedAccessEndpointAliases }),
+			}));
+		if (accessRuntime.vault.runID !== run.runID || accessRuntime.sessions.runID !== run.runID)
+			throw new Error(`access runtime does not belong to run "${run.runID}"`);
+
+		// F29: the per-run operator channel — dangerous commands hang for
+		// authorization, agents can ask for missing resources. Requests print to
+		// the CLI console and publish to the web console; abort denies everything.
+		const operator = new OperatorRequestService({
+			notify: (request) => {
+				const headline =
+					request.kind === "auth"
+						? `[operator request ${request.id}] ${request.agentID} 请求授权：${request.summary}\n  命令: ${request.command ?? ""}\n  回答: "answer ${request.id} allow [target]" 或 "answer ${request.id} deny [原因]"`
+						: `[operator request ${request.id}] ${request.agentID} 求助: ${request.summary}\n  回答: "answer ${request.id} <文本>"`;
+				print(headline);
+				options.controlPlane?.publishConsoleLine(run.runID, headline);
+			},
+		});
+		ctl.signal.addEventListener("abort", () => operator.abortAll(), { once: true });
+		const runner = new AgentRunner({
+			worktree: execWorktree,
+			runDir: run.runDir,
+			scope: effectiveScope,
+			skills,
+			models: live.models,
+			model: live.treeModel,
+			budgets,
+			operator,
+			accessRuntime,
+			...(options.resolveSecretHandle === undefined ? {} : { resolveSecretHandle: options.resolveSecretHandle }),
+			...(options.credentialUse === undefined ? {} : { credentialUse: options.credentialUse }),
+			...(options.workers !== undefined ? { workers: options.workers } : {}),
+			...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
+			...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
+		});
+		const mainAgent = new MainAgent({
+			worktree: execWorktree,
+			runDir: run.runDir,
+			scope: effectiveScope,
+			skills,
+			models: live.models,
+			model: live.mainModel,
+			budgets,
+			operator,
+			...(options.workers !== undefined ? { workers: options.workers } : {}),
+			...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
+			...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
+		});
+		let engine: Engine;
+		engine = await Engine.open({
+			store,
+			runner,
+			budgets,
+			scope: effectiveScope,
+			onEvent: (event) => {
+				print(renderProgress(event, engine.state, engine.state.budgets));
+				options.controlPlane?.publishEngineEvent(run.runID, event);
+			},
+		});
+		if (options.controlPlane !== undefined) {
+			registrationAttempted = true;
+			options.controlPlane.registerRun({ run, scope: effectiveScope, store, engine, abort: ctl, operator });
+		}
+
+		if (options.handleSigint !== false) {
+			process.once("SIGINT", onSigint);
+			sigintInstalled = true;
+		}
+		const inputConsole = new InteractiveConsole(nextLine, engine, ctl, print, options.onAsk, operator);
+		const startedAt = engine.state.startedAt ?? Date.now();
+		print(`run started: ${new Date(startedAt).toLocaleString()}`);
+		print(
+			'the forest is running. Enter free text to steer globally, or "steer [tN/a0] <direction>". Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
+				'(declared slot taken? name an open one), "flag reject <recordID> [reason]", "kill <agentID>", "quit". Ctrl+C aborts.',
+		);
+		consoleDone = inputConsole.run();
 		const result = await engine.runForest({
 			mainAgent,
 			signal: ctl.signal,
@@ -759,7 +843,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 			skills,
 			models: live.models,
 			model: live.verifyModel,
-			budgets,
+			budgets: engine.state.budgets,
 			forest: engine.state,
 			...(options.workers !== undefined ? { workers: options.workers } : {}),
 		});
@@ -775,8 +859,16 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		return finalResult;
 	} finally {
 		ctl.abort(); // ends the input loop; idempotent after a normal end
-		options.controlPlane?.unregisterRun(run.runID);
-		process.removeListener("SIGINT", onSigint);
-		await consoleDone;
+		try {
+			if (registrationAttempted) options.controlPlane?.unregisterRun(run.runID);
+		} finally {
+			if (sigintInstalled) process.removeListener("SIGINT", onSigint);
+			options.signal?.removeEventListener("abort", onExternalAbort);
+			try {
+				await consoleDone;
+			} finally {
+				if (ownsAccessRuntime) accessRuntime?.vault.close();
+			}
+		}
 	}
 }

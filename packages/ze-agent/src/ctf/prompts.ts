@@ -153,8 +153,11 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 
 ## Tools doctrine
 - Methodology cadence: recon -> enumerate -> hypothesize -> exploit -> prove. Observation over hypothesis.
+- Read the forest-wide attempt ledger before executing: equivalent target + service + technique + scope work is duplicate even when command spelling changes. A target card is only a coordination hint, so a distinct hypothesis or scope may share the same port. Reuse negative evidence until it expires; choose an uncovered family or an explicit reframe.
 - One-shot, non-interactive commands only. Listeners run backgrounded with output redirected to a file, then poll the file.
 - Split long scans into chunks; redirect large output to files and read pages.
+- Dangerous actions are GATED: online password brute-force (hydra/medusa/ncrack/...), wordlist content fuzzing (ffuf/wfuzz/gobuster/...), sqlmap, flooding tools, and masscan pause the command until the operator approves. An approval executes it; a denial is final for that class against that target — never retry it, pivot to a non-brute-force lane or file exhaustion citing the denial.
+- Missing non-secret input only a human can provide (a wordlist path, a missing tool, a judgement call)? Call request_operator with a concrete question and what you already tried — the operator's answer returns as the tool result. Never ask this channel for credentials, passwords/passphrases, tokens, cookies, or key material; use the dedicated credential flow or report the missing capability instead. Use sparingly.
 - Every network command must target the confirmed scope; local analysis commands remain allowed:
 ${renderScopeBlock(ctx.scope)}
 ${workDirNote}${pentestPlaybook}
@@ -195,9 +198,9 @@ export function mainAgentSystemPrompt(
 - Carry relevant commands, paths, observed output, and hypotheses into each seed prompt. Root agents cannot see your hidden reasoning or tool transcript.
 - If reconnaissance directly reveals a flag, create a highest-priority seed that independently reproduces and verifies it through the normal tree-agent proof path.
 - Propose genuinely different STARTING POINTS ("what do we probe first, and how"). Two seeds that differ only in payload wording are one seed.
-- F17 forest hygiene: seeds are pairwise MUTUALLY EXCLUSIVE by attack surface — one seed per host:port; a second seed on the same port is allowed only for a genuinely different vulnerability class or path family. A single-service target gets ONE seed — fold the alternative angles into its prompt and rationale instead of proposing duplicates.
+- F17 forest hygiene: target cards and claimedBy are coordination hints, not exclusion locks. The true mutually exclusive boundary is target + service + technique + scope. Seeds may share one host:port when they state genuinely different hypotheses, vulnerability classes, techniques, or path scopes; only an equivalent tuple is duplicate.
 - Priority follows dependencies: connectivity > service enumeration > exploitation > post-exploitation — starting points with no prerequisites come first.
-- Each seed: a concrete first probe (title + prompt), a rationale, an expected observation, and a priority (higher = more promising).
+- Each seed: a concrete first probe (title + prompt), a rationale, an expected observation, a priority (higher = more promising), and an explicit target plus port whenever known.
 - Seeds are deduplicated by fingerprint; the top maxTrees seeds by priority win, ties break by listed order; leftovers are kept for later planting.
 - When asked for seeds, end the turn with exactly one submit_seeds call.
 
@@ -318,7 +321,23 @@ export function renderProjection(projection: Projection): string {
 		sections.push(
 			"### Attack graph (forest-wide, engine-maintained — one card per host)",
 			...hostCardLines(targets, projection.access ?? []).map((line) => `- ${line}`),
-			"An IP is ONE server; its open ports are doors into the SAME machine — flags belong to the host, not the door. Claim new work on OPEN ground (or an exhausted target you can disprove) — a target with a live claimedBy is off limits, and a [OWNED] host is entered ONLY through its proven access, never re-exploited.",
+			"An IP is ONE server; its open ports are doors into the SAME machine — flags belong to the host, not the door. A target card and live claimedBy are coordination hints, not exclusion locks: the hard duplicate boundary is target + service + technique + scope, so a different evidenced hypothesis or scope may share the same port. Reuse proven access on an [OWNED] host instead of breaking in again.",
+		);
+	}
+
+	const targetAttempts = projection.targetAttempts ?? [];
+	if (targetAttempts.length > 0) {
+		sections.push(
+			"### Forest-wide attempt ledger (semantic coverage — do NOT repeat equivalent work)",
+			...targetAttempts.map((attempt) => {
+				const surface = `${attempt.target}${attempt.port === undefined ? "" : `:${attempt.port}`}`;
+				const service = attempt.service === undefined ? "" : ` service=${attempt.service}`;
+				const scope = attempt.scope === undefined ? "" : ` scope=${attempt.scope}`;
+				const summary = attempt.summary === undefined ? "" : ` — ${attempt.summary}`;
+				const negative = attempt.negative === undefined ? "" : ` NEGATIVE: ${attempt.negative.conclusion}`;
+				return `- [${attempt.outcome}] ${surface}${service} technique=${attempt.technique}${scope} by ${attempt.claimedBy}${summary}${negative}`;
+			}),
+			"Treat covered negative/positive attempts as settled. Pick a different semantic technique, narrower uncovered scope, or state an explicit failed assumption before reframing.",
 		);
 	}
 
@@ -487,11 +506,12 @@ After you submit "executed" you are PARKED until the patrol or a milestone wakes
 }
 
 /** The §5.2 evidence-scored synthesis turn after every child idea is dead. */
-export function renderRefillTurn(ctx: TurnPromptContext, refillsLeft: number): string {
+export function renderRefillTurn(ctx: TurnPromptContext, refillsLeft: number, mergedSignal?: string): string {
 	return `${renderProjection(ctx.projection)}
 
 ## Evidence-scored synthesis for your step "${ctx.stepTitle}"
 All follow-up ideas of your step are dead. Use only the descendant-chain synthesis evidence above plus global structured facts to decide whether one genuinely NEW executable next step exists.
+${mergedSignal === undefined ? "" : `\n## New signal received while synthesis was queued\n${mergedSignal}\nUse this signal when choosing the next evidence-backed action; do not discard it merely because the refill was queued first.\n`}
 - If yes: submit_turn_result with action "decomposed" and exactly ONE forward-only idea. Its evidence field must cite one or more descendant-chain record IDs shown above.
 - If no: submit_turn_result with action "exhausted" carrying the four-field payload (blockedAt / progress / missing / tried).
 - Do not submit a polished summary, retrospective, or free-text reasoning as a substitute for an executable next step.
@@ -531,14 +551,15 @@ ${renderBudgets(ctx)}`;
  * The §13.10.5 Scout turn: a capability-bounded reconnaissance pass that
  * ends in seed proposals (§3.1.1). The bounds (tool-call count, per-command
  * time) are enforced by the controller — the prompt states them so the
- * model can budget itself. There is no wall-clock cutoff: the pass ends
- * when the Scout submits. `direction` carries the user's steering text when
- * a re-seed was steered mid-run (§14.17).
+ * model can budget itself. A wall-clock cutoff is enforced in addition to the
+ * tool and command caps. `direction` carries the user's steering text when a
+ * re-seed was steered mid-run (§14.17).
  */
 export function renderSeedScoutTurn(
 	scope: ConfirmedScope,
 	budgets: {
 		maxTrees: number;
+		mainReconTimeoutSec: number;
 		mainReconMaxToolCalls: number;
 		mainReconCommandTimeoutSec: number;
 	},
@@ -553,17 +574,17 @@ export function renderSeedScoutTurn(
 		`Challenge context:
 ${renderScopeBlock(scope)}`,
 		"This is a bounded reconnaissance pass, not a solve. Establish the challenge shape — what kind of target it is, which files or services matter, which attack surfaces look promising — and collect only enough evidence to choose genuinely different starting points; then submit. You are not tasked with completing an exploit: the tree agents take over from your seeds.",
-		`Hard bounds, enforced by the engine rather than by your judgment: the Scout pass ends after ${budgets.mainReconMaxToolCalls} tool executions, and every bash command is capped at ${budgets.mainReconCommandTimeoutSec} seconds. There is no wall-clock cutoff — the pass ends when you submit, so prefer a few decisive probes over a serial checklist and submit as early as your evidence allows.`,
+		`Hard bounds, enforced by the engine rather than by your judgment: the Scout pass ends after ${budgets.mainReconTimeoutSec} seconds or ${budgets.mainReconMaxToolCalls} tool executions, whichever comes first, and every bash command is capped at ${budgets.mainReconCommandTimeoutSec} seconds. Prefer a few decisive probes over a serial checklist and submit as early as your evidence allows.`,
 		`Propose up to ${budgets.maxTrees * 2} genuinely different starting points ("what do we investigate first, and how"). Include relevant reconnaissance evidence in each seed prompt. Divergence lives at the starting points: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
 	);
-	// F14: pentest runs seed one tree per confirmed service port.
+	// F14: pentest runs seed evidence-backed service/hypothesis work units.
 	if (scope.category === "pentest") {
 		sections.push(
 			"## Pentest seeding doctrine",
 			"- Spend the bounded pass on a full port scan and service identification first (nmap -sV, chunked; a full -p- pass when the bounds allow) — decide from actual banners, never guesses.",
-			'- Propose one seed per confirmed service port: the title carries "host:port service", and the prompt carries the reconnaissance starting point — banner, version, and the first exploitation hypothesis.',
+			"- Propose seeds for confirmed services: each carries explicit target and port plus the reconnaissance starting point — banner, version, technique, scope, and first exploitation hypothesis. Multiple seeds may share a port only when those semantic dimensions are genuinely different.",
 			"- Order priorities by exploitability: known-vulnerable versions and anonymous-access services first, hardened or filtered services last.",
-			`- Spend the whole tree budget when the ports justify it: ${budgets.maxTrees} concrete per-port seeds beat two vague "probe the web" ones.`,
+			`- Spend the whole tree budget when the evidence justifies it: ${budgets.maxTrees} concrete service/hypothesis seeds beat two vague "probe the web" ones; distinct hypotheses may share a port.`,
 		);
 	}
 	// F14: never seed ground that is already claimed (empty early in the run —
@@ -574,15 +595,15 @@ ${renderScopeBlock(scope)}`,
 			options.claimed.map((line) => `- ${line}`).join("\n"),
 		);
 	}
-	// F17 forest hygiene: pairwise-exclusive seeds, one per attack surface.
+	// F17 forest hygiene: semantic attempts are exclusive; target cards only coordinate.
 	sections.push(
 		"## Seed exclusivity (forest hygiene)",
-		"Seeds must be pairwise MUTUALLY EXCLUSIVE by attack surface: different host:port pairs, or — on the same port — genuinely different vulnerability classes or path families. Two seeds on the same host:port with the same bug class are one seed.",
-		"When the target surface offers a single service, propose ONE seed for it and fold the alternative angles into its prompt and rationale (leftovers are kept for later planting, not for duplicates).",
+		"Target cards and claimedBy are coordination hints, not exclusion locks. The true MUTUALLY EXCLUSIVE boundary is target + service + technique + scope.",
+		"A distinct hypothesis or scope on the same host:port is allowed, including genuinely different vulnerability classes, techniques, or path families. Equivalent work remains one seed even when command or payload wording differs.",
 		"Order priority strictly by dependency: connectivity first, then service enumeration, then exploitation, then post-exploitation — starting points with no prerequisites outrank everything else.",
 	);
 	sections.push(
-		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
+		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority, target?, port? }. Set target and port explicitly whenever known.`,
 	);
 	return sections.join("\n");
 }
@@ -603,7 +624,7 @@ export function renderSeedRouteTurn(
 	if (options.strict) {
 		sections.push(
 			"## Your previous answer produced no valid seeds",
-			"A valid seed needs a non-empty title and prompt, a rationale, an expected observation, and a numeric priority. Reply with exactly one submit_seeds call and nothing else.",
+			"A valid seed needs a non-empty title and prompt, a rationale, an expected observation, and a numeric priority; include target and port whenever known. Reply with exactly one submit_seeds call and nothing else.",
 			"",
 		);
 	}
@@ -616,7 +637,7 @@ export function renderSeedRouteTurn(
 ${renderScopeBlock(scope)}`,
 		`Your only tool now is submit_seeds. Work from the observations already gathered in this session; no further probing is possible.`,
 		`Turn those facts into up to ${budgets.maxTrees * 2} independent, priority-ordered starting points. Genuinely different entrances only: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
-		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
+		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority, target?, port? }. Set target and port explicitly whenever known.`,
 	);
 	return sections.join("\n");
 }
@@ -627,7 +648,7 @@ export function renderPatrolTurn(digest: string): string {
 
 ## Your patrol decision (scheduling only — never inject ideas into a tree)
 - Wake: name stalled agents to nudge (the suggested targets above), or blocked agents worth retrying.
-- Plant: while tree budget remains, plant a leftover seed by index or propose a genuinely new starting point — never one materially identical to an existing tree. Before planting, check the seed's ground against the claimed attack surface and the live trees' territory in the digest: overlapping ground is never planted.
+- Plant: while tree budget remains, plant a leftover seed by index or propose a genuinely new starting point — never one materially identical to an existing tree. The claimed attack surface of confirmed/pending flags remains claimed ground. A target card or shared host:port alone is only a coordination hint and does not block planting; exclude only an equivalent target + service + technique + scope, while allowing a distinct hypothesis or scope on the same port.
 - Finish: only when every tree is dead and nothing remains to plant.
 End the turn with exactly one patrol_decision call: { wakes?: agentIDs, plants?: [{ leftover: index } | { seed: {...} }], finish?: boolean, note? }. An empty decision means: do nothing this tick.`;
 }

@@ -13,7 +13,7 @@
  * index (name/description/path + diagnostics) and individual bodies.
  */
 
-import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse } from "yaml";
 import { ConfigError, getUserConfigPath, parseZeAgentConfig, type ZeAgentConfig } from "../config.ts";
@@ -102,6 +102,9 @@ export function createSkillsApi(skillsDir: string = getUserSkillsDir()): SkillsA
 					name: skill.name,
 					description: skill.description,
 					filePath: skill.filePath,
+					source: skill.filePath.replace(/\\/g, "/").startsWith(`${skillsDir.replace(/\\/g, "/")}/`)
+						? "user"
+						: "bundled",
 				})),
 				diagnostics: result.diagnostics,
 			};
@@ -111,6 +114,23 @@ export function createSkillsApi(skillsDir: string = getUserSkillsDir()): SkillsA
 			const skill = result.skills.find((entry) => entry.name === name);
 			if (skill === undefined) return undefined;
 			return { name: skill.name, description: skill.description, content: skill.content };
+		},
+		async remove(name: string) {
+			if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) return { ok: false, error: "invalid skill name" };
+			// Only the user tier is removable; bundled skills are re-materialized
+			// on every discovery, so deleting them would be a no-op lie. Switch a
+			// bundled skill off via skills.disabled in ze-agent.json instead.
+			const result = await discoverSkills(skillsDir);
+			const skill = result.skills.find((entry) => entry.name === name);
+			if (skill === undefined) return { ok: false, error: `skill not found: ${name}` };
+			const userPrefix = `${skillsDir.replace(/\\/g, "/")}/`;
+			if (!skill.filePath.replace(/\\/g, "/").startsWith(userPrefix)) {
+				return { ok: false, error: `"${name}" is a bundled skill — disable it instead of deleting` };
+			}
+			// A user skill shadowing a bundled one: deleting reveals the bundled
+			// tier again — that is the documented override semantics (§13.7).
+			await rm(join(skillsDir, name), { recursive: true, force: true });
+			return { ok: true };
 		},
 		async install(content: string) {
 			if (Buffer.byteLength(content, "utf8") > 256 * 1024) return { ok: false, error: "skill file exceeds 256 KiB" };

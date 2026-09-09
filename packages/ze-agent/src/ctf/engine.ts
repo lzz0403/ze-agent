@@ -27,8 +27,9 @@
  * the user. `revive` is the §5.6 user-revival entry.
  */
 
+import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import type { AgentRunner, TurnOutcome, ValidateSubmission } from "./agent-runner.ts";
+import type { AgentRunner, CapturedToolEvidence, TurnOutcome, ValidateSubmission } from "./agent-runner.ts";
 import { agentWorkDir, type BlackboardStore } from "./blackboard.ts";
 import { controlCampaign } from "./campaign-control.ts";
 import { categoryProtocol } from "./category-protocol.ts";
@@ -55,13 +56,28 @@ import { promoteSharedFacts } from "./tree/shared-facts.ts";
 import { synthesisEvidence, synthesisViable } from "./tree/synthesis.ts";
 import {
 	accessForHost,
-	claimTarget,
+	advanceTargetPhase,
+	completeTargetAttempt,
 	coverHostDoors,
 	findTarget,
+	hostOf,
 	incrementTargetFlags,
 	markTargetState,
+	normalizeTargetRef,
+	registerTargetAliases,
+	releaseAgentClaims,
+	releaseExpiredTargetClaims,
+	releaseTargetClaim,
+	type TargetAttemptCompletion,
+	type TargetAttemptRef,
+	type TargetClaimResult,
+	type TargetRef,
+	targetAttemptFingerprint,
 	targetFromText,
 	targetKeyOf,
+	targetsShareHost,
+	tryClaimTarget,
+	tryStartTargetAttempt,
 } from "./tree/targets.ts";
 import type {
 	AccessEntry,
@@ -74,10 +90,13 @@ import type {
 	PendingFlag,
 	RejectedFlag,
 	SeedProposal,
+	SharedFact,
+	TargetPhase,
 	Tree,
 	TreeAgent,
 } from "./tree/types.ts";
 import { DEFAULT_PROJECTION_CAPS } from "./tree/types.ts";
+import { canonicalSeedFingerprint } from "./triage.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -88,10 +107,11 @@ export interface Seed {
 	readonly prompt: string;
 	/** F27: engine-planted lateral trees carry their host + purpose onto the seed idea. */
 	readonly target?: string;
+	readonly port?: string;
 	readonly purpose?: IdeaPurpose;
 }
 
-export type TurnKind = "task" | "refill" | "wake" | "revive";
+export type TurnKind = "task" | "continue" | "refill" | "wake" | "revive";
 
 interface ScheduledTurn {
 	readonly agentID: string;
@@ -142,12 +162,291 @@ export interface EngineResult {
 
 type SeedAdmission =
 	| { readonly ok: true; readonly root: string }
-	| { readonly ok: false; readonly reason: "live-tree-capacity" | "node-budget" | "duplicate" };
+	| {
+			readonly ok: false;
+			readonly reason: "live-tree-capacity" | "node-budget" | "duplicate" | "target-unavailable";
+	  };
 
-const PRIORITY: Record<TurnKind, number> = { refill: 0, task: 1, wake: 2, revive: 2 };
+interface PreparedTurnWork {
+	readonly allowed: boolean;
+	readonly fingerprint?: string;
+	readonly parentIdea?: string;
+}
+
+const PRIORITY: Record<TurnKind, number> = { refill: 0, task: 1, continue: 1, wake: 2, revive: 2 };
+const TURN_KIND_PRECEDENCE: Record<TurnKind, number> = { task: 0, continue: 1, wake: 2, revive: 3, refill: 4 };
+/** One productive turn may earn at most this many immediate follow-up slices. */
 
 function ideaOf(record: BlackboardRecord | undefined): IdeaPayload | undefined {
 	return record?.kind === "idea" ? (record.payload as unknown as IdeaPayload) : undefined;
+}
+
+const TARGET_EXECUTION_TOOLS = new Set(["bash", "run_via_session", "session_health", "use_credential"]);
+
+function inputObject(input: string): Record<string, unknown> | undefined {
+	try {
+		const value: unknown = JSON.parse(input);
+		return typeof value === "object" && value !== null && !Array.isArray(value)
+			? (value as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function inputString(input: Record<string, unknown> | undefined, ...keys: readonly string[]): string | undefined {
+	for (const key of keys) {
+		const value = input?.[key];
+		if (typeof value === "string" && value.trim() !== "") return value.trim();
+		if (typeof value === "number" && Number.isFinite(value)) return String(value);
+	}
+	return undefined;
+}
+
+function directTarget(raw: string | undefined): TargetRef | undefined {
+	const value = raw?.trim();
+	if (!value) return undefined;
+	const extracted = targetFromText(value);
+	if (extracted !== undefined) return extracted;
+	if (!/^[a-z\d][a-z\d._-]*(?::\d{1,5})?$/i.test(value)) return undefined;
+	return normalizeTargetRef({ target: value });
+}
+
+function commandOf(evidence: CapturedToolEvidence): string {
+	const input = inputObject(evidence.input);
+	return inputString(input, "command", "cmd", "action") ?? "";
+}
+
+function semanticTechnique(text: string, fallback: string): string {
+	const normalized = text.normalize("NFKC").toLowerCase();
+	const techniques: readonly [RegExp, string][] = [
+		[/\b(sqlmap|sql\s*injection|sqli|boolean[- ]blind|time[- ]blind)\b/, "sql-injection"],
+		[/\b(ffuf|feroxbuster|gobuster|dirsearch|dirb|content discovery|directory brute)\b/, "content-discovery"],
+		[/\b(nmap|masscan|naabu|rustscan|port scan|service enum)\b/, "service-scan"],
+		[/\b(httpx|curl|wget|http probe|web endpoint|web request)\b/, "http-probe"],
+		[/\b(hydra|medusa|ncrack|credential test|password spray|brute force)\b/, "credential-testing"],
+		[/\b(hashcat|john(?: the ripper)?|credential crack|password crack)\b/, "credential-cracking"],
+		[/\b(netexec|crackmapexec|smbclient|smb enum)\b/, "smb-access"],
+		[/\b(ssh|scp|sftp)\b/, "ssh-access"],
+		[/\b(nc|netcat|socat|tcp probe)\b/, "tcp-probe"],
+		[/\b(ping|host discovery|arp[- ]scan)\b/, "host-discovery"],
+		[/\b(privilege escalation|privesc|sudo|suid|linpeas|winpeas)\b/, "privilege-escalation"],
+		[/\b(reverse shell|webshell|exploit|payload|rop|shellcode)\b/, "exploit-execution"],
+		[/\b(whoami|uname|ip route|ifconfig|netstat|hostname|local enum)\b/, "local-enumeration"],
+	];
+	for (const [pattern, technique] of techniques) {
+		if (pattern.test(normalized)) return technique;
+	}
+	return fallback;
+}
+
+function semanticScope(text: string): string | undefined {
+	const url = /https?:\/\/[^\s"'<>]+/i.exec(text)?.[0];
+	if (url !== undefined) {
+		try {
+			const parsed = new URL(url);
+			const queryKeys = [...new Set(parsed.searchParams.keys())].sort();
+			const queryShape =
+				queryKeys.length === 0
+					? ""
+					: ` query-keys=${queryKeys.length}:${createHash("sha256").update(queryKeys.join("\0")).digest("hex").slice(0, 16)}`;
+			return `url ${parsed.pathname || "/"}${queryShape}`.slice(0, 240);
+		} catch {
+			// A malformed URL still falls through to the other stable dimensions.
+		}
+	}
+	const ports = /(?:^|\s)-p\s*([\d,-]+)/i.exec(text)?.[1];
+	if (ports !== undefined) return `ports ${ports.split(",").sort().join(",")}`.slice(0, 160);
+	const method = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/.exec(text)?.[1];
+	const field = /\b(?:param(?:eter)?|field|cookie|header|body|username)\s*[:=]?\s*([\w.-]+)/i.exec(text)?.[1];
+	if (method !== undefined || field !== undefined) return `${method ?? "request"} ${field ?? "default"}`;
+	return undefined;
+}
+
+/** Secret-free fallback when a command has no structured URL/port/request scope. */
+function commandShapeScope(command: string, tool: string): string {
+	const executable = /^\s*(?:sudo\s+)?(?:\.\/)?([^\s/\\]+)/.exec(command)?.[1]?.toLowerCase();
+	const safeExecutable = executable !== undefined && /^[a-z\d_.+-]{1,64}$/i.test(executable) ? executable : tool;
+	const shape = createHash("sha256").update(command.normalize("NFKC").trim().replace(/\s+/g, " ")).digest("hex");
+	return `tool ${safeExecutable} shape ${shape.slice(0, 16)}`;
+}
+
+function attemptTarget(
+	step: IdeaPayload | undefined,
+	category: ConfirmedScope["category"],
+	evidence?: CapturedToolEvidence,
+): TargetRef | undefined {
+	const input = evidence === undefined ? undefined : inputObject(evidence.input);
+	const explicit = inputString(input, "target", "host", "url", "endpoint", "address");
+	const commandTarget = evidence === undefined ? undefined : targetFromText(commandOf(evidence), category);
+	const stepTarget =
+		directTarget(step?.target) ?? targetFromText(`${step?.title ?? ""}\n${step?.prompt ?? ""}`, category);
+	const selected = directTarget(explicit) ?? commandTarget ?? stepTarget;
+	if (selected === undefined) return undefined;
+	const port = inputString(input, "port") ?? selected.port ?? step?.port;
+	const service = inputString(input, "service", "protocol");
+	return normalizeTargetRef({
+		target: selected.target,
+		...(port !== undefined ? { port } : {}),
+		...(service !== undefined ? { service } : {}),
+	});
+}
+
+function plannedAttemptRef(
+	step: IdeaPayload | undefined,
+	category: ConfirmedScope["category"],
+): TargetAttemptRef | undefined {
+	const target = attemptTarget(step, category);
+	if (target === undefined || step === undefined) return undefined;
+	const source = `${step.title}\n${step.prompt}`;
+	const technique = semanticTechnique(source, "target-investigation");
+	const inferredService =
+		target.service ??
+		(technique === "http-probe" ? (target.port === "443" ? "https" : "http") : undefined) ??
+		(technique === "ssh-access" ? "ssh" : undefined) ??
+		(technique === "smb-access" ? "smb" : undefined);
+	const stableScope = semanticScope(source);
+	const scope = stableScope ?? step.title.slice(0, 240);
+	return {
+		...target,
+		...(inferredService !== undefined ? { service: inferredService } : {}),
+		technique,
+		...(scope !== undefined && scope.trim() !== "" ? { scope } : {}),
+	};
+}
+
+function toolAttemptRef(
+	step: IdeaPayload | undefined,
+	evidence: CapturedToolEvidence,
+	category: ConfirmedScope["category"],
+	service?: string,
+): TargetAttemptRef | undefined {
+	if (!TARGET_EXECUTION_TOOLS.has(evidence.tool)) return undefined;
+	const input = inputObject(evidence.input);
+	const explicit = inputString(input, "target", "host", "url", "endpoint", "address");
+	const selected = directTarget(explicit) ?? targetFromText(commandOf(evidence), category);
+	if (selected === undefined) return undefined;
+	const port = inputString(input, "port") ?? selected.port;
+	const target = normalizeTargetRef({
+		target: selected.target,
+		...(port !== undefined ? { port } : {}),
+		...(inputString(input, "service", "protocol") !== undefined
+			? { service: inputString(input, "service", "protocol") }
+			: {}),
+	});
+	if (target === undefined) return undefined;
+	const command = commandOf(evidence);
+	const technique = semanticTechnique(`${evidence.tool}\n${command}\n${step?.title ?? ""}`, evidence.tool);
+	const scope = semanticScope(command) ?? commandShapeScope(command, evidence.tool);
+	return {
+		...target,
+		...(target.service === undefined && service !== undefined ? { service } : {}),
+		technique,
+		scope,
+	};
+}
+
+function completionForTool(
+	evidence: CapturedToolEvidence,
+	ref: TargetAttemptRef,
+	recordID: string,
+): TargetAttemptCompletion {
+	const preview = evidence.outputPreview.trim();
+	const evidenceRefs = [recordID];
+	if (evidence.isError) {
+		return { outcome: "error", summary: `${evidence.tool} failed during ${ref.technique}`, evidence: evidenceRefs };
+	}
+	const negative =
+		/\b(?:0|no)\s+(?:hosts? up|open ports?|matches?|results?|findings?|vulnerabilit(?:y|ies))\b/i.test(preview) ||
+		/\b(?:not vulnerable|all \d+ scanned ports .* closed)\b/i.test(preview) ||
+		/\b(?:not authenticated|authentication failed|login failed|invalid credentials?|access denied|unauthorized)\b/i.test(
+			preview,
+		);
+	if (negative) {
+		return {
+			outcome: "negative",
+			summary: `${evidence.tool} produced evidence-backed negative coverage for ${ref.technique}`,
+			evidence: evidenceRefs,
+			negative: {
+				conclusion: `${ref.technique} returned no matching result for ${ref.scope ?? "the claimed scope"}`,
+				evidence: evidenceRefs,
+			},
+		};
+	}
+	const positive =
+		/\b\d+\/(?:tcp|udp)\s+open\b/i.test(preview) ||
+		/\b(?:authenticated|login successful|appears to be injectable|is vulnerable|session active)\b/i.test(preview) ||
+		(evidence.tool === "run_via_session" && /\buid=\d+\b/i.test(preview));
+	return {
+		outcome: positive ? "positive" : "inconclusive",
+		summary: `${evidence.tool} completed ${ref.technique}`,
+		evidence: evidenceRefs,
+	};
+}
+
+function factSupportsTechnique(record: BlackboardRecord, technique: string): boolean {
+	if (record.kind !== "fact") return false;
+	const payload = record.payload as unknown as SharedFact["payload"];
+	switch (technique) {
+		case "host-discovery":
+			return payload.factType === "asset" || payload.factType === "service";
+		case "service-scan":
+		case "http-probe":
+			return payload.factType === "service";
+		case "credential-testing":
+		case "ssh-access":
+		case "smb-access":
+			return (
+				(payload.factType === "credential" && payload.credentialStatus === "valid") ||
+				(payload.factType === "session" && payload.sessionStatus === "active") ||
+				(payload.factType === "access" && payload.reentryProven === true)
+			);
+		case "exploit-execution":
+			return (
+				(payload.factType === "finding" && payload.status === "exploited") ||
+				(payload.factType === "session" && payload.sessionStatus === "active") ||
+				(payload.factType === "access" && payload.reentryProven === true)
+			);
+		case "privilege-escalation":
+			return (
+				payload.factType === "access" &&
+				payload.reentryProven === true &&
+				(payload.level === "root" || payload.level === "system" || payload.level === "admin")
+			);
+		default:
+			return false;
+	}
+}
+
+function refsShareAttemptSurface(
+	forest: Forest,
+	planned: Pick<TargetAttemptRef, "target" | "port" | "service" | "technique">,
+	actual: Pick<TargetAttemptRef, "target" | "port" | "service" | "technique">,
+): boolean {
+	if (!targetsShareHost(forest.targets ?? [], planned.target, actual.target)) return false;
+	const normalizedPlanned = normalizeTargetRef(planned);
+	const normalizedActual = normalizeTargetRef(actual);
+	if (normalizedPlanned.port !== undefined && normalizedActual.port !== normalizedPlanned.port) return false;
+	if (normalizedPlanned.service !== undefined && normalizedActual.service !== normalizedPlanned.service) return false;
+	return planned.technique.normalize("NFKC").toLowerCase() === actual.technique.normalize("NFKC").toLowerCase();
+}
+
+function factSupportsAttempt(forest: Forest, record: BlackboardRecord, planned: TargetAttemptRef): boolean {
+	if (!factSupportsTechnique(record, planned.technique) || record.kind !== "fact") return false;
+	const payload = record.payload as unknown as SharedFact["payload"];
+	const actual = factTarget(payload.address ?? payload.asset ?? payload.endpoint, payload.port, payload.service);
+	if (actual === undefined) return false;
+	return refsShareAttemptSurface(forest, planned, { ...actual, technique: planned.technique });
+}
+
+function factTarget(raw: string | undefined, port?: number, service?: string): TargetRef | undefined {
+	const target = directTarget(raw);
+	if (target === undefined) return undefined;
+	return normalizeTargetRef({
+		target: target.target,
+		...(port !== undefined ? { port: String(port) } : target.port !== undefined ? { port: target.port } : {}),
+		...(service !== undefined ? { service } : {}),
+	});
 }
 
 export class Engine {
@@ -174,9 +473,14 @@ export class Engine {
 	private workerInfraStreak = 0;
 	/** F28: while true, exhaustion reports blaming the worker outage cannot kill ideas. */
 	private infraOutageSince?: number;
+	/** Consecutive engine-granted continuation slices, bounded per agent. */
+	private readonly autoContinuations = new Map<string, number>();
+	/** Actual semantic tool attempts admitted in the agent's current turn. */
+	private readonly guardedToolAttempts = new Map<string, Set<string>>();
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
 	private budgets: Budgets;
+	private activeMainAgent?: MainAgent;
 
 	private constructor(forest: Forest, deps: EngineDeps) {
 		this.forest = forest;
@@ -187,7 +491,12 @@ export class Engine {
 
 	/** Open the engine over an existing run's store. */
 	static async open(deps: EngineDeps): Promise<Engine> {
-		return new Engine(await deps.store.loadForest(), deps);
+		const engine = new Engine(await deps.store.loadForest(), deps);
+		deps.runner.setTargetToolGuard(
+			(agentID, event) => engine.guardTargetToolAttempt(agentID, event),
+			(agentID) => engine.guardedToolAttempts.set(agentID, new Set()),
+		);
+		return engine;
 	}
 
 	get state(): Forest {
@@ -220,6 +529,300 @@ export class Engine {
 		});
 	}
 
+	private claimWorkTarget(
+		forest: Forest,
+		ref: TargetRef,
+		agentID: string,
+		purpose: IdeaPurpose | undefined,
+		discoveredVia?: string,
+		handoffFrom?: string,
+	): TargetClaimResult {
+		const claim = () =>
+			tryClaimTarget(
+				forest,
+				ref,
+				{
+					claimedBy: agentID,
+					...(purpose !== undefined ? { purpose } : {}),
+					...(discoveredVia !== undefined ? { discoveredVia } : {}),
+				},
+				this.now(),
+			);
+		let result = claim();
+		if (result.reason === "held-by-other" && result.entry.claimedBy !== handoffFrom) {
+			// The target card is only a coarse service summary. Distinct semantic
+			// techniques/scopes share the door and arbitrate at attempt start.
+			return { ...result, acquired: true, reason: "refreshed" };
+		}
+		if (result.reason !== "held-by-other" || handoffFrom === undefined) {
+			return result;
+		}
+		forest = releaseTargetClaim(forest, ref, handoffFrom, this.now());
+		result = claim();
+		return result;
+	}
+
+	private phaseTarget(ref: TargetRef, phase: TargetPhase): void {
+		const canonicalHost = targetKeyOf(ref.target).split("|")[0];
+		const matching = (this.forest.targets ?? []).filter((entry) => {
+			if (hostOf(entry) !== canonicalHost) return false;
+			return ref.port === undefined || targetKeyOf(entry.target, entry.port) === targetKeyOf(ref.target, ref.port);
+		});
+		if (matching.length === 0) {
+			this.forest = advanceTargetPhase(this.forest, ref, phase, this.now());
+			return;
+		}
+		for (const entry of matching) {
+			this.forest = advanceTargetPhase(
+				this.forest,
+				{
+					target: entry.canonicalTarget ?? entry.target,
+					...(entry.port !== undefined ? { port: entry.port } : {}),
+					...(ref.service !== undefined
+						? { service: ref.service }
+						: entry.service !== undefined
+							? { service: entry.service }
+							: {}),
+				},
+				phase,
+				this.now(),
+			);
+		}
+	}
+
+	/** Structured facts are the only evidence allowed to move penetration phases. */
+	private advancePhases(facts: readonly SharedFact[]): void {
+		for (const fact of facts) {
+			const payload = fact.payload;
+			const asset = factTarget(payload.asset, payload.port, payload.service);
+			const address = factTarget(payload.address, payload.port, payload.service);
+			if (
+				asset !== undefined &&
+				address !== undefined &&
+				targetKeyOf(asset.target) !== targetKeyOf(address.target)
+			) {
+				this.forest = registerTargetAliases(this.forest, asset.target, [address.target], this.now());
+			}
+			const target = address ?? asset ?? factTarget(payload.endpoint, payload.port, payload.service);
+			switch (payload.factType) {
+				case "asset":
+					if (target !== undefined) this.phaseTarget(target, "discovery");
+					break;
+				case "service":
+					if (target !== undefined) this.phaseTarget(target, "service-enum");
+					break;
+				case "finding":
+					if (target !== undefined && (payload.status === "confirmed" || payload.status === "exploited"))
+						this.phaseTarget(target, payload.status === "exploited" ? "initial-access" : "service-enum");
+					break;
+				case "access":
+					if (target !== undefined && payload.reentryProven === true)
+						this.phaseTarget(
+							target,
+							payload.level === "root" || payload.level === "system" ? "privesc" : "initial-access",
+						);
+					break;
+				case "session":
+					if (target !== undefined && payload.sessionStatus === "active")
+						this.phaseTarget(target, "initial-access");
+					break;
+				case "credential":
+					if (target !== undefined && payload.credentialStatus === "valid") this.phaseTarget(target, "credential");
+					break;
+				case "route": {
+					if (payload.relation !== "reachable") break;
+					const from = factTarget(payload.from ?? payload.asset);
+					const to = factTarget(payload.to);
+					if (from !== undefined) this.phaseTarget(from, "pivot");
+					if (to !== undefined) this.phaseTarget(to, "lateral");
+					break;
+				}
+			}
+		}
+	}
+
+	private recordToolAttempts(
+		step: IdeaPayload | undefined,
+		agentID: string,
+		evidence: readonly CapturedToolEvidence[],
+		records: readonly BlackboardRecord[],
+	): void {
+		for (const [index, event] of evidence.entries()) {
+			if (
+				event.isError &&
+				/duplicate semantic attempt|semantic attempt already covered or in flight/i.test(event.outputPreview)
+			) {
+				continue;
+			}
+			const record = records[index];
+			if (record === undefined) continue;
+			const rawTarget = attemptTarget(step, this.deps.scope.category, event);
+			const known =
+				rawTarget === undefined
+					? undefined
+					: findTarget(this.forest.targets ?? [], rawTarget.target, rawTarget.port);
+			const ref = toolAttemptRef(step, event, this.deps.scope.category, known?.service);
+			if (ref === undefined) continue;
+			const started = tryStartTargetAttempt(
+				this.forest,
+				ref,
+				{
+					claimedBy: agentID,
+					...(step?.purpose !== undefined ? { purpose: step.purpose } : {}),
+				},
+				this.now(),
+			);
+			if (!started.acquired || started.attempt === undefined) {
+				this.emit(
+					"patrol",
+					`${agentID} semantic attempt not duplicated: ${ref.technique} on ${ref.target}${ref.port !== undefined ? `:${ref.port}` : ""} (${started.reason})`,
+				);
+				continue;
+			}
+			this.forest = started.forest;
+			this.forest = completeTargetAttempt(
+				this.forest,
+				started.attempt.fingerprint,
+				agentID,
+				completionForTool(event, ref, record.id),
+				this.now(),
+			);
+		}
+	}
+
+	/**
+	 * Claim the concrete tool attempt before execution. The planned idea claim
+	 * alone is not sufficient because an agent can change target, technique, or
+	 * parameters while working. This hook is serialized with outcome handling,
+	 * so two agents cannot both launch equivalent work and discover the clash
+	 * only after the commands have already run.
+	 */
+	private async guardTargetToolAttempt(
+		agentID: string,
+		event: { readonly toolName: string; readonly input: Record<string, unknown> },
+	): Promise<{ block: true; reason: string } | undefined> {
+		if (!TARGET_EXECUTION_TOOLS.has(event.toolName)) return undefined;
+		return this.apply(async () => {
+			if (this.halted) return { block: true as const, reason: "the run has ended" };
+			const tree = Object.values(this.forest.trees).find((candidate) => candidate.agents[agentID] !== undefined);
+			const agent = tree?.agents[agentID];
+			if (tree === undefined || agent === undefined || tree.dead || agent.state === "dead") {
+				return { block: true as const, reason: `agent ${agentID} is no longer active` };
+			}
+			const step = ideaOf(tree.records[agent.ideaRecord]);
+			const evidence: CapturedToolEvidence = {
+				tool: event.toolName,
+				input: JSON.stringify(event.input),
+				outputPreview: "",
+				outputSha256: "",
+				isError: false,
+			};
+			const rawTarget = attemptTarget(step, this.deps.scope.category, evidence);
+			const known =
+				rawTarget === undefined
+					? undefined
+					: findTarget(this.forest.targets ?? [], rawTarget.target, rawTarget.port);
+			const ref = toolAttemptRef(step, evidence, this.deps.scope.category, known?.service);
+			if (ref === undefined) return undefined;
+			const fingerprint = targetAttemptFingerprint(ref);
+			const turnAttempts = this.guardedToolAttempts.get(agentID) ?? new Set<string>();
+			this.guardedToolAttempts.set(agentID, turnAttempts);
+			if (turnAttempts.has(fingerprint)) {
+				return {
+					block: true as const,
+					reason: `duplicate semantic attempt in this turn: ${ref.technique} on ${ref.target}${ref.port !== undefined ? `:${ref.port}` : ""}`,
+				};
+			}
+			const started = tryStartTargetAttempt(
+				this.forest,
+				ref,
+				{
+					claimedBy: agentID,
+					...(step?.purpose !== undefined ? { purpose: step.purpose } : {}),
+				},
+				this.now(),
+			);
+			if (!started.acquired || started.attempt === undefined) {
+				return {
+					block: true as const,
+					reason: `semantic attempt already covered or in flight: ${ref.technique} on ${ref.target}${ref.port !== undefined ? `:${ref.port}` : ""} (${started.reason})`,
+				};
+			}
+			this.forest = started.forest;
+			turnAttempts.add(started.attempt.fingerprint);
+			await this.deps.store.saveForest(this.forest);
+			return undefined;
+		});
+	}
+
+	private completePlannedAttempt(
+		fingerprint: string | undefined,
+		agentID: string,
+		_action: string,
+		next: Tree,
+		records: readonly BlackboardRecord[],
+		toolEvidence: readonly CapturedToolEvidence[],
+	): void {
+		if (fingerprint === undefined) return;
+		const planned = (this.forest.targetAttempts ?? []).find((attempt) => attempt.fingerprint === fingerprint);
+		if (planned === undefined) return;
+		const accepted = records.filter((record) => next.records[record.id] !== undefined);
+		const matchingFacts = accepted.filter((record) => factSupportsAttempt(this.forest, record, planned));
+		const toolRecords = records.filter((record) => record.kind === "tool-evidence");
+		const currentAgent = next.agents[agentID];
+		const step = ideaOf(currentAgent === undefined ? undefined : next.records[currentAgent.ideaRecord]);
+		const matchingTools = toolEvidence.flatMap((entry, index) => {
+			if (!TARGET_EXECUTION_TOOLS.has(entry.tool)) return [];
+			const record = toolRecords[index];
+			if (record === undefined || next.records[record.id] === undefined) return [];
+			const rawTarget = attemptTarget(step, this.deps.scope.category, entry);
+			const known =
+				rawTarget === undefined
+					? undefined
+					: findTarget(this.forest.targets ?? [], rawTarget.target, rawTarget.port);
+			const actual = toolAttemptRef(step, entry, this.deps.scope.category, known?.service);
+			if (actual === undefined || !refsShareAttemptSurface(this.forest, planned, actual)) return [];
+			return [{ record, completion: completionForTool(entry, actual, record.id) }];
+		});
+		const evidence = [
+			...new Set([...matchingFacts.map((record) => record.id), ...matchingTools.map(({ record }) => record.id)]),
+		];
+		const toolOutcomes = matchingTools.map(({ completion }) => completion);
+		const hasPositiveRecord = matchingFacts.length > 0;
+		let completion: TargetAttemptCompletion;
+		if (hasPositiveRecord || toolOutcomes.some((entry) => entry.outcome === "positive")) {
+			completion = {
+				outcome: "positive",
+				summary: "the turn produced positive evidence",
+				...(evidence.length > 0 ? { evidence } : {}),
+			};
+		} else if (
+			evidence.length > 0 &&
+			toolOutcomes.length > 0 &&
+			toolOutcomes.every((entry) => entry.outcome === "negative")
+		) {
+			completion = {
+				outcome: "negative",
+				summary: "every target execution returned evidence-backed negative coverage",
+				evidence,
+				negative: { conclusion: "the planned technique returned no matching result", evidence },
+			};
+		} else if (toolOutcomes.length > 0 && toolOutcomes.every((entry) => entry.outcome === "error")) {
+			completion = {
+				outcome: "error",
+				summary: "every target execution failed",
+				...(evidence.length > 0 ? { evidence } : {}),
+			};
+		} else {
+			completion = {
+				outcome: "inconclusive",
+				summary: "the turn ended without conclusive target coverage",
+				...(evidence.length > 0 ? { evidence } : {}),
+			};
+		}
+		this.forest = completeTargetAttempt(this.forest, fingerprint, agentID, completion, this.now());
+	}
+
 	// -- seeds ------------------------------------------------------------------
 
 	/**
@@ -241,10 +844,52 @@ export class Engine {
 				total += Object.keys(tree.agents).length;
 			}
 			if (total >= budgets.maxTotalNodes) return { ok: false, reason: "node-budget" };
-			const fingerprint = normalizeIdeaKey(seed.title + seed.prompt);
+			const explicitTarget = directTarget(seed.target);
+			const inferredTarget = targetFromText(`${seed.title}\n${seed.prompt}`, this.deps.scope.category);
+			const selectedTarget = explicitTarget ?? inferredTarget;
+			const seedTarget =
+				selectedTarget === undefined
+					? undefined
+					: normalizeTargetRef({
+							target: selectedTarget.target,
+							...(seed.port !== undefined
+								? { port: seed.port }
+								: selectedTarget.port !== undefined
+									? { port: selectedTarget.port }
+									: {}),
+							...(selectedTarget.service !== undefined ? { service: selectedTarget.service } : {}),
+						});
+			const fingerprint = canonicalSeedFingerprint({
+				title: seed.title,
+				prompt: seed.prompt,
+				...(seedTarget !== undefined ? { target: seedTarget.target } : {}),
+				...(seedTarget?.port !== undefined ? { port: seedTarget.port } : {}),
+			});
 			for (const tree of Object.values(this.forest.trees)) {
-				const seedIdea = tree.records[tree.seedIdea];
-				if (seedIdea && (seedIdea.payload as unknown as IdeaPayload).fingerprint === fingerprint) {
+				const existing = ideaOf(tree.records[tree.seedIdea]);
+				if (existing === undefined) continue;
+				const existingSelectedTarget =
+					directTarget(existing.target) ??
+					targetFromText(`${existing.title}\n${existing.prompt}`, this.deps.scope.category);
+				const existingTarget =
+					existingSelectedTarget === undefined
+						? undefined
+						: normalizeTargetRef({
+								target: existingSelectedTarget.target,
+								...(existing.port !== undefined
+									? { port: existing.port }
+									: existingSelectedTarget.port !== undefined
+										? { port: existingSelectedTarget.port }
+										: {}),
+							});
+				if (
+					canonicalSeedFingerprint({
+						title: existing.title,
+						prompt: existing.prompt,
+						...(existingTarget !== undefined ? { target: existingTarget.target } : {}),
+						...(existingTarget?.port !== undefined ? { port: existingTarget.port } : {}),
+					}) === fingerprint
+				) {
 					return { ok: false, reason: "duplicate" }; // §2.1: never two trees with the same starting point
 				}
 			}
@@ -255,6 +900,20 @@ export class Engine {
 			treeSeq += 1;
 
 			const root = agentId(treeSeq, 0);
+			const targetWasNew =
+				seedTarget !== undefined &&
+				findTarget(this.forest.targets ?? [], seedTarget.target, seedTarget.port) === undefined;
+			if (seedTarget !== undefined) {
+				const claim = this.claimWorkTarget(this.forest, seedTarget, root, seed.purpose);
+				if (!claim.acquired) {
+					this.emit(
+						"plant",
+						`seed "${seed.title}" refused: ${seedTarget.target}${seedTarget.port !== undefined ? `:${seedTarget.port}` : ""} is unavailable (${claim.reason})`,
+					);
+					return { ok: false, reason: "target-unavailable" };
+				}
+				this.forest = claim.forest;
+			}
 			const seedIdeaID = recordId(treeSeq, 1);
 			const seedIdea: BlackboardRecord = {
 				id: seedIdeaID,
@@ -270,7 +929,8 @@ export class Engine {
 					fingerprint: normalizeIdeaKey(seed.title + seed.prompt),
 					parentStep: "",
 					status: "alive",
-					...(seed.target !== undefined ? { target: seed.target } : {}),
+					...(seedTarget !== undefined ? { target: seedTarget.target } : {}),
+					...(seedTarget?.port !== undefined ? { port: seedTarget.port } : {}),
 					...(seed.purpose !== undefined ? { purpose: seed.purpose } : {}),
 				} satisfies IdeaPayload as unknown as Record<string, unknown>,
 			};
@@ -297,14 +957,9 @@ export class Engine {
 			// blackboard + manifest entry in one queue slot (crash recovery can
 			// never see a tree on disk that the manifest does not list, §14.10)
 			await this.deps.store.addTree(tree);
-			// F26: the pentest doctrine puts "host:port service" in seed titles —
-			// claim the ledger entry for the fresh root agent when one parses.
-			const seedTarget = targetFromText(seed.title);
 			if (seedTarget !== undefined) {
-				const isNew = findTarget(this.forest.targets ?? [], seedTarget.target, seedTarget.port) === undefined;
-				this.forest = claimTarget(this.forest, seedTarget, { claimedBy: root }, this.now());
 				await this.deps.store.saveForest(this.forest);
-				if (isNew) {
+				if (targetWasNew) {
 					this.emit(
 						"plant",
 						`target ledger: ${seedTarget.target}${seedTarget.port !== undefined ? `:${seedTarget.port}` : ""} claimed by ${root}`,
@@ -325,7 +980,25 @@ export class Engine {
 
 	private schedule(tree: string, agentID: string, kind: TurnKind, note?: string): void {
 		if (this.halted) return;
-		if (this.queuedAgents.has(agentID)) return; // one queued turn per agent
+		const queuedIndex = this.queue.findIndex((turn) => turn.agentID === agentID);
+		if (queuedIndex >= 0) {
+			// Keep one queued turn per agent, but never discard a later signal. A
+			// foothold, operator steer, or session event arriving behind an older
+			// continuation is folded into that turn and the stronger prompt kind
+			// wins. The earliest priority/sequence keep scheduling deterministic.
+			const queued = this.queue[queuedIndex]!;
+			const notes = [...new Set([queued.note, note].filter((entry): entry is string => entry !== undefined))];
+			const mergedKind = TURN_KIND_PRECEDENCE[kind] > TURN_KIND_PRECEDENCE[queued.kind] ? kind : queued.kind;
+			this.queue[queuedIndex] = {
+				...queued,
+				kind: mergedKind,
+				priority: Math.min(queued.priority, PRIORITY[kind]),
+				...(notes.length > 0 ? { note: notes.join("\n\n").slice(0, 4000) } : {}),
+			};
+			this.queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
+			return;
+		}
+		if (this.queuedAgents.has(agentID)) return; // defensive: queue/set must agree
 		// A turn for a RUNNING agent may still be queued (e.g. the refill
 		// re-evaluation in applyOutcome): pump holds it until the agent's
 		// in-flight turn settles (per-agent mutex, §14.1).
@@ -353,13 +1026,45 @@ export class Engine {
 			this.queuedAgents.delete(turn.agentID);
 			this.running.add(turn.agentID);
 			void this.executeTurn(turn)
-				.catch(() => undefined) // outcome handling encodes failures; never crash the pump
+				.catch((error) => this.failUnexpectedTurn(turn, error))
+				.catch(() => undefined) // persistence may also be unavailable; never crash the pump
 				.finally(() => {
 					this.running.delete(turn.agentID);
 					this.pump();
+					// Patrol is event-driven at quiescence. The periodic timer remains a
+					// backstop, but useful work no longer sits parked for a full interval.
+					if (this.queue.length === 0 && this.running.size === 0) this.poke();
 					this.checkQuiescence();
 				});
 		}
+	}
+
+	private async failUnexpectedTurn(turn: ScheduledTurn, error: unknown): Promise<void> {
+		const reason = `unexpected turn failure: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);
+		await this.apply(async () => {
+			const tree = this.forest.trees[turn.tree];
+			const agent = tree?.agents[turn.agentID];
+			this.forest = releaseAgentClaims(this.forest, turn.agentID, this.now(), reason);
+			if (tree === undefined || agent === undefined) {
+				await this.deps.store.saveForest(this.forest);
+				return;
+			}
+			const next: Tree = {
+				...tree,
+				agents: {
+					...tree.agents,
+					[agent.id]: {
+						...agent,
+						state: ideaDead(tree, agent.ideaRecord) ? "dead" : "failed",
+						consecutiveFailures: agent.consecutiveFailures + 1,
+						lastTurnAt: this.now(),
+					},
+				},
+			};
+			this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
+			await this.persist(next);
+		});
+		this.emit("rejection", `${turn.agentID}: ${reason}; claims released`);
 	}
 
 	private checkQuiescence(): void {
@@ -397,6 +1102,16 @@ export class Engine {
 		for (const waiter of this.pauseWaiters.splice(0)) waiter();
 		this.poke();
 		await this.deps.runner.shutdownAll();
+		await this.apply(async () => {
+			for (const tree of Object.values(this.forest.trees)) {
+				for (const agent of Object.values(tree.agents)) {
+					this.forest = releaseAgentClaims(this.forest, agent.id, this.now(), "engine shutdown");
+				}
+			}
+			await this.deps.store.saveForest(this.forest);
+		});
+		this.guardedToolAttempts.clear();
+		this.deps.runner.setTargetToolGuard(undefined);
 		this.checkQuiescence();
 	}
 
@@ -488,7 +1203,7 @@ export class Engine {
 		readonly tickDelayMs?: number;
 	}): Promise<EngineResult> {
 		const { mainAgent, signal, askUser } = options;
-		const tickDelayMs = options.tickDelayMs ?? this.budgets.patrolIntervalSec * 1000;
+		this.activeMainAgent = mainAgent;
 		let end: RunEnd = "finished";
 		try {
 			if (!this.forest.flag && Object.keys(this.forest.trees).length === 0) {
@@ -502,7 +1217,7 @@ export class Engine {
 				if (this.halted || this.finished || signal?.aborted) break;
 				await this.patrolTick(mainAgent, askUser);
 				if (this.halted || this.finished || signal?.aborted) break;
-				await this.patrolSleep(tickDelayMs, signal);
+				await this.patrolSleep(options.tickDelayMs ?? this.budgets.patrolIntervalSec * 1000, signal);
 			}
 			end =
 				this.endReason ??
@@ -516,6 +1231,7 @@ export class Engine {
 			await this.markFinished(); // every end — flag, finished, aborted, no-seeds
 			await this.shutdown();
 			await mainAgent.shutdown();
+			if (this.activeMainAgent === mainAgent) this.activeMainAgent = undefined;
 		}
 	}
 
@@ -543,7 +1259,7 @@ export class Engine {
 			const seeds = generated?.seeds ?? [];
 			for (const note of generated?.rejected ?? []) this.emit("seeds", `seed rejected: ${note}`);
 			if (seeds.length > 0) {
-				const { winners, leftovers } = selectSeeds(seeds, this.budgets.maxTrees);
+				const { winners, leftovers } = selectSeeds(seeds, this.budgets.maxTrees, this.deps.scope.category);
 				let planted = 0;
 				for (const seed of winners) {
 					const root = await this.plantSeed(seed);
@@ -577,6 +1293,12 @@ export class Engine {
 	 */
 	private async patrolTick(mainAgent: MainAgent, askUser?: (question: string) => Promise<string>): Promise<void> {
 		await this.apply(async () => {
+			const beforeRelease = this.forest;
+			this.forest = releaseExpiredTargetClaims(this.forest, this.now());
+			if (this.forest !== beforeRelease) {
+				await this.deps.store.saveForest(this.forest);
+				this.emit("patrol", "target ledger reclaimed expired service leases");
+			}
 			for (const tree of Object.values(this.forest.trees)) {
 				if (!tree.dead || tree.archived === true) continue;
 				const archived: Tree = { ...tree, archived: true };
@@ -599,7 +1321,7 @@ export class Engine {
 					this.emit("seeds", `direction ${pendingDirection.id} seed rejected: ${note}`);
 				const liveTrees = Object.values(this.forest.trees).filter((tree) => !tree.dead).length;
 				const available = Math.max(0, this.budgets.maxTrees - liveTrees);
-				const { winners, leftovers } = selectSeeds(generated.seeds, available);
+				const { winners, leftovers } = selectSeeds(generated.seeds, available, this.deps.scope.category);
 				const deferred = [...(this.forest.leftoverSeeds ?? []), ...leftovers];
 				for (const seed of winners) {
 					const result = await this.admitSeed(seed);
@@ -612,7 +1334,7 @@ export class Engine {
 				await this.apply(async () => {
 					this.forest = {
 						...this.forest,
-						leftoverSeeds: selectSeeds(deferred, 0).leftovers,
+						leftoverSeeds: selectSeeds(deferred, 0, this.deps.scope.category).leftovers,
 						directions: (this.forest.directions ?? []).map((entry) =>
 							entry.id === pendingDirection.id ? { ...entry, seededAt: this.now() } : entry,
 						),
@@ -647,6 +1369,20 @@ export class Engine {
 				else if (/^continue$/i.test(normalized) || normalized === "") await this.resolveHardWall("continue");
 				else await this.resolveHardWall("steer", normalized.replace(/^steer\s+/i, ""));
 			}
+			return;
+		}
+
+		// The strategic model used to patrol even while useful worker turns were
+		// running, contending for provider capacity without being able to shorten
+		// their serial exploit chains. Deterministic control remains available,
+		// while the LLM patrol waits for a quiescent/event boundary.
+		if (this.queue.length > 0 || this.running.size > 0) {
+			const controlled = controlCampaign(this.forest, undefined, this.budgets, this.now(), {
+				queuedAgentIDs: new Set(this.queue.map((turn) => turn.agentID)),
+				runningAgentIDs: this.running,
+			});
+			for (const note of controlled.notes) this.emit("patrol", note);
+			await this.applyDecision(controlled.decision);
 			return;
 		}
 
@@ -963,6 +1699,9 @@ export class Engine {
 				if (ideaID === undefined || ideaDead(current, ideaID)) continue;
 				current = killIdea(current, ideaID, { reason: "operator shutdown", evidence: [], at: this.now() });
 			}
+			for (const id of subtree) {
+				this.forest = releaseAgentClaims(this.forest, id, this.now(), "operator shutdown");
+			}
 			this.forest = { ...this.forest, trees: { ...this.forest.trees, [current.root]: current } };
 			await this.persist(current);
 		});
@@ -1093,13 +1832,17 @@ export class Engine {
 	 * agents release the slot.
 	 */
 	private liveDerivedAgent(purpose: IdeaPurpose, target: string, port?: string): string | undefined {
-		const key = targetKeyOf(target, port);
 		for (const tree of Object.values(this.forest.trees)) {
 			if (tree.dead) continue;
 			for (const agent of Object.values(tree.agents)) {
 				if (agent.state === "dead") continue;
 				const idea = ideaOf(tree.records[agent.ideaRecord]);
-				if (idea?.purpose === purpose && idea.target !== undefined && targetKeyOf(idea.target, idea.port) === key) {
+				if (
+					idea?.purpose === purpose &&
+					idea.target !== undefined &&
+					idea.port === port &&
+					targetsShareHost(this.forest.targets ?? [], idea.target, target)
+				) {
 					return agent.id;
 				}
 			}
@@ -1148,12 +1891,11 @@ export class Engine {
 	 * guard for access-driven tree planting. Dead trees release the slot.
 	 */
 	private lateralTreeFor(host: string): string | undefined {
-		const wanted = host.toLowerCase();
 		for (const tree of Object.values(this.forest.trees)) {
 			if (tree.dead) continue;
 			const seed = ideaOf(tree.records[tree.seedIdea]);
 			if (seed?.purpose !== "lateral" || seed.target === undefined) continue;
-			if (targetKeyOf(seed.target).split("|")[0] === wanted) return tree.root;
+			if (targetsShareHost(this.forest.targets ?? [], seed.target, host)) return tree.root;
 		}
 		return undefined;
 	}
@@ -1201,6 +1943,20 @@ export class Engine {
 		};
 		let next = mergeRecords(tree, [ideaRecord]);
 		if (next.records[ideaRecord.id] === undefined) return undefined; // rejected (duplicate fingerprint etc.)
+		let targetWasNew = false;
+		if (idea.target !== undefined) {
+			const ref = { target: idea.target, ...(idea.port !== undefined ? { port: idea.port } : {}) };
+			targetWasNew = findTarget(this.forest.targets ?? [], ref.target, ref.port) === undefined;
+			const claim = this.claimWorkTarget(this.forest, ref, childID, idea.purpose, idea.discoveredVia, parent.id);
+			if (!claim.acquired) {
+				this.emit(
+					"plant",
+					`derived ${idea.purpose} child refused: ${idea.target}${idea.port !== undefined ? `:${idea.port}` : ""} unavailable (${claim.reason})`,
+				);
+				return undefined;
+			}
+			this.forest = claim.forest;
+		}
 		const child: TreeAgent = {
 			id: childID,
 			tree: next.root,
@@ -1222,16 +1978,8 @@ export class Engine {
 				[parent.id]: { ...next.agents[parent.id], children: [...next.agents[parent.id].children, childID] },
 			},
 		};
-		if (idea.target !== undefined) {
-			const isNew = findTarget(this.forest.targets ?? [], idea.target, idea.port) === undefined;
-			this.forest = claimTarget(
-				this.forest,
-				{ target: idea.target, ...(idea.port !== undefined ? { port: idea.port } : {}) },
-				{ claimedBy: childID, ...(idea.discoveredVia !== undefined ? { discoveredVia: idea.discoveredVia } : {}) },
-				this.now(),
-			);
-			if (isNew) this.emit("plant", `target ledger: ${idea.target} claimed by ${childID} (${idea.purpose})`);
-		}
+		if (targetWasNew && idea.target !== undefined)
+			this.emit("plant", `target ledger: ${idea.target} claimed by ${childID} (${idea.purpose})`);
 		this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
 		await this.persist(next);
 		return { tree: next, childID };
@@ -1248,7 +1996,7 @@ export class Engine {
 	private steerDuplicateSubmitter(tree: Tree, agentID: string, candidate: string, claimedWhere: string): void {
 		const text =
 			`The flag "${candidate}" is already claimed (${claimedWhere}) — never resubmit it. ` +
-			"Move to OPEN ground: check the target ledger in your projection for targets without a live claimedBy, " +
+			"Move to semantically uncovered ground: target cards and claimedBy only coordinate; check the attempt ledger for a new target + service + technique + scope, " +
 			"or file exhaustion for your step (with what you tried) when no open direction remains.";
 		if (!this.directionMentions(candidate)) {
 			const id = `direction-${(this.forest.directions?.length ?? 0) + 1}`;
@@ -1419,7 +2167,7 @@ export class Engine {
 					// this host so it enumerates from inside instead of re-breaking
 					// doors from zero.
 					const hostKey = targetKeyOf(pending.target).split("|")[0] ?? "";
-					const hostAccess = accessForHost(this.forest.access ?? [], hostKey);
+					const hostAccess = accessForHost(this.forest.access ?? [], hostKey, this.forest.targets ?? []);
 					const accessNote =
 						hostAccess.length > 0
 							? `The forest ALREADY holds access on this host — reuse it, never re-exploit from zero:\n${hostAccess
@@ -1476,7 +2224,7 @@ export class Engine {
 						`Your flag "${pending.candidateFlag}" was CONFIRMED on ${where !== "" ? where : "your target"}. ` +
 						"Pivot now: enumerate this host's remaining services, and probe internal reachability (arp, routes, /etc/hosts, looted credentials — inside the confirmed scope). " +
 						'For EVERY newly reachable host:port, decompose a child idea with its target/port set and purpose "lateral". ' +
-						"Check the target ledger in your projection: open ground first, never a target with a live claimedBy.",
+						"Use target cards as coordination hints and the target + service + technique + scope attempt ledger as the duplicate boundary.",
 				});
 			}
 			if (pending.target !== undefined) {
@@ -1582,6 +2330,7 @@ export class Engine {
 			return { ok: false, error: "maxNodesPerTree cannot exceed maxTotalNodes" };
 		}
 		this.budgets = budgets;
+		await Promise.all([this.deps.runner.updateBudgets(budgets), this.activeMainAgent?.updateBudgets(budgets)]);
 		await this.apply(async () => {
 			this.forest = { ...this.forest, budgets };
 			await this.deps.store.saveForest(this.forest);
@@ -1594,6 +2343,93 @@ export class Engine {
 
 	// -- turn execution ---------------------------------------------------------
 
+	private async prepareTurnWork(
+		turn: ScheduledTurn,
+		agent: TreeAgent,
+		step: IdeaPayload | undefined,
+	): Promise<PreparedTurnWork> {
+		const planned = plannedAttemptRef(step, this.deps.scope.category);
+		if (planned === undefined) return { allowed: true };
+		const prepared = await this.apply<PreparedTurnWork>(async () => {
+			const known = findTarget(this.forest.targets ?? [], planned.target, planned.port);
+			const ref: TargetAttemptRef = {
+				...planned,
+				...(planned.service === undefined && known?.service !== undefined ? { service: known.service } : {}),
+			};
+			const started = tryStartTargetAttempt(
+				this.forest,
+				ref,
+				{
+					claimedBy: agent.id,
+					...(step?.purpose !== undefined ? { purpose: step.purpose } : {}),
+				},
+				this.now(),
+			);
+			if (started.acquired && started.attempt !== undefined) {
+				this.forest = started.forest;
+				await this.deps.store.saveForest(this.forest);
+				return { allowed: true as const, fingerprint: started.attempt.fingerprint };
+			}
+			if (
+				(started.reason === "covered-negative" || started.reason === "covered-positive") &&
+				started.attempt?.claimedBy === agent.id
+			) {
+				// A durable session may need another slice after its own result (for
+				// example, enumerate after a successful foothold). Cross-agent repeats
+				// are suppressed below; the original owner may continue without
+				// overwriting its evidence-backed coverage record.
+				await this.deps.store.saveForest(this.forest);
+				return { allowed: true as const };
+			}
+
+			const terminal =
+				started.reason === "covered-negative" ||
+				started.reason === "covered-positive" ||
+				started.reason === "target-terminal";
+			let killed = false;
+			let next = this.forest.trees[turn.tree];
+			if (
+				terminal &&
+				next !== undefined &&
+				!ideaDead(next, agent.ideaRecord) &&
+				childrenDead(next, agent.ideaRecord)
+			) {
+				const evidence = started.attempt?.evidence ?? started.attempt?.negative?.evidence ?? [];
+				next = killIdea(next, agent.ideaRecord, {
+					reason: `semantic attempt already covered (${started.reason})`,
+					evidence,
+					at: this.now(),
+				});
+				killed = true;
+			}
+			this.forest = releaseAgentClaims(this.forest, agent.id, this.now(), `turn skipped: ${started.reason}`);
+			if (next !== undefined) {
+				this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
+				await this.persist(next);
+			} else {
+				await this.deps.store.saveForest(this.forest);
+			}
+			this.emit(
+				"turn",
+				`${agent.id} skipped covered/in-flight semantic attempt ${ref.technique} on ${ref.target}${ref.port !== undefined ? `:${ref.port}` : ""} (${started.reason})`,
+			);
+			return {
+				allowed: false as const,
+				...(killed
+					? { parentIdea: next === undefined ? undefined : this.parentIdeaOf(next, agent.ideaRecord) }
+					: {}),
+			};
+		});
+		const parentIdea = prepared.parentIdea;
+		if (parentIdea !== undefined) {
+			await this.apply(() => {
+				const current = this.forest.trees[turn.tree];
+				return current === undefined ? undefined : this.driveDeath(current, parentIdea);
+			});
+		}
+		return prepared;
+	}
+
 	private async executeTurn(turn: ScheduledTurn): Promise<void> {
 		const tree = this.forest.trees[turn.tree];
 		const agent = tree?.agents[turn.agentID];
@@ -1603,6 +2439,8 @@ export class Engine {
 		if (agent.state === "failed" && turn.kind !== "wake" && turn.kind !== "revive") return;
 
 		const step = ideaOf(tree.records[agent.ideaRecord]);
+		const prepared = await this.prepareTurnWork(turn, agent, step);
+		if (!prepared.allowed) return;
 		const projection = projectionFor(tree, agent.id, DEFAULT_PROJECTION_CAPS, this.forest);
 		// F17: re-ensure the agent's scratch directory every turn (idempotent;
 		// the harness creation point creates it first).
@@ -1622,8 +2460,8 @@ export class Engine {
 		};
 		const promptText =
 			turn.kind === "refill"
-				? renderRefillTurn(ctx, this.budgets.maxRefillsPerIdea - agent.refills)
-				: turn.kind === "wake"
+				? renderRefillTurn(ctx, this.budgets.maxRefillsPerIdea - agent.refills, turn.note)
+				: turn.kind === "wake" || turn.kind === "continue"
 					? renderWakeTurn(ctx, turn.note ?? "Your chain stalled — no new records within the patrol window.")
 					: turn.kind === "revive"
 						? renderRevivalResumeTurn(ctx, turn.note ?? "the user revived your step")
@@ -1682,13 +2520,15 @@ export class Engine {
 			}
 			return { rejections };
 		};
-		const { outcome, respawns } = await this.deps.runner.runAgentTurn(
-			agent,
-			promptText,
-			undefined,
-			validateSubmission,
-		);
-		await this.apply(() => this.applyOutcome(turn, agent.id, outcome, respawns));
+		this.guardedToolAttempts.set(agent.id, new Set());
+		const { outcome, respawns } = await (async () => {
+			try {
+				return await this.deps.runner.runAgentTurn(agent, promptText, undefined, validateSubmission);
+			} finally {
+				this.guardedToolAttempts.delete(agent.id);
+			}
+		})();
+		await this.apply(() => this.applyOutcome(turn, agent.id, outcome, respawns, prepared.fingerprint));
 		// F27: plant access-driven lateral trees OUTSIDE the apply critical
 		// section (plantSeed re-enters apply; calling it inside would deadlock).
 		const lateralSeeds = this.pendingLateralSeeds.splice(0);
@@ -1786,10 +2626,13 @@ export class Engine {
 		agentID: string,
 		outcome: TurnOutcome,
 		respawns: number,
+		plannedAttemptFingerprint?: string,
 	): Promise<void> {
 		const tree = this.forest.trees[turn.tree];
 		const agent = tree?.agents[agentID];
 		if (!tree || !agent) return;
+		const step = ideaOf(tree.records[agent.ideaRecord]);
+		if (turn.kind !== "continue") this.autoContinuations.delete(agentID);
 
 		if (outcome.type !== "records") {
 			// §14.14 final state: the idea stays alive but blocked; the agent is
@@ -1797,6 +2640,7 @@ export class Engine {
 			// not exhaustion (§5.5) — no status flip. F15: a turn landing after
 			// an operator shutdown must not flip the dead agent back to failed.
 			const consecutiveFailures = agent.consecutiveFailures + 1;
+			this.forest = releaseAgentClaims(this.forest, agentID, this.now(), outcome.reason);
 			await this.updateAgent(turn.tree, agentID, {
 				state: ideaDead(tree, agent.ideaRecord) ? "dead" : "failed",
 				respawns: agent.respawns + respawns,
@@ -1819,19 +2663,6 @@ export class Engine {
 			lineage: agent.lineage,
 			now: this.now(),
 		});
-		if (!normalized.ok && normalized.records.length === 0) {
-			const consecutiveFailures = agent.consecutiveFailures + 1;
-			await this.updateAgent(turn.tree, agentID, {
-				state: ideaDead(tree, agent.ideaRecord) ? "dead" : "failed", // F15: see above
-				respawns: agent.respawns + respawns,
-				consecutiveFailures,
-				lastTurnAt: this.now(),
-			});
-			if (consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
-				this.emit("wake", `${agentID} circuit open after ${consecutiveFailures} consecutive failures`);
-			}
-			return;
-		}
 		const action = normalized.ok ? normalized.action : "executed";
 		let nextRecordSeq = [...Object.keys(tree.records), ...normalized.records.map((record) => record.id)].reduce(
 			(max, id) => Math.max(max, parseRecordId(id)?.recordSeq ?? 0),
@@ -1848,6 +2679,43 @@ export class Engine {
 			payload: { ...evidence },
 		}));
 		let records = [...normalized.records, ...capturedToolRecords];
+		if (!normalized.ok && normalized.records.length === 0) {
+			const consecutiveFailures = agent.consecutiveFailures + 1;
+			let evidenceTree = mergeRecords(tree, capturedToolRecords);
+			evidenceTree = {
+				...evidenceTree,
+				agents: {
+					...evidenceTree.agents,
+					[agentID]: {
+						...evidenceTree.agents[agentID],
+						state: ideaDead(evidenceTree, agent.ideaRecord) ? "dead" : "failed",
+						respawns: agent.respawns + respawns,
+						consecutiveFailures,
+						lastTurnAt: this.now(),
+					},
+				},
+			};
+			this.forest = { ...this.forest, trees: { ...this.forest.trees, [evidenceTree.root]: evidenceTree } };
+			this.completePlannedAttempt(
+				plannedAttemptFingerprint,
+				agentID,
+				"executed",
+				evidenceTree,
+				capturedToolRecords,
+				outcome.toolEvidence,
+			);
+			this.recordToolAttempts(step, agentID, outcome.toolEvidence, capturedToolRecords);
+			this.forest = releaseAgentClaims(this.forest, agentID, this.now(), "turn produced no valid records");
+			await this.persist(evidenceTree);
+			this.emit(
+				"turn",
+				`${agentID} preserved ${capturedToolRecords.length} tool evidence record(s) before rejecting an invalid submission`,
+			);
+			if (consecutiveFailures >= this.budgets.maxConsecutiveAgentFailures) {
+				this.emit("wake", `${agentID} circuit open after ${consecutiveFailures} consecutive failures`);
+			}
+			return;
+		}
 		if (turn.kind === "refill") {
 			const allowedRefs = new Set(synthesisEvidence(tree, agentID).map((record) => record.id));
 			let acceptedSynthesisIdea = false;
@@ -1888,17 +2756,6 @@ export class Engine {
 			) {
 				const evidence = this.deathEvidence(next, ownIdea, exhaustion.id);
 				next = killIdea(next, ownIdea, { reason: "agent exhausted: no new idea", evidence, at: this.now() });
-				// F26: an evidenced exhaustion report from a re-exploration agent
-				// marks its target exhausted (suspected dry) — a fresh claim
-				// re-opens it, so the main agent/operator can always override.
-				const dying = ideaOf(next.records[ownIdea]);
-				if (dying?.purpose === "reexplore" && dying.target !== undefined) {
-					this.forest = markTargetState(this.forest, dying.target, dying.port, "exhausted", this.now());
-					this.emit(
-						"patrol",
-						`target ledger: ${dying.target}${dying.port !== undefined ? `:${dying.port}` : ""} marked exhausted — re-exploration by ${agentID} reported dry (${exhaustion.id})`,
-					);
-				}
 			}
 		}
 
@@ -1910,12 +2767,31 @@ export class Engine {
 		// pattern as the gate-passed flag continuation).
 		const factKeysBefore = new Set((this.forest.sharedFacts ?? []).map((fact) => fact.key));
 		this.forest = promoteSharedFacts(this.forest, next, records);
-		const newFootholds = (this.forest.sharedFacts ?? []).filter(
+		const newFacts = (this.forest.sharedFacts ?? []).filter((fact) => !factKeysBefore.has(fact.key));
+		this.advancePhases(newFacts);
+		this.completePlannedAttempt(plannedAttemptFingerprint, agentID, action, next, records, outcome.toolEvidence);
+		this.recordToolAttempts(step, agentID, outcome.toolEvidence, capturedToolRecords);
+		const plannedAttempt = (this.forest.targetAttempts ?? []).find(
+			(attempt) => attempt.fingerprint === plannedAttemptFingerprint,
+		);
+		if (
+			action === "exhausted" &&
+			ideaDead(next, agent.ideaRecord) &&
+			step?.purpose === "reexplore" &&
+			step.target !== undefined &&
+			plannedAttempt?.outcome === "negative"
+		) {
+			this.forest = markTargetState(this.forest, step.target, step.port, "exhausted", this.now());
+			this.emit(
+				"patrol",
+				`target ledger: ${step.target}${step.port !== undefined ? `:${step.port}` : ""} marked exhausted — re-exploration by ${agentID} produced bound negative tool evidence`,
+			);
+		}
+		const newFootholds = newFacts.filter(
 			(fact) =>
-				!factKeysBefore.has(fact.key) &&
-				(fact.payload.factType === "access" ||
-					fact.payload.factType === "session" ||
-					fact.payload.factType === "credential"),
+				fact.payload.factType === "access" ||
+				fact.payload.factType === "session" ||
+				fact.payload.factType === "credential",
 		);
 
 		// F27 attack graph: a NEW access fact registers a persisted-access entry
@@ -1924,9 +2800,7 @@ export class Engine {
 		// every ledger door on it flips to "covered", their live claimants get
 		// steered to open ground, and one lateral tree is planted to enter via
 		// the persisted access (planted after this apply critical section).
-		const newAccessFacts = (this.forest.sharedFacts ?? []).filter(
-			(fact) => !factKeysBefore.has(fact.key) && fact.payload.factType === "access",
-		);
+		const newAccessFacts = newFacts.filter((fact) => fact.payload.factType === "access");
 		const accessSteers: { tree: string; agentID: string; note: string }[] = [];
 		for (const fact of newAccessFacts) {
 			const payload = fact.payload;
@@ -1952,7 +2826,7 @@ export class Engine {
 				`attack graph: ${host} access registered (${entry.accessKind}, ${entry.reentryProven ? "PROVEN" : "unverified"}, via ${entry.recordId})`,
 			);
 			if (!entry.reentryProven) continue; // unverified access informs but neither covers nor spawns
-			const covered = coverHostDoors(this.forest, host, this.now());
+			const covered = coverHostDoors(this.forest, host, this.now(), entry.port);
 			this.forest = covered.forest;
 			for (const door of covered.covered) {
 				const claimant = door.claimedBy;
@@ -1987,7 +2861,7 @@ export class Engine {
 				this.lateralTreeFor(host) === undefined &&
 				!this.pendingLateralSeeds.some((seed) => seed.target === host)
 			) {
-				const accessLines = accessForHost(this.forest.access ?? [], host)
+				const accessLines = accessForHost(this.forest.access ?? [], host, this.forest.targets ?? [])
 					.map(
 						(access) =>
 							`- [${access.recordId}] ${access.accessKind}${access.reentryProven ? " (PROVEN)" : ""}: ${access.usage}`,
@@ -2024,6 +2898,31 @@ export class Engine {
 		for (const idea of acceptedIdeas.slice(0, this.budgets.maxIdeasPerTurn)) {
 			const childID = this.admitChild(next, agent, idea);
 			if (childID === undefined) continue; // refused: stays on the blackboard untried
+			const ideaPayload = ideaOf(idea);
+			let targetWasNew = false;
+			if (ideaPayload?.target !== undefined) {
+				const ref = {
+					target: ideaPayload.target,
+					...(ideaPayload.port !== undefined ? { port: ideaPayload.port } : {}),
+				};
+				targetWasNew = findTarget(this.forest.targets ?? [], ref.target, ref.port) === undefined;
+				const claim = this.claimWorkTarget(
+					this.forest,
+					ref,
+					childID,
+					ideaPayload.purpose,
+					ideaPayload.purpose === "lateral" ? idea.id : undefined,
+					agentID,
+				);
+				if (!claim.acquired) {
+					this.emit(
+						"plant",
+						`child ${idea.id} not spawned: ${ideaPayload.target}${ideaPayload.port !== undefined ? `:${ideaPayload.port}` : ""} unavailable (${claim.reason})`,
+					);
+					continue;
+				}
+				this.forest = claim.forest;
+			}
 			const child: TreeAgent = {
 				id: childID,
 				tree: next.root,
@@ -2046,26 +2945,11 @@ export class Engine {
 				},
 			};
 			spawned.push(childID);
-			// F26: an idea naming a target claims it in the forest ledger for the
-			// freshly spawned child — this is how the forest sees who works what.
-			const ideaPayload = ideaOf(idea);
-			if (ideaPayload?.target !== undefined) {
-				const isNew = findTarget(this.forest.targets ?? [], ideaPayload.target, ideaPayload.port) === undefined;
-				this.forest = claimTarget(
-					this.forest,
-					{ target: ideaPayload.target, ...(ideaPayload.port !== undefined ? { port: ideaPayload.port } : {}) },
-					{
-						claimedBy: childID,
-						...(ideaPayload.purpose === "lateral" ? { discoveredVia: idea.id } : {}),
-					},
-					this.now(),
+			if (targetWasNew && ideaPayload?.target !== undefined) {
+				this.emit(
+					"plant",
+					`target ledger: ${ideaPayload.target}${ideaPayload.port !== undefined ? `:${ideaPayload.port}` : ""} claimed by ${childID}${ideaPayload.purpose === "lateral" ? ` (lateral, via ${idea.id})` : ""}`,
 				);
-				if (isNew) {
-					this.emit(
-						"plant",
-						`target ledger: ${ideaPayload.target}${ideaPayload.port !== undefined ? `:${ideaPayload.port}` : ""} claimed by ${childID}${ideaPayload.purpose === "lateral" ? ` (lateral, via ${idea.id})` : ""}`,
-					);
-				}
 			}
 		}
 
@@ -2267,6 +3151,9 @@ export class Engine {
 				},
 			},
 		};
+		if (ideaDead(next, agent.ideaRecord)) {
+			this.forest = releaseAgentClaims(this.forest, agentID, this.now(), "agent idea ended");
+		}
 		this.forest = { ...this.forest, trees: { ...this.forest.trees, [next.root]: next } };
 		await this.persist(next);
 		this.emit(
@@ -2301,6 +3188,50 @@ export class Engine {
 					'and enumerate internal reachability (arp, routes, /etc/hosts). For EVERY newly reachable host:port decompose a child idea with target/port set and purpose "lateral" — one child per new target.',
 			);
 			this.emit("wake", `${agentID} queued to push deeper after new foothold fact(s): ${kinds}`);
+		}
+
+		// A productive execution without a child used to park until patrol. Give
+		// it a small, deterministic number of immediate work slices instead. The
+		// dual evidence gate prevents empty/model-only submissions from spinning:
+		// a real successful tool call and a newly merged observation/claim/fact
+		// are both required.
+		const successfulToolWork = outcome.toolEvidence.some((entry) => !entry.isError);
+		const mergedEvidence = normalized.records.some(
+			(record) =>
+				(record.kind === "observation" || record.kind === "claim" || record.kind === "fact") &&
+				before.records[record.id] === undefined &&
+				next.records[record.id] !== undefined,
+		);
+		if (
+			action === "executed" &&
+			spawned.length === 0 &&
+			newFootholds.length === 0 &&
+			successfulToolWork &&
+			mergedEvidence &&
+			!ideaDead(next, agent.ideaRecord) &&
+			!next.dead
+		) {
+			const used = this.autoContinuations.get(agentID) ?? 0;
+			if (used < this.budgets.maxAutoContinuations) {
+				this.autoContinuations.set(agentID, used + 1);
+				this.schedule(
+					next.root,
+					agentID,
+					"continue",
+					`Immediate continuation slice ${used + 1}/${this.budgets.maxAutoContinuations}: your last tool execution produced new evidence but no child task. Continue from that evidence now; either advance the same hypothesis, decompose concrete follow-ups, or file evidenced exhaustion.`,
+				);
+				this.emit(
+					"wake",
+					`${agentID} queued for immediate productive continuation ${used + 1}/${this.budgets.maxAutoContinuations}`,
+				);
+			} else {
+				// The cap applies to one uninterrupted continuation chain. Once
+				// consumed, forget it so a later patrol/manual/foothold wake can
+				// start a fresh bounded chain rather than disabling this agent forever.
+				this.autoContinuations.delete(agentID);
+			}
+		} else if (turn.kind === "continue") {
+			this.autoContinuations.delete(agentID);
 		}
 
 		// percolation driver (§5)
@@ -2426,6 +3357,7 @@ export class Engine {
 				evidence,
 				at: this.now(),
 			});
+			this.forest = releaseAgentClaims(this.forest, owner.id, this.now(), "death percolation");
 			this.forest = { ...this.forest, trees: { ...this.forest.trees, [tree.root]: tree } };
 			await this.persist(tree);
 			current = this.parentIdeaOf(tree, current);

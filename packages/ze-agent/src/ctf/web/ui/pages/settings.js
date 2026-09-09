@@ -11,7 +11,7 @@
  */
 
 import { h, patch } from "../lib/dom.js";
-import { api, post, put } from "../lib/api.js";
+import { api, del, post, put } from "../lib/api.js";
 import { BUDGET_KEYS, MODEL_FIELDS } from "../lib/schema.js";
 import { emptyState, field, problemList } from "../components/kit.js";
 import { toast } from "../components/toast.js";
@@ -415,38 +415,95 @@ export async function mount(el) {
 	);
 
 	// --- 技能库 -------------------------------------------------------------------
+	// 开关即时写入 ze-agent.json 的 skills.disabled（下一次启动 run 生效，
+	// 无需重启服务）；写入后同步本地 config 快照，避免「保存设置」回写旧值。
+	const disabledSkills = new Set(config.skills?.disabled ?? []);
+	const toggleSkill = async (name, enable, checkbox) => {
+		checkbox.disabled = true;
+		try {
+			const doc = structuredClone(config);
+			const disabled = new Set(doc.skills?.disabled ?? []);
+			if (enable) disabled.delete(name);
+			else disabled.add(name);
+			if (disabled.size) doc.skills = { disabled: [...disabled] };
+			else delete doc.skills;
+			await put("/api/settings", doc);
+			config = doc;
+			if (enable) disabledSkills.delete(name);
+			else disabledSkills.add(name);
+			toast(enable ? `已启用技能 ${name}` : `已停用技能 ${name}，下一次运行生效`);
+		} catch (error) {
+			checkbox.checked = !enable;
+			toast(error.message, { error: true });
+		} finally {
+			checkbox.disabled = false;
+		}
+	};
+	const skillRow = (skill) => {
+		const body = h("pre", { class: "skill-body mono small" }, "展开加载…");
+		const toggle = h("input", {
+			type: "checkbox",
+			title: "停用后该技能不进索引、load_skill 拒载（写入 ze-agent.json 的 skills.disabled）",
+			...(disabledSkills.has(skill.name) ? {} : { checked: true }),
+			onchange: () => toggleSkill(skill.name, toggle.checked, toggle),
+		});
+		const children = [
+			h("summary", {},
+				h("label", { class: "skill-toggle", onclick: (e) => e.stopPropagation() }, toggle),
+				h("strong", { class: disabledSkills.has(skill.name) ? "muted" : "" }, skill.name),
+				" ",
+				h("span", { class: "pill small" }, skill.source === "user" ? "用户" : "内置"),
+				" ",
+				h("span", { class: "muted small" }, skill.description || ""),
+			),
+			body,
+		];
+		if (skill.source === "user") {
+			const delBtn = h("button", { class: "btn small danger", type: "button" }, "删除");
+			delBtn.addEventListener("click", async (e) => {
+				e.stopPropagation();
+				if (!confirm(`删除用户技能 ${skill.name}？内置同名技能会重新生效。`)) return;
+				delBtn.disabled = true;
+				try {
+					await del(`/api/skills/${encodeURIComponent(skill.name)}`);
+					node.remove();
+					toast(`已删除技能 ${skill.name}`);
+				} catch (error) {
+					delBtn.disabled = false;
+					toast(error.message, { error: true });
+				}
+			});
+			children.push(h("div", {}, delBtn));
+		}
+		const node = h("details", { class: "skill" }, ...children);
+		node.addEventListener("toggle", async () => {
+			if (!node.open || node.dataset.loaded) return;
+			node.dataset.loaded = "1";
+			try {
+				const full = await api(`/api/skills/${encodeURIComponent(skill.name)}`);
+				body.textContent = full.content;
+			} catch (error) {
+				body.textContent = `加载失败：${error.message}`;
+			}
+		});
+		return node;
+	};
 	const skillsPanel = h(
 		"div",
 		{ class: "settings-panel" },
 		h(
 			"div",
 			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "用户技能库"),
+			h("div", { class: "settings-group-title" }, "技能库"),
+			h(
+				"div",
+				{ class: "small muted" },
+				"勾选即加载：取消勾选后该技能不进 run 的技能索引、load_skill 拒载，下一次启动 run 生效。内置技能不可删除，用开关停用；用户技能可删除。",
+			),
 			(skillsData.diagnostics || []).length
 				? h("div", { class: "problems" }, skillsData.diagnostics.map((line) => h("div", { class: "problem" }, line)))
 				: null,
-			skills.length
-				? skills.map((skill) => {
-						const body = h("pre", { class: "skill-body mono small" }, "展开加载…");
-						const node = h(
-							"details",
-							{ class: "skill" },
-							h("summary", {}, h("strong", {}, skill.name), " ", h("span", { class: "muted small" }, skill.description || "")),
-							body,
-						);
-						node.addEventListener("toggle", async () => {
-							if (!node.open || node.dataset.loaded) return;
-							node.dataset.loaded = "1";
-							try {
-								const full = await api(`/api/skills/${encodeURIComponent(skill.name)}`);
-								body.textContent = full.content;
-							} catch (error) {
-								body.textContent = `加载失败：${error.message}`;
-							}
-						});
-						return node;
-					})
-				: emptyState("未发现用户技能。"),
+			skills.length ? skills.map(skillRow) : emptyState("未发现技能。"),
 		),
 	);
 

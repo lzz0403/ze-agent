@@ -239,6 +239,8 @@ interface LaunchConfig {
 	readonly maxConcurrentRuns: number;
 	readonly liveApi: LiveApiConfig;
 	readonly roleModels: RoleModelNames;
+	/** Skills switched off in ze-agent.json (skills.disabled); filtered per launch. */
+	readonly disabledSkills?: readonly string[];
 }
 
 export class RunManager implements SupervisorApi {
@@ -290,6 +292,9 @@ export class RunManager implements SupervisorApi {
 					...(resolved.treeModel !== undefined ? { tree: resolved.treeModel } : {}),
 					...(resolved.verifyModel !== undefined ? { verify: resolved.verifyModel } : {}),
 				},
+				...(resolved.file?.skills?.disabled !== undefined && resolved.file.skills.disabled.length > 0
+					? { disabledSkills: resolved.file.skills.disabled }
+					: {}),
 			};
 		} catch {
 			return undefined;
@@ -362,6 +367,14 @@ export class RunManager implements SupervisorApi {
 		const liveApi: LiveApiConfig = forced?.liveApi ?? launchConfig?.liveApi ?? this.options.liveApi ?? {};
 		const bootModels: RoleModelNames =
 			forced?.roleModels ?? launchConfig?.roleModels ?? this.options.roleModels ?? {};
+		// Skill switches (ze-agent.json skills.disabled): excluded skills stay on
+		// disk but never reach the harness — the index omits them and load_skill
+		// answers "no skill named …" for the rest of the run.
+		const disabledSkills = new Set(launchConfig?.disabledSkills ?? []);
+		const skills =
+			disabledSkills.size === 0
+				? this.options.skills
+				: this.options.skills.filter((skill) => !disabledSkills.has(skill.name));
 
 		// Models: the shared boot registry, or a per-run build when the wizard
 		// overrides a role model (§13.9 shares one registry by default).
@@ -463,7 +476,7 @@ export class RunManager implements SupervisorApi {
 						run: store.run,
 						scope,
 						budgets,
-						skills: this.options.skills,
+						skills,
 						...(spec.workdir !== undefined ? { execWorktree: spec.workdir } : {}),
 						...(this.options.workers !== undefined ? { workers: this.options.workers } : {}),
 						nextLine: () => {
@@ -570,15 +583,32 @@ export class RunManager implements SupervisorApi {
 			// F12 run timing: the live engine state carries the persisted start;
 			// the runID timestamp covers the boot window before the stack is up.
 			const startedAt = this.plane?.getRun(runID)?.engine.state.startedAt ?? parseRunIDTimestamp(runID);
+			// F29: pending operator requests ride the console view ( polled by the
+			// web console) — the service lands in the registry with the engine.
+			const operatorRequests = this.plane?.getRun(runID)?.operator?.list() ?? [];
 			return {
 				active: true,
 				...(startedAt !== undefined ? { startedAt } : {}),
 				...(managed.pendingQuestion !== undefined ? { pendingQuestion: managed.pendingQuestion } : {}),
+				...(operatorRequests.length > 0 ? { operatorRequests } : {}),
 				...(managed.result !== undefined ? { result: managed.result } : {}),
 			};
 		}
 		const finished = this.finished.get(runID);
 		return { active: false, ...(finished !== undefined ? { result: finished } : {}) };
+	}
+
+	/** F29: route an operator answer to the run's request channel. */
+	operatorAnswer(
+		runID: string,
+		requestID: string,
+		answer: { approved?: boolean; scope?: "once" | "target"; note?: string; text?: string },
+	): { ok: boolean; error?: string } {
+		const operator = this.plane?.getRun(runID)?.operator;
+		if (operator === undefined) return { ok: false, error: "run is not active or has no operator channel" };
+		const result = operator.answer(requestID, answer);
+		if (result.ok) this.publish(runID, "console", `operator request ${requestID} answered`);
+		return result;
 	}
 
 	async consoleInput(runID: string, line: string): Promise<{ ok: boolean; error?: string }> {
@@ -623,13 +653,35 @@ export class RunManager implements SupervisorApi {
 		const steer = /^steer(?:\s+(t\d+\/a0))?\s+(.+)$/i.exec(text);
 		if (/^steer(?:\s|$)/i.test(text) && steer === null)
 			return { ok: false, error: "usage: steer [tN/a0] <direction>" };
-		if (managed.pendingQuestion !== undefined && !/^(?:revive|flag)(?:\s|$)/i.test(text)) {
+		if (managed.pendingQuestion !== undefined && !/^(?:revive|flag|answer)(?:\s|$)/i.test(text)) {
 			managed.pendingQuestion = undefined;
 			const waiter = managed.waiters.shift();
 			if (waiter !== undefined) waiter(text);
 			else managed.lines.push(text);
 			this.publish(runID, "console", "question answered");
 			return { ok: true };
+		}
+		// F29: `answer <qN> allow [target] | deny [reason] | <text>` — the web
+		// console's typed path for operator requests (the cards use the API).
+		const answerMatch = /^answer\s+(q\d+)\s+([\s\S]+)$/i.exec(text);
+		if (/^answer(?:\s|$)/i.test(text) && answerMatch === null) {
+			return { ok: false, error: "usage: answer <qN> allow [target] · deny [reason] · <free text>" };
+		}
+		if (answerMatch !== null) {
+			const [, requestID, body] = answerMatch;
+			const payload = /^(allow|deny)\b/i.exec(body!.trim());
+			const result =
+				payload !== null
+					? this.operatorAnswer(runID, requestID!, {
+							approved: payload[1]!.toLowerCase() === "allow",
+							scope: /\btarget\b/i.test(body!) ? "target" : "once",
+							note: body!
+								.replace(/^(allow|deny)\b/i, "")
+								.replace(/\btarget\b/i, "")
+								.trim(),
+						})
+					: this.operatorAnswer(runID, requestID!, { text: body! });
+			return result;
 		}
 		if (steer !== null) {
 			const active = this.plane?.getRun(runID);

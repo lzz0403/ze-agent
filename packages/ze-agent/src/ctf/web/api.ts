@@ -5,6 +5,7 @@ import type { BlackboardStore, RunInfo } from "../blackboard.ts";
 import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
+import type { OperatorRequest, OperatorRequestService } from "../operator-requests.ts";
 import type { PlatformCampaignApi } from "../platform/campaign.ts";
 import type { PlatformSkillGenerator } from "../platform/generator.ts";
 import { progressSnapshot } from "../progress.ts";
@@ -59,6 +60,8 @@ export interface ActiveRun {
 	readonly store: BlackboardStore;
 	readonly engine: EngineControls;
 	readonly abort: AbortController;
+	/** F29: the per-run operator request channel (dangerous-op auth + agent questions). */
+	readonly operator?: OperatorRequestService;
 }
 
 /** §13.9 supervisor surface (F7): launch + per-run console. */
@@ -77,6 +80,8 @@ export interface RunConsoleResult {
 export interface RunConsoleView {
 	readonly active: boolean;
 	readonly pendingQuestion?: string;
+	/** F29: pending operator requests (dangerous-op auth + agent questions). */
+	readonly operatorRequests?: readonly OperatorRequest[];
 	/** F12 run timing: run start (epoch ms), available while the run is active. */
 	readonly startedAt?: number;
 	readonly result?: RunConsoleResult;
@@ -86,6 +91,12 @@ export interface SupervisorApi {
 	launch(payload: unknown): Promise<SupervisorLaunchOutcome>;
 	consoleView(runID: string): RunConsoleView;
 	consoleInput(runID: string, line: string): Promise<{ ok: boolean; error?: string }>;
+	/** F29: answer a pending operator request (auth decision or question text). */
+	operatorAnswer(
+		runID: string,
+		requestID: string,
+		answer: { approved?: boolean; scope?: "once" | "target"; note?: string; text?: string },
+	): { ok: boolean; error?: string };
 }
 
 /** §13.9 settings surface (F7): ze-agent.json CRUD. */
@@ -99,6 +110,8 @@ export interface SkillsApi {
 	list(): Promise<unknown>;
 	body(name: string): Promise<unknown | undefined>;
 	install(content: string): Promise<{ ok: boolean; name?: string; error?: string }>;
+	/** Remove a user-tier skill directory; bundled skills are not removable. */
+	remove(name: string): Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface ApiContext {
@@ -573,6 +586,12 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const body = await context.skills.body(decodeURIComponent(skillMatch[1]!));
 		return body === undefined ? error(`skill not found: ${decodeURIComponent(skillMatch[1]!)}`, 404) : json(body);
 	}
+	if (skillMatch !== null && request.method === "DELETE") {
+		if (context.skills === undefined) return error("skills are not available", 409);
+		const name = decodeURIComponent(skillMatch[1]!);
+		const result = await context.skills.remove(name);
+		return result.ok ? json(result) : error(result.error ?? `skill not removable: ${name}`, 400);
+	}
 	if (request.method === "POST" && url.pathname === "/api/skills/import") {
 		if (context.skills === undefined) return error("skills are not available", 409);
 		const body = await request.json();
@@ -753,6 +772,19 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		if (typeof body.line !== "string" || body.line.trim() === "") return error("line is required");
 		const result = await context.supervisor.consoleInput(runID, body.line);
 		return result.ok ? json(result) : error(result.error ?? "console input rejected", 409);
+	}
+	// F29: answer a pending operator request (dangerous-op auth / agent question).
+	const operatorMatch = /^operator\/([^/]+)$/.exec(rest.join("/"));
+	if (request.method === "POST" && operatorMatch !== null) {
+		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
+		const body = (await readBody(request)) as Record<string, unknown>;
+		const result = context.supervisor.operatorAnswer(runID, decodeURIComponent(operatorMatch[1]!), {
+			...(typeof body.approved === "boolean" ? { approved: body.approved } : {}),
+			...(body.scope === "once" || body.scope === "target" ? { scope: body.scope } : {}),
+			...(typeof body.note === "string" ? { note: body.note } : {}),
+			...(typeof body.text === "string" ? { text: body.text } : {}),
+		});
+		return result.ok ? json(result) : error(result.error ?? "operator answer rejected", 409);
 	}
 	if (request.method === "POST" && rest.join("/") === "intake/confirm") {
 		if (context.intake === undefined || context.intake.view().runID !== runID)

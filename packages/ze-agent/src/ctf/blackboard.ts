@@ -45,6 +45,7 @@ import {
 	type SeedProposal,
 	type SessionEntity,
 	type SharedFact,
+	type TargetAttempt,
 	type TargetEntry,
 	type Tree,
 } from "./tree/types.ts";
@@ -81,6 +82,8 @@ export interface ForestManifest {
 	readonly campaign?: CampaignState;
 	/** F26: the engine-maintained forest-level target ledger. */
 	readonly targets?: readonly TargetEntry[];
+	/** Semantic work and negative-coverage ledger; shared across every tree. */
+	readonly targetAttempts?: readonly TargetAttempt[];
 	/** F27: the persisted-access registry (attack graph owned-host cards). */
 	readonly access?: readonly AccessEntry[];
 }
@@ -348,6 +351,7 @@ export class BlackboardStore {
 				...(manifest.sessions !== undefined ? { sessions: manifest.sessions } : {}),
 				...(manifest.campaign !== undefined ? { campaign: manifest.campaign } : {}),
 				...(manifest.targets !== undefined ? { targets: manifest.targets } : {}),
+				...(manifest.targetAttempts !== undefined ? { targetAttempts: manifest.targetAttempts } : {}),
 				...(manifest.access !== undefined ? { access: manifest.access } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
@@ -373,6 +377,7 @@ export class BlackboardStore {
 				...(forest.sessions !== undefined ? { sessions: forest.sessions } : {}),
 				...(forest.campaign !== undefined ? { campaign: forest.campaign } : {}),
 				...(forest.targets !== undefined ? { targets: forest.targets } : {}),
+				...(forest.targetAttempts !== undefined ? { targetAttempts: forest.targetAttempts } : {}),
 				...(forest.access !== undefined ? { access: forest.access } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};

@@ -283,6 +283,10 @@ export interface SeedProposal {
 	readonly rationale: string;
 	readonly expectedObservation: string;
 	readonly priority: number;
+	/** Explicit target identity wins over any best-effort inference from title/prompt. */
+	readonly target?: string;
+	/** Optional service port paired with target (or with an inferred Web/Pentest target). */
+	readonly port?: string;
 }
 
 /**
@@ -407,6 +411,56 @@ export interface CampaignState {
  */
 export type TargetState = "open" | "claimed" | "exhausted" | "covered";
 
+/** Monotonic penetration lifecycle for one host/service work item. */
+export type TargetPhase =
+	| "discovery"
+	| "service-enum"
+	| "initial-access"
+	| "local-enum"
+	| "privesc"
+	| "credential"
+	| "pivot"
+	| "lateral"
+	| "loot"
+	| "exhausted";
+
+/** Outcome of one canonicalized unit of work against a target/service. */
+export type TargetAttemptOutcome = "running" | "negative" | "positive" | "inconclusive" | "error";
+
+/**
+ * Evidence-backed negative knowledge. Unlike an error/inconclusive result,
+ * this suppresses equivalent work until expiresAt (or for the whole run when
+ * expiresAt is absent).
+ */
+export interface TargetNegativeFinding {
+	readonly conclusion: string;
+	readonly evidence: readonly string[];
+	readonly expiresAt?: number;
+}
+
+/**
+ * One semantic work unit in the forest-wide coverage ledger. The fingerprint
+ * covers canonical host/service, technique, scope, and normalized parameters;
+ * it deliberately does not cover command spelling.
+ */
+export interface TargetAttempt {
+	readonly fingerprint: string;
+	readonly target: string;
+	readonly port?: string;
+	readonly service?: string;
+	readonly technique: string;
+	readonly scope?: string;
+	readonly parameters?: Readonly<Record<string, string | number | boolean>>;
+	readonly claimedBy: string;
+	readonly outcome: TargetAttemptOutcome;
+	readonly summary?: string;
+	readonly evidence?: readonly string[];
+	readonly negative?: TargetNegativeFinding;
+	readonly leaseExpiresAt?: number;
+	readonly startedAt: number;
+	readonly updatedAt: number;
+}
+
 /**
  * F26: the forest-level target ledger — who is working which host:port, how
  * many flags it has yielded, and whether it looks exhausted. Tree blackboards
@@ -416,11 +470,18 @@ export type TargetState = "open" | "claimed" | "exhausted" | "covered";
  */
 export interface TargetEntry {
 	readonly target: string; // host or host:port
+	/** Canonical host identity used for matching; target remains the human-facing spelling. */
+	readonly canonicalTarget?: string;
+	/** Other normalized names/addresses proven to identify the same host. */
+	readonly aliases?: readonly string[];
 	readonly port?: string;
 	readonly service?: string;
 	readonly claimedBy?: string; // agent currently owning the target
+	/** Epoch ms. A different agent may atomically take over after this instant. */
+	readonly leaseExpiresAt?: number;
 	readonly flagsConfirmed: number;
 	readonly state: TargetState;
+	readonly phase: TargetPhase;
 	/** Source chain: the record that surfaced this (lateral) target. */
 	readonly discoveredVia?: string;
 	readonly updatedAt: number;
@@ -462,6 +523,8 @@ export interface Forest {
 	readonly campaign?: CampaignState;
 	/** F26: forest-level target ledger (engine-maintained; shared across trees). */
 	readonly targets?: readonly TargetEntry[];
+	/** Semantic work/negative-coverage ledger shared across every tree. */
+	readonly targetAttempts?: readonly TargetAttempt[];
 	/** F27: persisted-access registry (the attack graph's owned-host cards). */
 	readonly access?: readonly AccessEntry[];
 }
@@ -479,31 +542,35 @@ export interface Budgets {
 	readonly maxRefillsPerIdea: number; // refill questions per idea before forced death
 	readonly maxConcurrentAgents: number; // agent turns running at once across the forest
 	readonly agentTurnTimeoutSec: number; // per-turn timeout; a timeout is execution failure
+	readonly maxAgentToolCallsPerTurn: number; // bounded execution quantum before a structured checkpoint
+	readonly maxAutoContinuations: number; // productive checkpoints immediately resumed without patrol delay
 	readonly maxAgentRespawns: number; // harness respawns for infrastructure failures
 	readonly maxConsecutiveAgentFailures: number; // failed turns before the wake circuit opens
 	readonly patrolIntervalSec: number; // main agent patrol cadence
-	readonly mainReconTimeoutSec: number; // F11 DEPRECATED: kept for config compatibility; Scout is capability-bounded (tool calls + per-command cap), no wall-clock cutoff
+	readonly mainReconTimeoutSec: number; // F11 total Scout wall-clock deadline
 	readonly mainReconMaxToolCalls: number; // F11 maximum Scout tool executions
 	readonly mainReconCommandTimeoutSec: number; // F11 maximum one Scout bash execution
-	readonly mainRouteTimeoutSec: number; // F11 DEPRECATED: kept for config compatibility; the Router turn is submit-only and ends when it submits
+	readonly mainRouteTimeoutSec: number; // F11 submit-only Router wall-clock deadline
 }
 
 export const DEFAULT_BUDGETS: Budgets = {
-	maxTrees: 6,
-	maxDepth: 5,
-	maxNodesPerTree: 16,
-	maxTotalNodes: 48,
+	maxTrees: 4,
+	maxDepth: 10,
+	maxNodesPerTree: 12,
+	maxTotalNodes: 32,
 	maxIdeasPerTurn: 3,
 	maxRefillsPerIdea: 2,
-	maxConcurrentAgents: 6,
-	agentTurnTimeoutSec: 600,
+	maxConcurrentAgents: 4,
+	agentTurnTimeoutSec: 240,
+	maxAgentToolCallsPerTurn: 6,
+	maxAutoContinuations: 2,
 	maxAgentRespawns: 2,
 	maxConsecutiveAgentFailures: 3,
-	patrolIntervalSec: 120,
-	mainReconTimeoutSec: 180,
-	mainReconMaxToolCalls: 12,
-	mainReconCommandTimeoutSec: 90,
-	mainRouteTimeoutSec: 60,
+	patrolIntervalSec: 30,
+	mainReconTimeoutSec: 90,
+	mainReconMaxToolCalls: 6,
+	mainReconCommandTimeoutSec: 30,
+	mainRouteTimeoutSec: 30,
 };
 
 // ---------------------------------------------------------------------------
@@ -518,6 +585,7 @@ export interface ProjectionCaps {
 	readonly synthesisEvidence: number;
 	readonly directions: number;
 	readonly toolEvidence: number;
+	readonly targetAttempts: number;
 }
 
 export const DEFAULT_PROJECTION_CAPS: ProjectionCaps = {
@@ -528,6 +596,7 @@ export const DEFAULT_PROJECTION_CAPS: ProjectionCaps = {
 	synthesisEvidence: 32,
 	directions: 4,
 	toolEvidence: 16,
+	targetAttempts: 32,
 };
 
 /**
@@ -554,6 +623,8 @@ export interface Projection {
 	readonly toolEvidence?: readonly BlackboardRecord[];
 	/** F26: the forest's target ledger (shared across trees), recently updated first. */
 	readonly targets?: readonly TargetEntry[];
+	/** Forest-wide semantic attempts, including active work and negative coverage. */
+	readonly targetAttempts?: readonly TargetAttempt[];
 	/** F27: the forest's persisted-access registry (attack graph), host-agnostic flat list. */
 	readonly access?: readonly AccessEntry[];
 }

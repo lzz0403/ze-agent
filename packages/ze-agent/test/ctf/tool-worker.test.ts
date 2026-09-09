@@ -218,6 +218,7 @@ describe("DockerWorker", () => {
 		const run = docker.calls.find((args) => args[0] === "run")!;
 		expect(run.join(" ")).toContain("type=bind,src=");
 		expect(run.join(" ")).toContain("dst=/workspace");
+		expect(run.join(" ")).toContain("--tmpfs /workspace/.ctf:rw,nosuid,nodev,noexec,size=16m");
 		expect(run.join(" ")).toMatch(/--env ZE_WORKER_TOKEN=\S+/);
 		await worker.exec("id");
 		expect(docker.calls.filter((args) => args[0] === "run")).toHaveLength(1);

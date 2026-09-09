@@ -1034,11 +1034,12 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 		expect(Object.keys(engine.state.trees["t1/a0"].agents).sort()).toEqual(["t1/a0", "t1/a1"]);
 	});
 
-	it("F27: a proven access fact owns the host — graph entry, covered doors, claimant steering, lateral tree", async () => {
+	it("F27: proven access covers its ingress while the author and lateral tree continue deeper", async () => {
 		const accessFact = {
 			factType: "access",
 			subject: "10.0.0.5",
 			asset: "10.0.0.5",
+			port: 8080,
 			level: "root",
 			method: "ROP shell via exrop",
 			accessKind: "ssh-key",
@@ -1046,10 +1047,10 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 			reentryProven: true,
 			evidence: [{ quote: "uid=0(root) gid=0(root)" }],
 		};
-		const { engine, events } = await makeEngine(
+		const { engine, calls, events } = await makeEngine(
 			{
 				"t1/a0": [submit({ action: "executed", facts: [accessFact] }), executedStep], // +foothold milestone wake
-				"t2/a0": [executedStep], // the covered-door steering wake
+				"t2/a0": [executedStep], // a distinct SSH hypothesis stays runnable
 				"t3/a0": [executedStep], // the planted lateral tree's root turn
 			},
 			{ maxConcurrentAgents: 1 },
@@ -1067,15 +1068,14 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 			reentryProven: true,
 			tree: "t1/a0",
 		});
-		// both doors of the owned host are covered — outside re-exploitation is redundant
+		// Only the evidenced ingress is covered. A different service remains an
+		// open hypothesis rather than being erased by host-level access.
 		expect(findTarget(engine.state.targets ?? [], "10.0.0.5", "8080")?.state).toBe("covered");
-		expect(findTarget(engine.state.targets ?? [], "10.0.0.5", "22")?.state).toBe("covered");
-		// the other door's claimant was steered (persistent direction + wake)
-		expect(
-			(engine.state.directions ?? []).some(
-				(direction) => direction.tree === "t2/a0" && direction.text.includes("OWNED"),
-			),
-		).toBe(true);
+		expect(findTarget(engine.state.targets ?? [], "10.0.0.5", "22")?.state).toBe("claimed");
+		expect((engine.state.directions ?? []).some((direction) => direction.tree === "t2/a0")).toBe(false);
+		// The foothold wake is not merely queued: the original author executes a
+		// second turn and receives a chance to enumerate/privesc from inside.
+		expect(calls.get("t1/a0")).toHaveLength(2);
 		// a lateral tree was planted, seeded with the access usage
 		const lateralRoot = Object.keys(engine.state.trees).find((root) => root !== "t1/a0" && root !== "t2/a0");
 		expect(lateralRoot).toBe("t3/a0");

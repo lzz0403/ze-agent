@@ -69,6 +69,21 @@ describe("resolveBudgets precedence (§9: CLI > ze-agent.json > defaults)", () =
 });
 
 describe("validation", () => {
+	it("accepts a skills.disabled switch list and rejects malformed entries", () => {
+		const parsed = parseZeAgentConfig(JSON.stringify({ skills: { disabled: ["ctf-web", "ban-evasion"] } }), "test");
+		expect(parsed.skills?.disabled).toEqual(["ctf-web", "ban-evasion"]);
+		// duplicates collapse
+		const deduped = parseZeAgentConfig(JSON.stringify({ skills: { disabled: ["ctf-web", "ctf-web"] } }), "test");
+		expect(deduped.skills?.disabled).toEqual(["ctf-web"]);
+		expect(() => parseZeAgentConfig(JSON.stringify({ skills: { disabled: "ctf-web" } }), "test")).toThrow(
+			/skills.disabled.*array/,
+		);
+		expect(() => parseZeAgentConfig(JSON.stringify({ skills: { disabled: ["Bad Name"] } }), "test")).toThrow(
+			ConfigError,
+		);
+		expect(() => parseZeAgentConfig(JSON.stringify({ skills: ["ctf-web"] }), "test")).toThrow(ConfigError);
+	});
+
 	it("accepts explicit operating modes and rejects unknown modes", () => {
 		expect(parseZeAgentConfig(JSON.stringify({ mode: "normal" }), "test").mode).toBe("normal");
 		expect(parseZeAgentConfig(JSON.stringify({ mode: "platform" }), "test").mode).toBe("platform");
@@ -286,7 +301,7 @@ describe("validation", () => {
 		const config = parseZeAgentConfig(text, "ze-agent.example.json");
 		expect(config.model).toBe("k3");
 		expect(config.maxConcurrentRuns).toBe(2);
-		expect(config.budgets?.maxTrees).toBe(6);
+		expect(config.budgets?.maxTrees).toBe(4);
 	});
 });
 

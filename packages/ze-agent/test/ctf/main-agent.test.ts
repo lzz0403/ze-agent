@@ -60,7 +60,15 @@ describe("normalizeSeeds (untrusted output, §17)", () => {
 	it("keeps valid entries and rejects malformed ones without dropping them", () => {
 		const { seeds, rejected } = normalizeSeeds({
 			seeds: [
-				{ title: "  dir leak  ", prompt: " probe /.git ", rationale: "r", expectedObservation: "e", priority: 9 },
+				{
+					title: "  dir leak  ",
+					prompt: " probe /.git ",
+					rationale: "r",
+					expectedObservation: "e",
+					priority: 9,
+					target: " app.htb ",
+					port: " 8443 ",
+				},
 				{ title: "no priority", prompt: "p", rationale: "r", expectedObservation: "e" },
 				{ title: "", prompt: "p", rationale: "r", expectedObservation: "e", priority: 1 },
 				{ title: "bad priority", prompt: "p", rationale: "r", expectedObservation: "e", priority: Number.NaN },
@@ -74,6 +82,8 @@ describe("normalizeSeeds (untrusted output, §17)", () => {
 			rationale: "r",
 			expectedObservation: "e",
 			priority: 9,
+			target: "app.htb",
+			port: "8443",
 		});
 		expect(rejected).toHaveLength(4);
 		expect(rejected.join("\n")).toContain("priority");
@@ -128,14 +138,27 @@ describe("parsePatrolDecision (§7)", () => {
 			wakes: ["t1/a2", " t2/a0 "],
 			plants: [
 				{ leftover: 1 },
-				{ seed: { title: "fresh", prompt: "p", rationale: "r", expectedObservation: "e", priority: 4 } },
+				{
+					seed: {
+						title: "fresh",
+						prompt: "p",
+						rationale: "r",
+						expectedObservation: "e",
+						priority: 4,
+						target: " app.htb ",
+						port: " 443 ",
+					},
+				},
 			],
 			finish: true,
 			note: "forest looks tired",
 		});
 		expect(parsed?.decision.wakes).toEqual(["t1/a2", "t2/a0"]);
 		expect(parsed?.decision.plants[0]).toEqual({ kind: "leftover", index: 1 });
-		expect(parsed?.decision.plants[1]).toMatchObject({ kind: "new", seed: { title: "fresh", priority: 4 } });
+		expect(parsed?.decision.plants[1]).toMatchObject({
+			kind: "new",
+			seed: { title: "fresh", priority: 4, target: "app.htb", port: "443" },
+		});
 		expect(parsed?.decision.finish).toBe(true);
 		expect(parsed?.decision.note).toBe("forest looks tired");
 	});
@@ -258,6 +281,45 @@ describe("forestDigest (§7)", () => {
 		// missing context segments are omitted, not rendered as holes
 		expect(digest).toContain('claimed: 10.0.0.2 — pending "flag{b}" by t1/a0');
 	});
+
+	it("renders target cards as hints and semantic attempts as the exclusion boundary", () => {
+		const forest: Forest = {
+			...makeForestFixture(),
+			targets: [
+				{
+					target: "app.htb",
+					port: "443",
+					service: "https",
+					claimedBy: "t1/a0",
+					flagsConfirmed: 0,
+					state: "claimed",
+					phase: "service-enum",
+					updatedAt: 3000,
+				},
+			],
+			targetAttempts: [
+				{
+					fingerprint: "app.htb|443|https|sql-injection|post /login|",
+					target: "app.htb",
+					port: "443",
+					service: "https",
+					technique: "sql-injection",
+					scope: "POST /login",
+					claimedBy: "t1/a0",
+					outcome: "running",
+					leaseExpiresAt: 9000,
+					startedAt: 3000,
+					updatedAt: 3000,
+				},
+			],
+		};
+		const digest = forestDigest(forest, 4000, 120);
+
+		expect(digest).toContain("coordination hints only");
+		expect(digest).toContain("claimedBy does not exclude distinct same-port hypotheses");
+		expect(digest).toContain("exclusive boundary is target + service + technique + scope");
+		expect(digest).toContain("app.htb:443 [running] service=https technique=sql-injection scope=POST /login");
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -321,6 +383,9 @@ describe("MainAgent harness (§14.12 mechanics, §13.10.5 phases)", () => {
 		const call = calls.get("main")?.[0];
 		expect(toolNames(call)).toEqual(SCOUT_TOOL_NAMES);
 		expect(lastPromptText(call!)).toContain("Scout the challenge");
+		expect(lastPromptText(call!)).toContain("## Deterministic fast triage (web)");
+		expect(lastPromptText(call!)).toContain("web-baseline-response");
+		expect(lastPromptText(call!)).toContain("Auto-route skills: web-enumeration, web-exploitation");
 		expect(call?.systemPrompt).toContain("perform initial reconnaissance");
 		expect(call?.systemPrompt).toContain("Probe the authorized web target");
 		await mainAgent.shutdown();
@@ -344,7 +409,7 @@ describe("MainAgent harness (§14.12 mechanics, §13.10.5 phases)", () => {
 		const { mainAgent, calls } = makeMainAgent(
 			{
 				main: [
-					submit({ command: "echo one" }, "bash"),
+					submit({ command: "echo 'HTTP/1.1 200 OK'" }, "bash"),
 					submit({ command: "echo two" }, "bash"), // 2nd nonterminal tool result — cap hit
 					submit(VALID_SEEDS, "submit_seeds"),
 				],
@@ -358,6 +423,11 @@ describe("MainAgent harness (§14.12 mechanics, §13.10.5 phases)", () => {
 		expect(toolNames(mainCalls[0])).toEqual(SCOUT_TOOL_NAMES);
 		expect(toolNames(mainCalls[2])).toEqual(["submit_seeds"]);
 		expect(lastPromptText(mainCalls[2])).toContain("Reconnaissance is over");
+		expect(lastPromptText(mainCalls[2])).not.toContain("- web-baseline-response");
+		const uncovered = lastPromptText(mainCalls[2])
+			.split("\n")
+			.find((line) => line.startsWith("Uncovered technique families:"));
+		expect(uncovered).not.toContain("web.surface-map");
 		await mainAgent.shutdown();
 	});
 
@@ -387,25 +457,46 @@ describe("MainAgent harness (§14.12 mechanics, §13.10.5 phases)", () => {
 		await mainAgent.shutdown();
 	});
 
-	it("the Scout pass has no wall-clock cutoff: a slow command finishes, then the Scout submits", async () => {
-		// `sleep` works in Git Bash and PowerShell alike. mainReconTimeoutSec is
-		// deprecated and ignored: with the old wall clock this 2s sleep would
-		// have been aborted at 1s; now the pass waits for the tool and ends
-		// only when the Scout submits (or the tool-call cap trips).
+	it("the Scout wall-clock cutoff aborts slow reconnaissance and enters the Router", async () => {
+		// `sleep` works in Git Bash and PowerShell alike. The one-second Scout
+		// deadline aborts it; bounded evidence is carried into a clean Router
+		// harness even though the poisoned provider operation is discarded.
 		const sleepOnce: ScriptStep = () =>
 			fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 2" }, { id: "sleep-1" }), {
 				stopReason: "toolUse",
 			});
+		const settleOrRoute: ScriptStep = (context) =>
+			context.tools?.length === 1 && context.tools[0]?.name === "submit_seeds"
+				? submit(VALID_SEEDS, "submit_seeds")(context)
+				: fauxAssistantMessage("settling aborted Scout operation");
 		const { mainAgent, calls } = makeMainAgent(
-			{ main: [sleepOnce, submit(VALID_SEEDS, "submit_seeds")] },
-			{ mainReconTimeoutSec: 1 }, // ignored — no wall clock anymore
+			{
+				// Abort reconciliation may ask the provider to settle one or more
+				// in-flight messages before the fresh Router harness runs.
+				main: [
+					submit({ command: "echo 'SCOUT_RECOVERY_MARKER token=super-secret HTTP/1.1 200 OK'" }, "bash"),
+					sleepOnce,
+					...Array.from({ length: 6 }, () => settleOrRoute),
+				],
+			},
+			{ mainReconTimeoutSec: 1 },
 		);
 		const startedAt = performance.now();
 		const result = await mainAgent.generateSeeds();
 		const elapsedMs = performance.now() - startedAt;
 		expect(result?.seeds.map((s) => s.title)).toEqual(["dir leak"]);
-		expect(elapsedMs).toBeGreaterThanOrEqual(1900); // the sleep actually finished
-		expect(calls.get("main")).toHaveLength(2); // Scout bash turn, then the submit turn
+		expect(elapsedMs).toBeLessThan(1900);
+		const routerCall = calls.get("main")?.at(-1);
+		expect(toolNames(routerCall)).toEqual(["submit_seeds"]);
+		expect(lastPromptText(routerCall!)).toContain("Recovered bounded Scout evidence");
+		expect(lastPromptText(routerCall!)).toContain("SCOUT_RECOVERY_MARKER");
+		expect(lastPromptText(routerCall!)).toContain("token=[REDACTED]");
+		expect(lastPromptText(routerCall!)).not.toContain("super-secret");
+		expect(lastPromptText(routerCall!)).not.toContain("- web-baseline-response");
+		const uncovered = lastPromptText(routerCall!)
+			.split("\n")
+			.find((line) => line.startsWith("Uncovered technique families:"));
+		expect(uncovered).not.toContain("web.surface-map");
 		await mainAgent.shutdown();
 	});
 

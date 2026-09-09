@@ -6,8 +6,7 @@
  * while bash goes wherever the worker executes (host or container).
  */
 
-import type { ExecutionEnv, ShellExecOptions } from "../pi.ts";
-import { NodeExecutionEnv } from "../pi.ts";
+import type { ExecutionEnv, NodeExecutionEnv, ShellExecOptions } from "../pi.ts";
 import type { ToolWorker, ToolWorkerExecResult } from "./types.ts";
 
 export class WorkerExecutionEnv implements ExecutionEnv {

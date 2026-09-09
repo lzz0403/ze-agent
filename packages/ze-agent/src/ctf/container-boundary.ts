@@ -61,6 +61,9 @@ export function buildContainerCommand(
 		`--network=${boundary.network}`,
 		"--tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m",
 		`--mount ${shellQuote(workspaceMount)}`,
+		// Hide orchestrator-owned manifests/vault ciphertext from the broad
+		// read-only workspace mount. The agent's own scratch stays available at /work.
+		"--tmpfs /workspace/.ctf:rw,nosuid,nodev,noexec,size=16m",
 		`--mount ${shellQuote(scratchMount)}`,
 		"--workdir /work",
 		"--entrypoint /bin/bash",

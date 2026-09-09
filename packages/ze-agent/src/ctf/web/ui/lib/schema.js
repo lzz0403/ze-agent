@@ -12,11 +12,15 @@ export const BUDGET_KEYS = [
 	["maxRefillsPerIdea", "每想法补充次数"],
 	["maxConcurrentAgents", "并发代理数"],
 	["agentTurnTimeoutSec", "回合超时 (s)"],
+	["maxAgentToolCallsPerTurn", "每回合工具执行上限"],
+	["maxAutoContinuations", "有效回合自动续跑次数"],
 	["maxAgentRespawns", "代理重生上限"],
 	["maxConsecutiveAgentFailures", "连续失败熔断阈值"],
 	["patrolIntervalSec", "巡逻间隔 (s)"],
+	["mainReconTimeoutSec", "Main 侦察总超时 (s)"],
 	["mainReconMaxToolCalls", "Main 侦察工具上限"],
 	["mainReconCommandTimeoutSec", "Main 侦察单命令超时 (s)"],
+	["mainRouteTimeoutSec", "Main 路由超时 (s)"],
 ];
 
 export const MODEL_FIELDS = [

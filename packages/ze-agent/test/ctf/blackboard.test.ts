@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
-import type { Tree } from "../../src/ctf/tree/types.ts";
+import { DEFAULT_BUDGETS, type Tree } from "../../src/ctf/tree/types.ts";
 import { makeTree } from "./tree/helpers.ts";
 
 let worktree: string;
@@ -30,8 +30,8 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		const forest = JSON.parse(await readFile(join(worktree, ".ctf", "run-1", "forest.json"), "utf8"));
 		expect(forest.runID).toBe("run-1");
 		expect(forest.trees).toEqual([]);
-		expect(forest.budgets.maxTrees).toBe(6);
-		expect(forest.budgets.patrolIntervalSec).toBe(120);
+		expect(forest.budgets.maxTrees).toBe(DEFAULT_BUDGETS.maxTrees);
+		expect(forest.budgets.patrolIntervalSec).toBe(DEFAULT_BUDGETS.patrolIntervalSec);
 
 		const loaded = await store.loadForest();
 		expect(loaded.trees).toEqual({});
@@ -102,6 +102,22 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 					ts: 2004,
 				},
 			],
+			targetAttempts: [
+				{
+					fingerprint: "target|80|http|http-probe||",
+					target: "target.htb",
+					port: "80",
+					service: "http",
+					technique: "http-probe",
+					claimedBy: "t1/a0",
+					outcome: "negative",
+					summary: "admin endpoint absent",
+					evidence: ["t1/r6"],
+					negative: { conclusion: "HTTP 404", evidence: ["t1/r6"] },
+					startedAt: 2005,
+					updatedAt: 2006,
+				},
+			],
 		});
 		const loaded = await store.loadForest();
 		expect(loaded.campaign?.phase).toBe("paused-hard-wall");
@@ -110,6 +126,11 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		expect(loaded.flagVerifications?.[0].status).toBe("passed");
 		expect(loaded.credentials?.[0].secretRef).toBe("artifact/key");
 		expect(loaded.sessions?.[0].sessionType).toBe("ssh");
+		expect(loaded.targetAttempts?.[0]).toMatchObject({
+			technique: "http-probe",
+			outcome: "negative",
+			negative: { conclusion: "HTTP 404" },
+		});
 	});
 
 	it("migrates legacy verified flag records to candidate on load", async () => {

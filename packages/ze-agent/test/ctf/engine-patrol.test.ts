@@ -204,7 +204,7 @@ describe("patrol: stall detection and wake targeting (§7)", () => {
 				],
 				"t1/a1": [executedOnce, executedOnce],
 			},
-			{ patrolIntervalSec: 60 },
+			{ patrolIntervalSec: 60, maxAutoContinuations: 0 },
 			{ now: 1_000_000 },
 		);
 
@@ -753,6 +753,27 @@ describe("blocked agents (§14.14)", () => {
 // ---------------------------------------------------------------------------
 
 describe("run timing (F12)", () => {
+	it("applies a patrol interval budget update to subsequent sleeps", async () => {
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+					...Array.from({ length: 100 }, () => submit({}, "patrol_decision")),
+				],
+				"t1/a0": [submit({ action: "executed" })],
+			},
+			{ patrolIntervalSec: 30 },
+		);
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal });
+		await waitFor(() => (rig.calls.get("main") ?? []).length >= 2);
+
+		expect((await rig.engine.updateBudgets({ patrolIntervalSec: 0.01 })).ok).toBe(true);
+		await waitFor(() => (rig.calls.get("main") ?? []).length >= 4, 1000);
+
+		rig.ctl.abort();
+		expect((await run).end).toBe("aborted");
+	});
+
 	it("runForest stamps finishedAt once on the end path and persists it", async () => {
 		const rig = await makeRig({
 			main: [submit({ seeds: [] }, "submit_seeds"), submit({ seeds: [] }, "submit_seeds")],

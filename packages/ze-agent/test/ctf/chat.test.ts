@@ -8,8 +8,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AgentHarnessEvent, Session } from "../../src/ctf/pi.ts";
 import type { LiveRoleModels } from "../../src/ctf/run.ts";
-import { ChatError, ChatService, type ChatHarnessHandle, type ChatStreamEvent } from "../../src/ctf/web/chat.ts";
+import { ChatError, type ChatHarnessHandle, ChatService, type ChatStreamEvent } from "../../src/ctf/web/chat.ts";
 import { startWebControlPlane, type WebControlPlane } from "../../src/ctf/web/server.ts";
 
 let worktree: string;
@@ -36,13 +37,17 @@ const USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-type Script = (emit: (event: never) => void, text: string, session: never) => Promise<{ stopReason: string; usage?: never }>;
+type Script = (
+	emit: (event: AgentHarnessEvent) => void,
+	text: string,
+	session: Session,
+) => Promise<Awaited<ReturnType<ChatHarnessHandle["prompt"]>>>;
 
 /** A scripted ChatHarnessHandle: subscribe captures the listener, prompt runs the script. */
-function scripted(script: Script, flags?: { aborted?: () => boolean }) {
+function scripted(script: Script, flags?: { aborted?: () => void }) {
 	const handles: ChatHarnessHandle[] = [];
-	const factory = (session: never): ChatHarnessHandle => {
-		let listener: ((event: never) => void) | undefined;
+	const factory = (session: Session): ChatHarnessHandle => {
+		let listener: ((event: AgentHarnessEvent) => void) | undefined;
 		const handle: ChatHarnessHandle = {
 			subscribe(l) {
 				listener = l;
@@ -68,7 +73,11 @@ async function collect(events: AsyncIterable<ChatStreamEvent>): Promise<ChatStre
 
 describe("ChatService", () => {
 	it("creates sessions and lists them with a placeholder title", async () => {
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const { id } = await chat.create();
 		const sessions = await chat.list();
 		expect(sessions).toHaveLength(1);
@@ -79,7 +88,11 @@ describe("ChatService", () => {
 	it("binds a session to a chosen workspace and lists sessions across workspaces", async () => {
 		const other = join(worktree, "elsewhere");
 		await mkdir(other, { recursive: true });
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const home = await chat.create();
 		const away = await chat.create({ workdir: other });
 		const byId = new Map((await chat.list()).map((session) => [session.id, session]));
@@ -89,8 +102,14 @@ describe("ChatService", () => {
 	});
 
 	it("rejects a non-directory workdir at create", async () => {
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
-		await expect(chat.create({ workdir: join(worktree, "missing") })).rejects.toMatchObject({ code: "invalid_workdir" });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
+		await expect(chat.create({ workdir: join(worktree, "missing") })).rejects.toMatchObject({
+			code: "invalid_workdir",
+		});
 	});
 
 	it("browse lists visible subdirectories and rejects non-directories", async () => {
@@ -98,7 +117,11 @@ describe("ChatService", () => {
 		await mkdir(join(worktree, "alpha"));
 		await mkdir(join(worktree, ".hidden"));
 		await writeFile(join(worktree, "file.txt"), "x");
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const result = await chat.browse();
 		expect(result.path).toBe(worktree);
 		expect(result.dirs.map((dir) => dir.name)).toEqual(["alpha", "beta"]);
@@ -181,7 +204,9 @@ describe("ChatService", () => {
 
 	it("rejects a second concurrent prompt with busy", async () => {
 		let release!: () => void;
-		const gate = new Promise<void>((resolve) => (release = resolve));
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
 		const { factory } = scripted(async () => {
 			await gate;
 			return { stopReason: "stop" };
@@ -196,7 +221,11 @@ describe("ChatService", () => {
 
 	it("stop() aborts the cached harness; unknown ids return false", async () => {
 		let aborted = false;
-		const { factory } = scripted(async () => ({ stopReason: "stop" }), { aborted: () => (aborted = true) });
+		const { factory } = scripted(async () => ({ stopReason: "stop" }), {
+			aborted: () => {
+				aborted = true;
+			},
+		});
 		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: factory });
 		const { id } = await chat.create();
 		await collect(await chat.prompt(id, "hi"));
@@ -206,13 +235,21 @@ describe("ChatService", () => {
 	});
 
 	it("refuses prompts without a configured model", async () => {
-		const chat = new ChatService({ worktree, resolveLive: async () => undefined, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => undefined,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const { id } = await chat.create();
 		await expect(chat.prompt(id, "hi")).rejects.toMatchObject({ code: "no_model" });
 	});
 
 	it("remove() deletes the session; history then reports not-found", async () => {
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const { id } = await chat.create();
 		expect(await chat.remove(id)).toBe(true);
 		expect(await chat.history(id)).toBeUndefined();
@@ -221,13 +258,24 @@ describe("ChatService", () => {
 	});
 
 	it("recordLaunch persists a launch entry that history and the title reflect", async () => {
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const { id } = await chat.create();
 		expect(await chat.recordLaunch("missing", { text: "x", runID: "r0" })).toBe(false);
-		expect(await chat.recordLaunch(id, { text: "Pwn the portal at 10.0.0.8", runID: "r1", category: "web" })).toBe(true);
+		expect(await chat.recordLaunch(id, { text: "Pwn the portal at 10.0.0.8", runID: "r1", category: "web" })).toBe(
+			true,
+		);
 		const history = await chat.history(id);
 		expect(history).toHaveLength(1);
-		expect(history![0]).toMatchObject({ role: "launch", text: "Pwn the portal at 10.0.0.8", runID: "r1", category: "web" });
+		expect(history![0]).toMatchObject({
+			role: "launch",
+			text: "Pwn the portal at 10.0.0.8",
+			runID: "r1",
+			category: "web",
+		});
 		// 启动条目也是标题来源（首条用户消息的替代）
 		expect((await chat.list())[0]!.title).toBe("Pwn the portal at 10.0.0.8");
 	});
@@ -235,7 +283,11 @@ describe("ChatService", () => {
 	it("setWorkdir rebinds an empty session, replacing its id", async () => {
 		const other = join(worktree, "elsewhere");
 		await mkdir(other, { recursive: true });
-		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: scripted(async () => ({ stopReason: "stop" })).factory });
+		const chat = new ChatService({
+			worktree,
+			resolveLive: async () => fakeLive,
+			createHarness: scripted(async () => ({ stopReason: "stop" })).factory,
+		});
 		const { id } = await chat.create();
 		const moved = await chat.setWorkdir(id, other);
 		expect(moved.id).not.toBe(id);
@@ -251,7 +303,11 @@ describe("ChatService", () => {
 		const other = join(worktree, "elsewhere");
 		await mkdir(other, { recursive: true });
 		const { factory } = scripted(async (_emit, text, session) => {
-			await (session as { appendMessage(m: unknown): Promise<string> }).appendMessage({ role: "user", content: text, timestamp: Date.now() });
+			await (session as { appendMessage(m: unknown): Promise<string> }).appendMessage({
+				role: "user",
+				content: text,
+				timestamp: Date.now(),
+			});
 			return { stopReason: "stop" };
 		});
 		const chat = new ChatService({ worktree, resolveLive: async () => fakeLive, createHarness: factory });
@@ -364,7 +420,11 @@ describe("chat routes", () => {
 					createdWith.push(options?.workdir);
 					return { id: "c1" };
 				},
-				browse: async (path) => ({ path: path ?? worktree, parent: worktree, dirs: [{ name: "sub", path: join(worktree, "sub") }] }),
+				browse: async (path) => ({
+					path: path ?? worktree,
+					parent: worktree,
+					dirs: [{ name: "sub", path: join(worktree, "sub") }],
+				}),
 				history: async () => undefined,
 				remove: async () => false,
 				prompt: async () => {

@@ -96,6 +96,11 @@ export function projectionFor(
 		// F26: the target ledger is forest-wide shared memory (like confirmed
 		// flags) — every projection carries it so agents see who works what.
 		targets: [...(forest?.targets ?? [])].sort((a, b) => b.updatedAt - a.updatedAt),
+		// Semantic work coverage is global: sibling trees should see in-flight
+		// probes and evidence-backed negative findings before repeating them.
+		targetAttempts: [...(forest?.targetAttempts ?? [])]
+			.sort((a, b) => b.updatedAt - a.updatedAt)
+			.slice(0, caps.targetAttempts),
 		// F27: the persisted-access registry rides along — the attack-graph
 		// rendering joins it with the ledger per host.
 		access: forest?.access ?? [],

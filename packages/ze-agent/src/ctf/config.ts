@@ -55,6 +55,13 @@ export interface ZeAgentConfig {
 	readonly platform?: PlatformSettings;
 	readonly platformModel?: PlatformModelSettings;
 	readonly toolWorker?: ToolWorkerSettings;
+	readonly skills?: SkillsSettings;
+}
+
+/** Skill library switches: named skills are excluded from runs (§13.7). */
+export interface SkillsSettings {
+	/** Skill names that stay on disk but are not indexed or loadable in runs. */
+	readonly disabled?: readonly string[];
 }
 
 /** Tool-worker settings (docker-worker-plan §3.2): bash execution surface. */
@@ -141,6 +148,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		credentials?: string;
 		webPort?: number;
 		maxConcurrentRuns?: number;
+		skills?: SkillsSettings;
 		platform?: PlatformSettings;
 		platformModel?: PlatformModelSettings;
 		toolWorker?: ToolWorkerSettings;
@@ -270,6 +278,30 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			}
 			if (parsed.mode !== undefined || parsed.image !== undefined || parsed.memoryMb !== undefined)
 				config.toolWorker = parsed;
+		}
+	}
+	if (doc.skills !== undefined) {
+		if (typeof doc.skills !== "object" || doc.skills === null || Array.isArray(doc.skills)) {
+			problems.push(`${origin}: "skills" must be an object ({ disabled? })`);
+		} else {
+			const skills = doc.skills as Record<string, unknown>;
+			if (skills.disabled !== undefined) {
+				if (!Array.isArray(skills.disabled)) {
+					problems.push(`${origin}: "skills.disabled" must be an array of skill names`);
+				} else {
+					const names: string[] = [];
+					for (const entry of skills.disabled) {
+						if (typeof entry !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(entry)) {
+							problems.push(
+								`${origin}: "skills.disabled" entries must be skill names (lowercase/digits/dashes)`,
+							);
+						} else if (!names.includes(entry)) {
+							names.push(entry);
+						}
+					}
+					config.skills = { disabled: names };
+				}
+			}
 		}
 	}
 	if (doc.platform !== undefined) {

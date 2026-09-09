@@ -59,6 +59,8 @@ export interface WebControlPlane {
 	getRun(runID: string): ActiveRun | undefined;
 	registerPlatform(platform: PlatformCampaignApi): void;
 	publishEngineEvent(runID: string, event: EngineEvent): void;
+	/** F29: push an out-of-band console line (operator request notifications). */
+	publishConsoleLine(runID: string, line: string): void;
 	close(): Promise<void>;
 }
 
@@ -456,6 +458,9 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 		getRun: (runID: string) => activeRuns.get(runID),
 		publishEngineEvent(runID: string, event: EngineEvent): void {
 			events.publish({ type: event.type, message: event.message, runID });
+		},
+		publishConsoleLine(runID: string, line: string): void {
+			events.publish({ type: "console", message: line, runID });
 		},
 		close(): Promise<void> {
 			return new Promise((resolve, reject) => server.close((cause) => (cause ? reject(cause) : resolve())));

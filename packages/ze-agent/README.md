@@ -65,19 +65,23 @@ and role models:
 ```json
 {
   "budgets": {
-    "maxTrees": 6,
-    "maxDepth": 5,
-    "maxNodesPerTree": 16,
-    "maxTotalNodes": 48,
+    "maxTrees": 4,
+    "maxDepth": 10,
+    "maxNodesPerTree": 12,
+    "maxTotalNodes": 32,
     "maxIdeasPerTurn": 3,
     "maxRefillsPerIdea": 2,
-    "maxConcurrentAgents": 6,
-    "agentTurnTimeoutSec": 600,
+    "maxConcurrentAgents": 4,
+    "agentTurnTimeoutSec": 240,
+    "maxAgentToolCallsPerTurn": 6,
+    "maxAutoContinuations": 2,
     "maxAgentRespawns": 2,
     "maxConsecutiveAgentFailures": 3,
-    "patrolIntervalSec": 120,
-    "mainReconMaxToolCalls": 12,
-    "mainReconCommandTimeoutSec": 90
+    "patrolIntervalSec": 30,
+    "mainReconTimeoutSec": 90,
+    "mainReconMaxToolCalls": 6,
+    "mainReconCommandTimeoutSec": 30,
+    "mainRouteTimeoutSec": 30
   },
   "mainModel": "kimi/k3",
   "treeModel": "kimi/k3",
@@ -120,6 +124,14 @@ tree's independent evidence source. The orchestrator injects the bounded global
 fact registry into later turns and projects it as an asset attack graph. The web
 Graph page therefore shows two separate models: the asset graph for shared
 campaign knowledge and the forest graph for agent execution lineage.
+
+The engine also keeps a canonical target/service work ledger with leases,
+penetration phases, semantic attempt fingerprints, and evidence-backed negative
+coverage. Equivalent scans and exploit attempts are shared across trees instead
+of being repeated under different command spelling. Reusable footholds live in
+a per-run managed-session registry; credential material is AES-256-GCM encrypted
+and only exposed through short-lived host-injected capabilities, while forest
+facts contain opaque references only.
 
 ## Pentest Container Boundary
 

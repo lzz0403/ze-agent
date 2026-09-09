@@ -14,6 +14,7 @@ import {
 	parseScopeFile,
 	runIntake,
 } from "../../src/ctf/intake.ts";
+import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 
 let worktree: string;
 let skillsDir: string;
@@ -79,7 +80,7 @@ describe("runIntake state machine (§16/F2)", () => {
 		const forestPath = join(worktree, ".ctf", "run-20260802-101212-abcd", "forest.json");
 		const forest = JSON.parse(await readFile(forestPath, "utf8"));
 		expect(forest).toMatchObject({ runID: "run-20260802-101212-abcd", trees: [] });
-		expect(forest.budgets.maxTrees).toBe(6);
+		expect(forest.budgets.maxTrees).toBe(DEFAULT_BUDGETS.maxTrees);
 	});
 
 	it("CLI budget flags land in the run's forest.json", async () => {

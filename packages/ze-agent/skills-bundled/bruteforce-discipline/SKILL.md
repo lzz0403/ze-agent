@@ -6,6 +6,8 @@ description: Credential-attack discipline for pentest/CTF — brute force as las
 
 Credential guessing is the loudest, most fragile attack on the board. One careless hydra run can seal a door for the whole forest (MySQL `max_connect_errors` → ERROR 1129 host block, SSH `MaxAuthTries` + fail2ban, web login throttles, account lockouts). Work so that never happens.
 
+**The engine gates these tools now**: hydra/medusa/ncrack/patator/crowbar, ffuf/wfuzz/gobuster/feroxbuster/dirb/dirsearch, sqlmap, flooding tools, and masscan pause for operator authorization before they execute. Plan for that latency — stage everything else first so the authorized run is the right one, and never retry a denied class against the same target (the gate auto-denies repeats).
+
 ## Order of attack — brute force is the LAST resort
 
 1. Config/datasource leaks (app configs, report datasources, backups, git), default credentials, and credential reuse from facts already on the board.

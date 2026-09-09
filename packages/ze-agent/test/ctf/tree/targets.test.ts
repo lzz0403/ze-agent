@@ -11,6 +11,7 @@ import {
 	hostCardLines,
 	incrementTargetFlags,
 	markTargetState,
+	registerTargetAliases,
 	targetFromText,
 	targetKeyOf,
 	targetLedgerLines,
@@ -26,13 +27,23 @@ describe("F26 target ledger", () => {
 		expect(targetKeyOf("EXAMPLE.htb", "8080")).toBe("example.htb|8080");
 	});
 
-	it("targetFromText pulls the first IPv4(:port) out of a seed title", () => {
+	it("targetFromText accepts explicit network targets without treating local files as hosts", () => {
 		expect(targetFromText("39.98.117.206:8080 http service")).toEqual({ target: "39.98.117.206", port: "8080" });
 		expect(targetFromText("probe 10.0.0.5 across the board")).toEqual({ target: "10.0.0.5" });
+		expect(targetFromText("inspect challenge.exe and app.py", "pwn")).toBeUndefined();
+		expect(targetFromText("inspect app.py for routes", "web")).toBeUndefined();
+		expect(targetFromText("challenge.exe", "pwn")).toBeUndefined();
+		expect(targetFromText("app.py", "web")).toBeUndefined();
+		expect(targetFromText("target: challenge.exe", "pwn")).toEqual({ target: "challenge.exe" });
+		expect(targetFromText("probe portal.example.test", "web")).toEqual({ target: "portal.example.test" });
+		expect(targetFromText("inspect app.py, then probe portal.example.test", "web")).toEqual({
+			target: "portal.example.test",
+		});
+		expect(targetFromText("connect to host portal.example.test", "re")).toEqual({ target: "portal.example.test" });
 		expect(targetFromText("no address here")).toBeUndefined();
 	});
 
-	it("claimTarget creates an entry, re-claims, and re-opens an exhausted target", () => {
+	it("claimTarget creates an entry, protects live leases, and requires explicit re-exploration", () => {
 		let forest = baseForest();
 		forest = claimTarget(forest, { target: "10.0.0.5", port: "80", service: "http" }, { claimedBy: "t1/a1" }, 100);
 		expect(forest.targets).toHaveLength(1);
@@ -51,14 +62,21 @@ describe("F26 target ledger", () => {
 			discoveredVia: "t1/r9",
 			state: "claimed",
 		});
-		// claiming an existing key updates the claim instead of duplicating
+		// another owner cannot steal a live lease
 		forest = claimTarget(forest, { target: "10.0.0.5:80" }, { claimedBy: "t2/a0" }, 300);
 		expect(forest.targets).toHaveLength(2);
-		expect(findTarget(forest.targets ?? [], "10.0.0.5", "80")).toMatchObject({ claimedBy: "t2/a0", service: "http" });
-		// exhausted → a fresh claim re-opens (the override path)
+		expect(findTarget(forest.targets ?? [], "10.0.0.5", "80")).toMatchObject({ claimedBy: "t1/a1", service: "http" });
+		// terminal targets stay closed to ordinary work
 		forest = markTargetState(forest, "10.0.0.5", "80", "exhausted", 400);
 		expect(findTarget(forest.targets ?? [], "10.0.0.5", "80")?.state).toBe("exhausted");
 		forest = claimTarget(forest, { target: "10.0.0.5", port: "80" }, { claimedBy: "t3/a0" }, 500);
+		expect(findTarget(forest.targets ?? [], "10.0.0.5", "80")?.state).toBe("exhausted");
+		forest = claimTarget(
+			forest,
+			{ target: "10.0.0.5", port: "80" },
+			{ claimedBy: "t3/a0", purpose: "reexplore" },
+			600,
+		);
 		expect(findTarget(forest.targets ?? [], "10.0.0.5", "80")).toMatchObject({
 			state: "claimed",
 			claimedBy: "t3/a0",
@@ -79,6 +97,21 @@ describe("F26 target ledger", () => {
 		expect(forest.targets).toBe(before); // untouched
 	});
 
+	it("drops stale ownership when alias coalescing selects a terminal state", () => {
+		let forest = baseForest();
+		forest = claimTarget(forest, { target: "app.htb", port: "443" }, { claimedBy: "t1/a0" }, 100);
+		forest = markTargetState(forest, "app.htb", "443", "covered", 200);
+		forest = claimTarget(forest, { target: "10.0.0.5", port: "443" }, { claimedBy: "t2/a0" }, 300);
+		forest = registerTargetAliases(forest, "app.htb", ["10.0.0.5"], 400);
+
+		expect(forest.targets).toHaveLength(1);
+		expect(findTarget(forest.targets ?? [], "10.0.0.5", "443")).toMatchObject({
+			state: "covered",
+		});
+		expect(findTarget(forest.targets ?? [], "app.htb", "443")?.claimedBy).toBeUndefined();
+		expect(findTarget(forest.targets ?? [], "app.htb", "443")?.leaseExpiresAt).toBeUndefined();
+	});
+
 	it("targetLedgerLines renders the compressed one-line-per-target table, recently updated first", () => {
 		let forest = baseForest();
 		forest = claimTarget(forest, { target: "10.0.0.5", port: "80", service: "http" }, { claimedBy: "t1/a1" }, 100);
@@ -86,8 +119,8 @@ describe("F26 target ledger", () => {
 		forest = incrementTargetFlags(forest, "10.0.0.6", undefined, 300);
 		const lines = targetLedgerLines(forest.targets ?? []);
 		expect(lines).toHaveLength(2);
-		expect(lines[0]).toBe("10.0.0.6 [claimed] flags=1 claimedBy=t1/a2 via=t1/r9");
-		expect(lines[1]).toBe("10.0.0.5:80 [claimed] flags=0 claimedBy=t1/a1 service=http");
+		expect(lines[0]).toBe("10.0.0.6 [claimed] phase=discovery flags=1 claimedBy=t1/a2 via=t1/r9");
+		expect(lines[1]).toBe("10.0.0.5:80 [claimed] phase=discovery flags=0 claimedBy=t1/a1 service=http");
 	});
 });
 
@@ -104,18 +137,18 @@ describe("F27 host cards (attack graph)", () => {
 		...over,
 	});
 
-	it("coverHostDoors flips every door of the host, leaves other hosts alone", () => {
+	it("coverHostDoors covers only the proven ingress door and leaves other services alone", () => {
 		let forest = baseForest();
 		forest = claimTarget(forest, { target: "10.0.0.5", port: "80" }, { claimedBy: "t1/a1" }, 100);
 		forest = claimTarget(forest, { target: "10.0.0.5", port: "22" }, { claimedBy: "t2/a0" }, 100);
 		forest = claimTarget(forest, { target: "10.0.0.6" }, { claimedBy: "t3/a0" }, 100);
-		const { forest: next, covered } = coverHostDoors(forest, "10.0.0.5", 200);
-		expect(covered.map((entry) => entry.port)).toEqual(["80", "22"]);
+		const { forest: next, covered } = coverHostDoors(forest, "10.0.0.5", 200, "80");
+		expect(covered.map((entry) => entry.port)).toEqual(["80"]);
 		expect(findTarget(next.targets ?? [], "10.0.0.5", "80")?.state).toBe("covered");
-		expect(findTarget(next.targets ?? [], "10.0.0.5", "22")?.state).toBe("covered");
+		expect(findTarget(next.targets ?? [], "10.0.0.5", "22")?.state).toBe("claimed");
 		expect(findTarget(next.targets ?? [], "10.0.0.6")?.state).toBe("claimed");
 		// covering twice is a no-op
-		expect(coverHostDoors(next, "10.0.0.5", 300).covered).toHaveLength(0);
+		expect(coverHostDoors(next, "10.0.0.5", 300, "80").covered).toHaveLength(0);
 	});
 
 	it("accessForHost filters by host, proven first", () => {
@@ -135,12 +168,12 @@ describe("F27 host cards (attack graph)", () => {
 		forest = incrementTargetFlags(forest, "10.0.0.5", "80", 150);
 		forest = incrementTargetFlags(forest, "10.0.0.5", "22", 160);
 		const access = [accessEntry({ reentryProven: true })];
-		const { forest: coveredForest } = coverHostDoors(forest, "10.0.0.5", 200);
+		const { forest: coveredForest } = coverHostDoors(forest, "10.0.0.5", 200, "22");
 		const lines = hostCardLines(coveredForest.targets ?? [], access);
 		expect(lines).toHaveLength(1);
 		expect(lines[0]).toContain("10.0.0.5 [OWNED] flags=2");
-		expect(lines[0]).toContain(":80[covered t1/a1]");
-		expect(lines[0]).toContain(":22[covered t2/a0]");
+		expect(lines[0]).toContain(":80[claimed t1/a1]");
+		expect(lines[0]).toContain(":22[covered]");
 		expect(lines[0]).toContain('ssh-key t1/a0/r7 (PROVEN) usage="ssh -i /workspace/id_root root@10.0.0.5"');
 		// an access-only host (no ledger doors) still gets a card
 		const orphan = hostCardLines([], [accessEntry({ host: "172.16.0.9" })]);

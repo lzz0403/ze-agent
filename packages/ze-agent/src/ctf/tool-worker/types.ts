@@ -17,7 +17,7 @@
  * WorkerExecutionEnv adapter (env.ts) routes only Shell.exec to the worker.
  */
 
-import type { Result, ExecutionError } from "../pi.ts";
+import type { ExecutionError, Result } from "../pi.ts";
 
 /** Options mirror ShellExecOptions (timeout in seconds, same as Shell.exec). */
 export interface ToolWorkerExecOptions {

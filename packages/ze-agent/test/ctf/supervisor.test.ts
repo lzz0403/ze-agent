@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Skill } from "../../src/ctf/pi.ts";
 import type { Budgets } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import { startWebControlPlane, type WebControlPlane } from "../../src/ctf/web/server.ts";
@@ -268,6 +269,88 @@ describe("supervisor launches (§13.9)", () => {
 			const third = await post(plane, "/api/runs", { target: "https://three.target.htb" });
 			expect(third.status).toBe(409);
 			expect(((await third.json()) as { problems: string[] }).problems.join("\n")).toMatch(/run cap reached: 2\/2/);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 30_000);
+
+	it("filters skills.disabled out of every launch, re-resolved from disk each time", async () => {
+		const skill = (name: string) =>
+			({
+				name,
+				description: `${name} tradecraft`,
+				filePath: `/nonexistent/${name}/SKILL.md`,
+				content: `${name} body`,
+			}) as unknown as Skill;
+		const scripts: Record<string, ScriptStep[]> = {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 600 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [executedOnce],
+		};
+		const { models, model, calls } = createScriptedModels(scripts);
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 2,
+			skills: [skill("alpha-skill"), skill("beta-skill")],
+			live: { models, model },
+			configPath: join(worktree, "ze-agent.json"),
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			await writeFile(join(worktree, "ze-agent.json"), JSON.stringify({ skills: { disabled: ["beta-skill"] } }));
+			const first = await post(plane, "/api/runs", { target: "https://one.target.htb" });
+			expect(first.status).toBe(201);
+			await waitFor(async () => (calls.get("main")?.length ?? 0) > 0);
+			const firstPrompt = calls.get("main")![0]!.systemPrompt ?? "";
+			expect(firstPrompt).toContain("alpha-skill");
+			expect(firstPrompt).not.toContain("beta-skill");
+
+			// Re-enable and launch again: the second run sees the full library.
+			await writeFile(join(worktree, "ze-agent.json"), JSON.stringify({ skills: { disabled: [] } }));
+			const second = await post(plane, "/api/runs", { target: "https://two.target.htb" });
+			expect(second.status).toBe(201);
+			// Both runs' main agents share the "main" script key and run 1 keeps
+			// patrolling, so scan every captured prompt for the re-enabled skill.
+			await waitFor(async () =>
+				(calls.get("main") ?? []).some((call) => (call.systemPrompt ?? "").includes("beta-skill")),
+			);
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	}, 30_000);
+
+	it("the operator channel rides the run registry: list pending, answer, resolve", async () => {
+		const scripts: Record<string, ScriptStep[]> = {
+			main: [
+				submit(seedProposalsPayload(["seed A", 9]), "submit_seeds"),
+				...Array.from({ length: 300 }, () => submit({}, "patrol_decision")),
+			],
+			"t1/a0": [executedOnce],
+		};
+		const { manager, plane } = await makeRig(scripts, 1);
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(launched.status).toBe(201);
+			const { runID } = (await launched.json()) as { runID: string };
+			await waitFor(async () => plane.getRun(runID)?.operator !== undefined);
+
+			// an agent asks; the console view surfaces the pending request
+			const pending = plane.getRun(runID)!.operator!.askQuestion("t1/a0", "need a bigger wordlist");
+			await waitFor(async () => (manager.consoleView(runID).operatorRequests?.length ?? 0) > 0);
+			const view = manager.consoleView(runID);
+			expect(view.operatorRequests![0]).toMatchObject({ kind: "question", agentID: "t1/a0" });
+
+			const answered = manager.operatorAnswer(runID, view.operatorRequests![0]!.id, { text: "/opt/rockyou.txt" });
+			expect(answered.ok).toBe(true);
+			expect(await pending).toBe("/opt/rockyou.txt");
+			expect(manager.consoleView(runID).operatorRequests ?? []).toHaveLength(0);
+			expect(manager.operatorAnswer(runID, "q99", { text: "x" }).ok).toBe(false);
 		} finally {
 			await manager.shutdown();
 			await plane.close();
@@ -617,6 +700,32 @@ describe("skills API (§13.9, §13.7)", () => {
 		const body = (await api.body("web-sqli")) as { content: string };
 		expect(body.content).toContain("error-based probes");
 		expect(await api.body("nope")).toBeUndefined();
+	});
+
+	it("marks the source tier and removes only user skills", async () => {
+		const skillsDir = join(worktree, "skills");
+		await mkdir(join(skillsDir, "web-sqli"), { recursive: true });
+		await writeFile(
+			join(skillsDir, "web-sqli", "SKILL.md"),
+			"---\nname: web-sqli\ndescription: SQL injection tradecraft\n---\nuse error-based probes first\n",
+		);
+		const api = createSkillsApi(skillsDir);
+
+		const list = (await api.list()) as { skills: { name: string; source: string }[] };
+		expect(list.skills.find((s) => s.name === "web-sqli")?.source).toBe("user");
+		expect(list.skills.find((s) => s.name === "ctf-web")?.source).toBe("bundled");
+
+		// bundled skills are not removable — they are re-materialized anyway
+		const bundled = await api.remove("ctf-web");
+		expect(bundled.ok).toBe(false);
+		expect(((await api.list()) as { skills: { name: string }[] }).skills.some((s) => s.name === "ctf-web")).toBe(
+			true,
+		);
+
+		expect((await api.remove("nope")).ok).toBe(false);
+		expect((await api.remove("web-sqli")).ok).toBe(true);
+		const after = (await api.list()) as { skills: { name: string }[] };
+		expect(after.skills.some((s) => s.name === "web-sqli")).toBe(false);
 	});
 });
 

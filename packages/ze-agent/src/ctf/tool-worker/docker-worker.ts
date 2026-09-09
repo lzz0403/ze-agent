@@ -187,6 +187,10 @@ export class DockerWorker implements ToolWorker {
 				`ZE_WORKER_TOKEN=${this.token}`,
 				"--mount",
 				`type=bind,src=${mountSource(this.options.workdir)},dst=/workspace`,
+				// Agent shells need the challenge workspace, but orchestration state
+				// and encrypted credential metadata under .ctf are supervisor-only.
+				"--tmpfs",
+				"/workspace/.ctf:rw,nosuid,nodev,noexec,size=16m",
 				"--entrypoint",
 				"node",
 				this.options.image,

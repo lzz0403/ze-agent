@@ -39,6 +39,7 @@ describe("container-level execution boundary", () => {
 		expect(command).toContain("--network=bridge");
 		expect(command).toContain("--entrypoint /bin/bash 'ze-agent-attack:latest' -lc");
 		expect(command).toContain("dst=/workspace,readonly");
+		expect(command).toContain("--tmpfs /workspace/.ctf:rw,nosuid,nodev,noexec,size=16m");
 		expect(command).toContain("dst=/work");
 		expect(command).not.toContain("--network=host");
 		expect(command).not.toContain("docker.sock");

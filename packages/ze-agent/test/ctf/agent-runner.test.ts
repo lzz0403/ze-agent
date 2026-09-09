@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	AgentRunner,
+	commandTargetViolation,
 	createPolicyHook,
 	createSaveArtifactTool,
 	createToolResultSpillHook,
@@ -16,9 +17,11 @@ import {
 	hostAllowed,
 	scopeMatchers,
 	scopeViolation,
+	targetViolation,
 } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
+import { OperatorRequestService } from "../../src/ctf/operator-requests.ts";
 import { NodeExecutionEnv, type ToolResultEvent } from "../../src/ctf/pi.ts";
 import type { TreeAgent } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
@@ -106,6 +109,70 @@ describe("runTurn — the §14.12 turn contract", () => {
 		expect(outcome.toolEvidence[0].outputSha256).toMatch(/^[0-9a-f]{64}$/);
 	});
 
+	it("redacts common credential carriers from tool evidence", async () => {
+		const canaries = [
+			"url-canary",
+			"query-canary",
+			"header-canary",
+			"cookie-canary",
+			"basic-canary",
+			"long-basic-canary",
+		];
+		const command =
+			"printf '%s\\n' " +
+			"'https://alice:url-canary@target.htb/?access_token=query-canary' " +
+			"'curl -u bob:basic-canary' " +
+			"'curl --user=\"carol:long-basic-canary\"' " +
+			"'Authorization: Bearer header-canary' " +
+			"'Cookie: sid=cookie-canary'";
+		const { runner } = makeRunner({
+			"t1/a0": [
+				() => fauxAssistantMessage(fauxToolCall("bash", { command }), { stopReason: "toolUse" }),
+				submit({ action: "executed" }),
+			],
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "collect redacted evidence");
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.toolEvidence).toHaveLength(1);
+		const durableEvidence = JSON.stringify(outcome.toolEvidence[0]);
+		for (const canary of canaries) expect(durableEvidence).not.toContain(canary);
+		expect(durableEvidence).toContain("[REDACTED]");
+	});
+
+	it("does not capture operator answers as tool evidence", async () => {
+		let operator!: OperatorRequestService;
+		operator = new OperatorRequestService({
+			questionTimeoutMs: 0,
+			notify: (request) => operator.answer(request.id, { text: "operator-answer-canary" }),
+		});
+		const { models, model } = createScriptedModels({
+			"t1/a0": [
+				() =>
+					fauxAssistantMessage(
+						fauxToolCall("request_operator", { question: "which local tool path should I use?" }),
+						{ stopReason: "toolUse" },
+					),
+				submit({ action: "executed" }),
+			],
+		});
+		const runner = new AgentRunner({
+			worktree,
+			runDir: store.run.runDir,
+			scope: SCOPE,
+			skills: [],
+			models,
+			model,
+			budgets: DEFAULT_BUDGETS,
+			operator,
+			systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "ask the operator");
+		expect(outcome.type).toBe("records");
+		if (outcome.type !== "records") return;
+		expect(outcome.toolEvidence).toEqual([]);
+	});
+
 	it("captures submit_turn_result details via the hook and ends the turn", async () => {
 		const { runner } = makeRunner({
 			"t1/a0": [submit({ action: "executed", observations: [{ summary: "port 80 open", source: "remote" }] })],
@@ -179,6 +246,36 @@ describe("runTurn — the §14.12 turn contract", () => {
 		const outcome = await runner.runTurn(handle, "do the thing");
 		expect(outcome).toMatchObject({ type: "infraFailure", reason: "upstream 500" });
 	});
+
+	it("turn timeout cancels a pending operator request promptly", async () => {
+		const operator = new OperatorRequestService({ questionTimeoutMs: 30 * 60 * 1000 });
+		const { models, model } = createScriptedModels({
+			"t1/a0": [
+				() =>
+					fauxAssistantMessage(
+						fauxToolCall("request_operator", { question: "which local tool path should I use?" }),
+						{ stopReason: "toolUse" },
+					),
+			],
+		});
+		const runner = new AgentRunner({
+			worktree,
+			runDir: store.run.runDir,
+			scope: SCOPE,
+			skills: [],
+			models,
+			model,
+			budgets: DEFAULT_BUDGETS,
+			operator,
+			systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
+		});
+		const started = Date.now();
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "ask if needed", 30);
+		expect(Date.now() - started).toBeLessThan(1000);
+		expect(outcome).toMatchObject({ type: "infraFailure" });
+		expect(operator.list()).toHaveLength(0);
+		await runner.shutdownAll();
+	});
 });
 
 describe("runAgentTurn — the §14.32 salvage loop", () => {
@@ -225,6 +322,16 @@ describe("policy hooks (§13.6, §14.4)", () => {
 		expect(call("read", { path: ".ctf/run-1/trees/t1/a0/blackboard.json" })).toMatchObject({ block: true });
 		expect(call("write", { path: "out/.ctf-hidden" })).toBeUndefined(); // not a .ctf/ segment
 		expect(call("read", { path: "notes/readme.md" })).toBeUndefined();
+	});
+
+	it("applies the same command policy to managed-session execution", () => {
+		expect(call("run_via_session", { command: "nmap 8.8.8.8", target: "10.10.10.5" })).toMatchObject({
+			block: true,
+		});
+		expect(call("run_via_session", { command: "rm -rf /", target: "10.10.10.5" })).toMatchObject({
+			block: true,
+		});
+		expect(call("run_via_session", { command: "whoami", target: "10.10.10.5" })).toBeUndefined();
 	});
 
 	it("blocks out-of-scope commands and allows in-scope ones", () => {
@@ -286,10 +393,11 @@ describe("tool-result spill (context economy)", () => {
 		expect(patch?.isError).toBeUndefined(); // loop keeps the original flag
 	});
 
-	it("never spills submit_turn_result / load_skill or non-text content", async () => {
+	it("never spills protocol, skill, or operator results or non-text content", async () => {
 		const hook = makeHook();
 		expect(await hook(textEvent("submit_turn_result", bigOutput))).toBeUndefined();
 		expect(await hook(textEvent("load_skill", bigOutput))).toBeUndefined();
+		expect(await hook(textEvent("request_operator", bigOutput))).toBeUndefined();
 		const imageEvent: ToolResultEvent = {
 			...textEvent("read", ""),
 			content: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
@@ -327,8 +435,22 @@ describe("scope parsing", () => {
 		expect(extractHosts("nmap -sV 10.0.0.1 10.0.0.2")).toEqual(["10.0.0.1", "10.0.0.2"]);
 		expect(extractHosts("ffuf -u https://target.htb/FUZZ -w wordlist.txt")).toEqual(["target.htb"]);
 		expect(extractHosts("hydra -l admin -P pass.txt ssh://victim.htb")).toContain("victim.htb");
+		expect(extractHosts("sudo nmap allowed.htb evil.htb")).toEqual(["allowed.htb", "evil.htb"]);
 		expect(extractHosts("cat wordlist.txt")).toEqual([]); // not a network tool
 		expect(extractHosts("grep -r foo .")).toEqual([]);
+	});
+
+	it("binds managed network commands to their declared destination", () => {
+		expect(commandTargetViolation("whoami", "allowed.htb")).toBeUndefined();
+		expect(commandTargetViolation("sudo nmap allowed.htb", "allowed.htb")).toBeUndefined();
+		expect(commandTargetViolation("sudo nmap internalhost", "allowed.htb")).toContain("declared target");
+		expect(commandTargetViolation("nmap allowed.htb internalhost", "allowed.htb")).toContain("outside");
+		expect(commandTargetViolation("nmap 10.10.10.55", "10.10.10.0/24")).toBeUndefined();
+		expect(commandTargetViolation("nmap 10.10.11.55", "10.10.10.0/24")).toContain("outside");
+		expect(commandTargetViolation("nmap evil.htb # allowed.htb", "allowed.htb")).toContain("outside");
+		expect(commandTargetViolation("bash -c 'curl https://evil.htb'", "allowed.htb")).toContain(
+			"nested shell evaluation",
+		);
 	});
 
 	it("matches hosts against exact/subdomain/CIDR scope", () => {
@@ -340,6 +462,11 @@ describe("scope parsing", () => {
 		expect(hostAllowed("other.htb", matchers)).toBe(false);
 		expect(scopeViolation("curl https://target.htb", SCOPE)).toBeUndefined();
 		expect(scopeViolation("curl https://other.htb", SCOPE)).toContain("out-of-scope");
+		expect(targetViolation("target.htb", SCOPE)).toBeUndefined();
+		expect(targetViolation("10.10.10.5:22", SCOPE)).toBeUndefined();
+		expect(targetViolation("other", SCOPE)).toContain("out-of-scope");
+		expect(targetViolation("10.10.10.0/24", SCOPE)).toBeUndefined();
+		expect(targetViolation("10.10.10.0/25", SCOPE)).toContain("out-of-scope");
 	});
 });
 
