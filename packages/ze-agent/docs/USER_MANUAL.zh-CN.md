@@ -86,7 +86,7 @@ npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运�
 | `model` | string | 所有角色的默认模型 id(如 `"k3"`)。 |
 | `mainModel` / `treeModel` / `verifyModel` | string | 按角色的模型覆盖,`provider/model` 形式(目前仅支持 `kimi/<id>`)。 |
 | `baseUrl` | string | 端点 URL,如 `https://api.kimi.com/coding`。 |
-| `baseUrlMode` | string | `"base"`（默认）由所选协议追加标准请求路径；`"exact"` 把 `baseUrl` 当作完整请求 URL，不追加任何后缀。适用于 DASCTF LLM Gateway 这类代理地址。 |
+| `baseUrlMode` | string | `"base"`（默认）由所选协议追加标准请求路径；`"exact"` 把 `baseUrl` 当作完整请求 URL，不追加任何后缀。适用于已经给出完整请求地址的模型网关。 |
 | `api` | string | 端点的线协议:`"anthropic"`(默认;anthropic messages 兼容,如 Kimi coding 端点)或 `"openai"`(OpenAI chat/completions 兼容,如 DeepSeek/OpenRouter/vLLM/OneAPI)。协议由该字段决定,不从模型名推断。 |
 | `token` | string | 直接 token。建议用 `credentials`,别把明文 token 提交进仓库。 |
 | `credentials` | string | 凭证 JSON 文件路径(含 `access_token`;每次请求都重读,轮换自动生效)。 |
@@ -338,27 +338,30 @@ ze-agent --serve
 
 - **对话**：自由聊天 + 工具操作（默认）。
 - **解题**：选后出现方向 chip（web/pwn/re/crypto/misc/pentest，弹层底部可填可选 target）；消息正文即题目描述，发送 = `POST /api/runs` 启动一次完整运行，消息流里插入 run 卡片（方向、run ID、「打开控制台」链接）。预算与角色模型用设置页默认值；更细的覆盖（flagTemplate/flagCount/预算/角色模型）仍走 CLI 启动。
-- **混合**：输入卡上方出现 **Campaign 状态胶囊**（平台 host、运行/停止、题目数、同步/启动/停止按钮）；点开胶囊的弹层是题目卡片列表（暂停/恢复/终结/重新启动/提交候选/打开运行），每 5 秒自动刷新。平台模式未启用时胶囊给出前往设置页「平台」分类的引导。混合模式下发送消息仍是自由对话。
+- **平台调度**：输入卡上方出现**中心协调器状态胶囊**（平台 host、运行/停止、题目数、同步/启动/停止按钮）；弹层展示题目当前解题阶段和最近调度事件，每 5 秒刷新。此模式下发送消息仍是自由对话。
 
-**混合平台模式**（原“混合赛题”页已并入）：先在设置页「平台」分类勾选启用并填写 `platform`（Server Host、AccessKey、轮询间隔、Platform Skill、适配方式）和 `platformModel`（完整 Gateway URL、协议、API Key），重启 supervisor 后 Campaign 注册；之后在对话页切到「混合」模式即可启动/停止/同步 Campaign。协调器自动获取题目与公告、按需启动环境、下载附件，并为每题创建一个 `maxTrees: 1` 的隔离运行。题目 Agent 不持有 AccessKey，Flag 只由协调器通过平台接口提交。
+**平台调度模式**：在设置页填写 `platform`（Server Host、AccessKey、轮询间隔、并发题目数、人工确认阈值）和 `platformModel`，重启 supervisor 后即可启动中心协调器。它通过固定平台 API 获取题目、比赛规则、公告和题面变化，按需启动环境并下载附件。每题先启动一个 `maxTrees: 1` 的聚焦 GoT run：主解题 Agent 先列出并排序多种方向，从最可能方向开始，只为边界明确的下游任务创建子 Agent。聚焦阶段未解出时，协调器自动切换到原有完整多 Agent 森林。题目 Agent 不持有 AccessKey，Flag 只由协调器提交。
 
 平台模式的 main/tree/verify 使用设置中的 `platformModel.model`，不再限制具体模型；`baseUrlMode` 可选择 `base` 或 `exact`。持久化状态只记录题目 ID、run ID、候选哈希和提交结果，不保存 AccessKey、模型 API Key 或 Flag 明文。
 
 ### 8.1 平台 API 是怎样接入的
 
-平台接入不是把 AccessKey 塞给 Agent 后让模型自己写 `curl`，而是在 supervisor 内增加确定性的 `PlatformCampaign` 协调器。协调器独占平台 AccessKey，题目 Agent 只看到题面、授权范围、靶机端点、账号、公告约束和已下载到工作区的附件路径。这样既能全自动获取题目和交 Flag，也不会让模型输出或会话记录带出平台凭证。
+平台接入不是把 AccessKey 塞给 Agent 后让模型自己写 `curl`，而是在 supervisor 内运行确定性的 `PlatformCoordinator`。协调器独占平台 AccessKey，题目 Agent 只看到题面、授权范围、靶机端点、账号、公告约束和已下载附件路径。平台侧上新、公告与题面/hint 变化由协调器轮询，并通过运行控制入口投递到统一黑板。
 
 | 平台接口 | ze-agent 中的用途 |
 | --- | --- |
 | `GET /ctf/exercise-list` | 拉取分类和题目，映射为 `web/pwn/re/crypto/misc/pentest`，并用 `hasSolved` 同步真实状态。 |
 | `GET /ctf/exercise?exerciseId=...` | 读取题面、附件、环境状态、靶机 IP/端口、代理映射和账号。 |
 | `POST /ctf/build-exercise-env` | 需要初始化时启动环境，并继续轮询详情直到端点可用。 |
-| `GET /match/notice/now-list` | 获取当前公告，写入 Campaign 状态并作为题目约束。 |
-| `POST /answer-panel/answer` | 统一提交实时和终局 Flag；提交前去掉 `flag{}`/`DASCTF{}` 外壳。 |
+| `GET /match/notice/now-list` / `detail` | 获取公告；新增公告会推送给所有活跃题目 run。 |
+| `GET /match/notice/match-info` | 获取比赛注意事项与规则，作为解题约束。 |
+| `GET /answer-panel/overview` | 获取阶段得分与排名供控制台展示。 |
+| `POST /answer-panel/answer` | 统一提交实时和终局 Flag；提交前仅剥离标准 `flag{}` 外壳。 |
+| `POST /ctf/recover-exercise-env` | 解出、关闭或重启题目时回收平台环境。 |
 
-`api_doc.md` 中的比赛规则、积分概览、公告详情和环境回收接口目前没有进入自动解题主循环，因此客户端尚未实现；以后可直接扩展平台适配器，不需要修改执行树架构。真实平台的附件字段既出现过文档中的 `attachment.files[]`，也出现过单附件对象，解析器同时兼容。平台请求串行限速，遇到 HTTP 429 时按 `Retry-After` 或指数退避重试，网络失败不会误记为 Flag 错误。
+客户端固定使用 `/slab-match/api/v1/agent` 和 `X-Agent-AccessKey`，不再保留通用适配器、对比适配器或平台 Skill 生成流程。附件字段同时兼容 `attachment.files[]` 与单附件对象。平台请求串行限速，HTTP 429 按 `Retry-After` 或指数退避重试，网络失败不会误记为 Flag 错误。
 
-每道开放且未解的题启动一个独立 run，并把 `maxTrees` 固定为 `1`；run 内仍可递归生成子 Agent。平台模式的模型、协议和 URL 模式均由用户配置；`exact` 把 Gateway URL 作为最终请求 URL，`base` 则由协议适配器追加标准路径。
+每道开放且未解的题启动独立 run。聚焦阶段固定为一棵主树，Scout 的多个方向折叠进同一个主解题提示；失败后回退阶段恢复完整森林预算与原有多 Agent 逻辑。每个 run 使用统一黑板投影：其他树的 observation、受支持结论、note 与 flag 记录对所有 Agent 可见，而记录作者、lineage 和 refill 归属保持不可变。
 
 拿到候选 Flag 后默认立即自动提交。协调器同时监听运行中的候选和终局阶段写入 `forest.json` 的最终 Flag，以归一化内容的 SHA-256 去重；只有已知剩余次数小于等于 `platform.manualReviewRemainingAttempts`（默认 `5`）时才进入 `awaiting-review`。平台返回的 `hasSolved` 是最终真值，本地 Agent 产出 Flag 本身不会把题目标成已解。
 
@@ -372,23 +375,17 @@ ze-agent --serve
 
 重点不是把长对话总结成另一段长文本，而是组合短工作窗口、带引用的树内私有状态、资产图检索和磁盘产物，在保持树间思维隔离与真实横向协作的同时控制上下文长度。
 
-### 8.3 可移植平台 Skill 标准
+### 8.3 统一黑板与调度状态
 
-当前保留 DASCTF 平台客户端作为兼容基准，同时支持上传一个 `SKILL.md` 走通用适配器：Markdown 正文告诉 Agent 平台语义和操作流程，文件中的受限机器清单告诉确定性协调器应该调用哪些接口、怎样映射字段。`platform.adapter` 可设为 `dasctf`、`skill` 或 `compare`；compare 由 DASCTF 执行，Skill 影子读取并在平台页报告差异，不会重复提交 Flag。
+协调器状态持久化到 `.ze-agent/platform/coordinator.json`，记录题目、阶段、run 历史、候选哈希和调度事件，但不保存 AccessKey、模型密钥或 Flag 明文。旧的 `campaign.json` 不再导入，`platform.adapter` 和 `platform.skill` 配置会直接报错，避免静默回到已删除的旧流程。
 
-一个平台 Skill 必须包含：标准 `name/description` frontmatter；平台身份与适用主机；获取题目、读取详情、启动/轮询环境、公告、提交和状态同步流程；分类、端点、账号、附件和 Flag 解释；限速、剩余次数与人工确认策略；安全边界；以及唯一的 `ze-agent-platform` JSON 代码块。完整字段规范和示例见架构文档 §24。
-
-设置页的目标交互是“导入平台 Skill”并选择 `platform.skill`。Server Host、AccessKey、模型 Gateway URL 和模型 API Key 仍单独配置，绝不写入 Skill。若没有显式选择，supervisor 只能在恰好一个 Skill 的 host pattern 匹配时自动选择；零个或多个匹配都必须报错，不能让模型自行决定把凭证交给哪个 Skill。
-
-平台 run 创建后，main Scout 和 tree agent 的提示会把选中的平台 Skill 标记为 required skill，并要求第一次侦察/执行前调用 `load_skill(<name>)`。当前已实现明确的自动调用提示；拒绝其他首个工具调用的硬钩子仍待补。平台题目发现、环境生命周期、附件下载和交 Flag 仍由协调器按机器清单确定性执行，而不是让 Agent 自己带 AccessKey 调接口。
-
-图谱页同时展示两种互不混淆的模型：资产攻击图由带证据引用的结构化事实生成，执行森林图保留 agent 的父子关系、状态与死亡回溯。树之间不会共享 observation、claim 或自由文本推理；只有 `asset`、`service`、`finding`、`access`、`route`、`credential`、`session` 七类白名单事实进入全局注册表，未知 payload 字段会被拒绝。同内容事实只保留一份，但每棵树的独立证据来源都会保留，因此横向协作不会破坏思维隔离或来源追踪。
+运行内仍以每棵树的不可变记录集保存审计来源，但提示投影会把其他树的有效证据汇入统一黑板视图。Agent 可以读取和使用共享结果，并通过自己的 `submit_turn_result` 继续追加记录；若要把其他树的结果作为最终证明，必须独立复现。资产图仍由 `asset`、`service`、`finding`、`access`、`route`、`credential`、`session` 七类结构化事实生成，执行森林图保留 Agent 父子关系和死亡回溯。
 
 | 页面 | 功能 |
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
-| **对话** | 自由对话 + 输入卡上的模式 chip:对话(工具聊天) / 解题(方向 chip + 可选 target,消息即描述,发送即启动 run 并插入 run 卡片) / 混合(Campaign 状态胶囊 + 题目卡片弹层)。 |
-| **设置** | 分类布局(通用 / 模型与 API / 预算 / 平台 / 技能库)编辑 `ze-agent.json`:模型与 API(`model`、`baseUrl`、`api` 协议下拉、`token`、`credentials`)、角色模型、全部预算键、`webPort`、`maxConcurrentRuns`,以及混合平台接入(Platform Skill 导入与生成、平台连接、平台专用模型网关)。留空 = 不写入该键;保存时整页校验(逐条列问题)并留 `.bak`。修改对**下一次启动**生效,无需重启。 |
+| **对话** | 自由对话 + 输入卡上的模式 chip：对话 / 解题 / 平台调度（中心协调器状态、题目阶段与事件）。 |
+| **设置** | 分类布局编辑 `ze-agent.json`，包括模型、预算、固定平台连接和平台专用模型网关；保存时整页校验并留 `.bak`。 |
 | **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:自由文本用于全局引导，`steer tN/a0 <方向>` 定向一棵树，另支持 `revive`、`wake`、`kill`、`flag accept/reject`、`quit`。若有待答问题，下一行始终优先作为回答，不会被 steer 命令截走。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
@@ -432,16 +429,13 @@ ze-agent --serve
 | `POST /api/chat/sessions/:id/messages` | 发送消息（`{ text }`）→ SSE 流式回帧（`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`）。 |
 | `POST /api/chat/sessions/:id/stop` | 中断该会话当前轮次。 |
 | `DELETE /api/chat/sessions/:id` | 删除会话及其 JSONL 文件。 |
-| `GET /api/platform` | 当前 Campaign、公告、题目状态、剩余次数和待人工确认候选。 |
+| `GET /api/platform` | 当前协调器、公告、题目阶段、run 历史、事件和待人工确认候选。 |
 | `POST /api/platform/start` | 启动平台同步、环境准备、题目 run 调度和自动交 Flag。 |
 | `POST /api/platform/stop` | 停止后续平台轮询与调度，不删除已有 run。 |
 | `POST /api/platform/sync` | 立即同步题目、公告和平台 `hasSolved` 状态。 |
 | `POST /api/platform/exercises/:id/submit` | 人工确认并提交 `awaiting-review` 候选。 |
-| `POST /api/platform/skills/generate` | 使用平台专用模型把上传的 API 文档转换为待预览、待校验的 Platform Skill 草稿。 |
 
-配置文件支持 `mode: "normal" | "platform"`。普通模式只需模型与普通技能设置；混合平台模式把 Platform Skill、平台连接、平台专用模型网关集中到设置页「平台」分类，Campaign 控制在对话页的「混合」模式胶囊里。旧配置只要含有 `platform`，即使没有 `mode` 也会按混合平台模式读取。
-
-混合平台页面既可导入现有 `SKILL.md`，也可上传 Markdown、文本或 JSON API 文档，由用户配置的平台模型生成可编辑草稿。文档按不可信数据处理，AccessKey 和模型密钥不会进入提示词。安装前会确定性校验字段白名单、相对路径、模板变量、映射类型、重试/限速范围和 Flag 正则；模型报告的未解决字段必须由操作员明确确认。Campaign 停止后页面立即显示“启动 Campaign”按钮。
+配置文件支持 `mode: "normal" | "platform"`。平台模式只接受固定 API 连接、中央协调策略与平台模型设置，不再从外部清单导入接口，也不再选择适配器。旧文件只要含有 `platform` 仍会推断为平台模式，但旧 `platform.adapter` / `platform.skill` 键会报错，必须删除。
 
 `platform.maxConcurrentExercises` 可设置为 1–32，默认 2，决定同时处于运行或暂停状态的题目 run 数量。每道题可独立“暂停/恢复/终结/重新启动”：暂停会等待当前正在执行的回合收尾，然后禁止新调度，恢复仍使用原 run；终结会 abort 原 run 并保持“已关闭”，平台轮询不会自动拉起；重新启动才会创建新的 run ID。
 

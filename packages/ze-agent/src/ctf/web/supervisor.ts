@@ -18,6 +18,7 @@ import { stat } from "node:fs/promises";
 import { BlackboardStore, type RunInfo } from "../blackboard.ts";
 import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../challenge.ts";
 import { parseBudgetOverrides, resolveBudgets } from "../config.ts";
+import type { OrchestrationMode } from "../engine.ts";
 import { type ConfirmedScope, deriveTargetFromDescription, generateRunID } from "../intake.ts";
 import type { AgentHarness, Api, Model, Models, Skill } from "../pi.ts";
 import {
@@ -62,6 +63,7 @@ export interface WizardSpec {
 		readonly tree?: string;
 		readonly verify?: string;
 	};
+	readonly orchestrationMode?: OrchestrationMode;
 }
 
 function stringListProblem(key: string, value: unknown): string | undefined {
@@ -149,6 +151,13 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		}
 	}
 
+	let orchestrationMode: OrchestrationMode | undefined;
+	if (doc.orchestrationMode !== undefined) {
+		if (doc.orchestrationMode !== "forest" && doc.orchestrationMode !== "focused")
+			problems.push(`"orchestrationMode" must be "forest" or "focused" when provided`);
+		else orchestrationMode = doc.orchestrationMode;
+	}
+
 	let budgets: Partial<Budgets> = {};
 	if (doc.budgets !== undefined) {
 		if (typeof doc.budgets !== "object" || doc.budgets === null || Array.isArray(doc.budgets)) {
@@ -189,6 +198,7 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 			...(flagCount !== undefined ? { flagCount } : {}),
 			budgets,
 			roleModels,
+			...(orchestrationMode !== undefined ? { orchestrationMode } : {}),
 		},
 		problems: [],
 	};
@@ -463,6 +473,7 @@ export class RunManager implements SupervisorApi {
 						run: store.run,
 						scope,
 						budgets,
+						...(spec.orchestrationMode !== undefined ? { orchestrationMode: spec.orchestrationMode } : {}),
 						skills: this.options.skills,
 						...(spec.workdir !== undefined ? { execWorktree: spec.workdir } : {}),
 						...(this.options.workers !== undefined ? { workers: this.options.workers } : {}),
@@ -554,6 +565,20 @@ export class RunManager implements SupervisorApi {
 		if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
 		if (active.engine.resume === undefined) return { ok: false, error: "this engine does not support resuming" };
 		return active.engine.resume();
+	}
+
+	async steerPlatform(runID: string, direction: string): Promise<{ ok: boolean; error?: string }> {
+		const active = this.plane?.getRun(runID);
+		if (active === undefined) return { ok: false, error: "run is not active" };
+		const result = await active.engine.steer(direction);
+		this.publish(
+			runID,
+			"steer",
+			result.ok
+				? `platform coordinator update: ${direction}`
+				: `platform coordinator update rejected: ${result.error ?? "unknown"}`,
+		);
+		return result;
 	}
 
 	async terminatePlatform(runID: string): Promise<{ ok: boolean; error?: string }> {

@@ -82,17 +82,19 @@ describe("projectionFor (§4.3)", () => {
 		expect(siblingProjection.childExhaustions).toHaveLength(0);
 	});
 
-	it("never contains other trees' records (§2.7 isolation)", () => {
+	it("keeps tree-local sections isolated while exposing evidence through the unified blackboard", () => {
 		const tree1 = mergeRecords(makeTree(), [
 			makeObservation("t1/r10", "t1/a1", ["t1/a0", "t1/a1"], "tree one evidence"),
 		]);
-		const tree2 = makeSecondTree();
+		const tree2 = mergeRecords(makeSecondTree(), [
+			makeObservation("t2/r10", "t2/a1", ["t2/a0", "t2/a1"], "tree two shared evidence"),
+		]);
 		const forest: Forest = {
 			runID: "run",
 			trees: { "t1/a0": tree1, "t2/a0": tree2 },
 			budgets: DEFAULT_BUDGETS,
 		};
-		const projection = projectionFor(forest.trees["t1/a0"], "t1/a1");
+		const projection = projectionFor(forest.trees["t1/a0"], "t1/a1", DEFAULT_PROJECTION_CAPS, forest);
 		const all = [
 			...projection.lineage,
 			...projection.observations,
@@ -102,7 +104,8 @@ describe("projectionFor (§4.3)", () => {
 		];
 		expect(all.length).toBeGreaterThan(0);
 		expect(all.every((record) => record.tree === "t1/a0")).toBe(true);
-		expect(JSON.stringify(projection)).not.toContain("t2/");
+		expect(projection.globalRecords?.every((record) => record.tree === "t2/a0")).toBe(true);
+		expect(JSON.stringify(projection.globalRecords)).toContain("t2/");
 	});
 
 	it("includes global and matching tree operator directions only", () => {

@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentRunner } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
-import { Engine, type EngineEvent } from "../../src/ctf/engine.ts";
+import { Engine, type EngineEvent, type OrchestrationMode } from "../../src/ctf/engine.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import { MainAgent } from "../../src/ctf/main-agent.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
@@ -59,7 +59,7 @@ interface Rig {
 async function makeRig(
 	scripts: Record<string, ScriptStep[]>,
 	budgetOverrides: Partial<Budgets> = {},
-	options: { now?: number; scopeOverrides?: Partial<ConfirmedScope> } = {},
+	options: { now?: number; scopeOverrides?: Partial<ConfirmedScope>; orchestrationMode?: OrchestrationMode } = {},
 ): Promise<Rig> {
 	const scope: ConfirmedScope = { ...SCOPE, ...options.scopeOverrides };
 	const budgets: Budgets = { ...DEFAULT_BUDGETS, ...budgetOverrides };
@@ -91,6 +91,7 @@ async function makeRig(
 		runner,
 		budgets,
 		scope,
+		...(options.orchestrationMode !== undefined ? { orchestrationMode: options.orchestrationMode } : {}),
 		now: () => now,
 		onEvent: (e) => events.push(e),
 	});
@@ -140,6 +141,33 @@ const exhausted: ScriptStep = submit({
 // ---------------------------------------------------------------------------
 
 describe("seed phase (§3.1)", () => {
+	it("focused mode folds every ranked direction into exactly one primary tree", async () => {
+		const rig = await makeRig(
+			{
+				main: [
+					submit(seedProposalsPayload(["seed B", 3], ["seed A", 9], ["seed C", 6]), "submit_seeds"),
+					...Array.from({ length: 100 }, () => submit({}, "patrol_decision")),
+				],
+				"t1/a0": [executedOnce],
+			},
+			{ maxTrees: 6 },
+			{ orchestrationMode: "focused" },
+		);
+
+		const run = rig.engine.runForest({ mainAgent: rig.mainAgent, signal: rig.ctl.signal, tickDelayMs: 15 });
+		await waitFor(() => (rig.calls.get("t1/a0") ?? []).length === 1);
+		rig.ctl.abort();
+		await run;
+
+		expect(Object.keys(rig.engine.state.trees)).toEqual(["t1/a0"]);
+		expect(rig.engine.state.leftoverSeeds).toEqual([]);
+		const rootIdea = ideaPayloadOf(rig.engine.state.trees["t1/a0"].records["t1/r1"]);
+		expect(rootIdea?.title).toContain("seed A");
+		expect(rootIdea?.prompt).toContain("1. seed A");
+		expect(rootIdea?.prompt).toContain("2. seed C");
+		expect(rootIdea?.prompt).toContain("3. seed B");
+	});
+
 	it("truncates winners by priority and keeps leftovers on the run record", async () => {
 		const rig = await makeRig(
 			{

@@ -83,6 +83,17 @@ describe("validation", () => {
 		expect(parsed.mode).toBe("platform");
 	});
 
+	it("rejects removed platform adapter and skill settings", () => {
+		for (const removed of [{ adapter: "compare" }, { skill: "platform-old" }]) {
+			expect(() =>
+				parseZeAgentConfig(
+					JSON.stringify({ platform: { serverHost: "https://ctf.example", accessKey: "secret", ...removed } }),
+					"test",
+				),
+			).toThrow(/fixed platform API/);
+		}
+	});
+
 	it("accepts a forced exact k3-256k platform model", () => {
 		const parsed = parseZeAgentConfig(
 			JSON.stringify({
@@ -123,7 +134,7 @@ describe("validation", () => {
 		).toThrow(ConfigError);
 	});
 
-	it("accepts and validates the mixed platform concurrency limit", () => {
+	it("accepts and validates the coordinator concurrency limit", () => {
 		const parsed = parseZeAgentConfig(
 			JSON.stringify({
 				platform: {

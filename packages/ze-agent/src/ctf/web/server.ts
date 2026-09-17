@@ -6,8 +6,7 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
 import type { EngineEvent } from "../engine.ts";
 import type { IntakeIo } from "../intake.ts";
-import type { PlatformCampaignApi } from "../platform/campaign.ts";
-import type { PlatformSkillGenerator } from "../platform/generator.ts";
+import type { PlatformCoordinatorApi } from "../platform/coordinator.ts";
 import type { ToolWorkerManager } from "../tool-worker/manager.ts";
 import type {
 	ActiveRun,
@@ -42,7 +41,6 @@ export interface WebServerOptions {
 	readonly workers?: ToolWorkerManager;
 	/** Live agent stream hub: GET /api/runs/:id/live SSE (the 实况 view). */
 	readonly live?: LiveHub;
-	readonly platformSkillGenerator?: PlatformSkillGenerator;
 }
 
 export interface WebControlPlane {
@@ -57,7 +55,7 @@ export interface WebControlPlane {
 	unregisterRun(runID: string): void;
 	/** Look up a registered run's controls (the supervisor's wake path). */
 	getRun(runID: string): ActiveRun | undefined;
-	registerPlatform(platform: PlatformCampaignApi): void;
+	registerPlatform(platform: PlatformCoordinatorApi): void;
 	publishEngineEvent(runID: string, event: EngineEvent): void;
 	close(): Promise<void>;
 }
@@ -374,7 +372,7 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 	const pendingID = `pending-${Date.now().toString(36)}`;
 	const intake = new BrowserIntake(pendingID, events);
 	const activeRuns = new Map<string, ActiveRun>();
-	let platform: PlatformCampaignApi | undefined;
+	let platform: PlatformCoordinatorApi | undefined;
 	const context: ApiContext = {
 		worktree: options.worktree,
 		events,
@@ -388,9 +386,6 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 		...(options.chat !== undefined ? { chat: options.chat } : {}),
 		...(options.workers !== undefined ? { workers: options.workers } : {}),
 		...(options.live !== undefined ? { live: options.live } : {}),
-		...(options.platformSkillGenerator !== undefined
-			? { platformSkillGenerator: options.platformSkillGenerator }
-			: {}),
 	};
 	const server = createServer(async (req, res) => {
 		try {
@@ -441,7 +436,7 @@ export async function startWebControlPlane(options: WebServerOptions): Promise<W
 		url: `http://${host.includes(":") ? `[${host}]` : host}:${port}`,
 		events,
 		intake,
-		registerPlatform(value: PlatformCampaignApi): void {
+		registerPlatform(value: PlatformCoordinatorApi): void {
 			platform = value;
 		},
 		registerRun(run: ActiveRun): void {

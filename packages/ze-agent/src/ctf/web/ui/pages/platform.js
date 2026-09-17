@@ -1,19 +1,19 @@
 /**
- * platform.js — DASCTF 混合赛题控制台（api_doc.md 的全量接口）。
+ * platform.js — 固定平台 API 的中心调度控制台。
  *
- * 区块：Campaign 状态与控制（启动/停止/同步）、得分与排名、竞赛注意事项与规则、
+ * 区块：协调器状态与控制（启动/停止/同步）、得分与排名、竞赛注意事项与规则、
  * 公告（列表 + 详情 + 附件链接）、题目卡片（状态 / 启动 / 暂停 / 恢复 / 重启 / 关闭、
  * 可展开详情：描述、分值难度、靶机 endpoints、本机附件缓存与下载）。
  * 题目的启动/关闭/重启随解题 run 一并启停平台环境（后端 controlExercise 处理）。
  *
- * 轮询只刷新 campaign 状态与题目列表；展开的题目详情、公告详情从本地缓存渲染，
+ * 轮询只刷新协调器状态与题目列表；展开的题目详情、公告详情从本地缓存渲染，
  * 不被轮询冲掉（抽屉内有独立的刷新按钮）。
  */
 
 import { h, patch } from "../lib/dom.js";
 import { api, post } from "../lib/api.js";
 import { bytes, formatDateTime, timeAgo } from "../lib/fmt.js";
-import { confirmDialog, copyButton, metric, pill, problemList, sectionTitle, statusPill } from "../components/kit.js";
+import { confirmDialog, copyButton, metric, pill, sectionTitle, statusPill } from "../components/kit.js";
 import { toast } from "../components/toast.js";
 
 const EXERCISE_STATUS = {
@@ -26,6 +26,11 @@ const EXERCISE_STATUS = {
 	solved: "已解出",
 	exhausted: "已耗尽",
 	error: "出错",
+};
+
+const SOLVER_STAGE = {
+	focused: "单根 GoT",
+	forest: "多 Agent 回退",
 };
 
 function fmtTime(ts) {
@@ -73,7 +78,7 @@ function endpointView(endpoint) {
 }
 
 export async function mount(el) {
-	const container = h("div", { class: "page" }, h("div", { class: "empty" }, "加载混合平台状态…"));
+	const container = h("div", { class: "page" }, h("div", { class: "empty" }, "加载平台协调器状态…"));
 	el.append(container);
 
 	// 展开的详情缓存：exerciseId → { detail, files }；noticeId → detail。
@@ -142,7 +147,7 @@ export async function mount(el) {
 	async function campaignAction(name) {
 		try {
 			await post(`/api/platform/${name}`);
-			toast(name === "stop" ? "Campaign 已停止" : name === "start" ? "Campaign 已启动" : "已同步");
+			toast(name === "stop" ? "协调器已停止" : name === "start" ? "协调器已启动" : "已同步");
 		} catch (error) {
 			toast(error.message, { error: true });
 		}
@@ -202,7 +207,7 @@ export async function mount(el) {
 			overviewSlot,
 			metric("阶段得分", overviewError ? "—" : (overview?.stagePoint ?? "—"), overviewError),
 			metric("阶段排名", overviewError ? "—" : (overview?.stageRank ?? "—"), overviewError ? undefined : "answer-panel/overview"),
-			metric("已解出", `${solvedCount}/${totalCount}`, "campaign 状态"),
+			metric("已解出", `${solvedCount}/${totalCount}`, "协调器状态"),
 			h(
 				"div",
 				{ class: "metric" },
@@ -380,7 +385,7 @@ export async function mount(el) {
 			h(
 				"div",
 				{ class: "mono small muted" },
-				`exercise ${exercise.exerciseId}${exercise.runID ? ` · run ${exercise.runID}` : ""}`,
+				`exercise ${exercise.exerciseId} · ${SOLVER_STAGE[exercise.solverStage] ?? exercise.solverStage}${exercise.runID ? ` · run ${exercise.runID}` : ""}`,
 			),
 			exercise.lastError ? h("div", { class: "problem" }, exercise.lastError) : null,
 			h(
@@ -431,7 +436,7 @@ export async function mount(el) {
 			return;
 		}
 		if (exercises.length === 0) {
-			patch(exerciseSlot, h("div", { class: "empty" }, "尚未发现题目——启动 Campaign 或点击「立即同步」。"));
+			patch(exerciseSlot, h("div", { class: "empty" }, "尚未发现题目——启动协调器或点击「立即同步」。"));
 			return;
 		}
 		const groups = new Map();
@@ -459,8 +464,8 @@ export async function mount(el) {
 				h(
 					"div",
 					{ class: "card stack" },
-					h("h3", {}, "Campaign 未注册"),
-					h("div", { class: "muted small" }, "在设置页启用「混合平台模式」并配置 Server Host / AccessKey，重启 supervisor 后此页可用。"),
+					h("h3", {}, "中心协调器未注册"),
+					h("div", { class: "muted small" }, "在设置页启用「中心调度模式」并配置 Server Host / AccessKey，重启 supervisor 后此页可用。"),
 					h("a", { class: "btn small", href: "#/settings" }, "前往设置"),
 				),
 			);
@@ -486,12 +491,26 @@ export async function mount(el) {
 					"div",
 					{ class: "row" },
 					state.running
-						? h("button", { class: "btn danger", onclick: () => campaignAction("stop") }, "停止 Campaign")
-						: h("button", { class: "btn primary", onclick: () => campaignAction("start") }, "启动 Campaign"),
+						? h("button", { class: "btn danger", onclick: () => campaignAction("stop") }, "停止协调器")
+						: h("button", { class: "btn primary", onclick: () => campaignAction("start") }, "启动协调器"),
 					h("button", { class: "btn", onclick: () => campaignAction("sync") }, "立即同步"),
 				),
 			),
-			problemList(state.comparisonProblems),
+			(state.events || []).length
+				? h(
+						"details",
+						{ class: "card" },
+						h("summary", { class: "small" }, `协调器事件（${state.events.length}）`),
+						h(
+							"div",
+							{ class: "stack small" },
+							state.events
+								.slice(-20)
+								.reverse()
+								.map((event) => h("div", {}, `${fmtTime(event.at)} · ${event.type} · ${event.message}`)),
+						),
+					)
+				: null,
 		);
 	}
 
@@ -522,9 +541,9 @@ export async function mount(el) {
 			h(
 				"div",
 				{},
-				h("div", { class: "eyebrow" }, "DASCTF Mixed Platform"),
-				h("h2", {}, "混合赛题"),
-				h("p", { class: "subtitle" }, "公告、题目与环境的统一控制台：启动/关闭/重启随解题 run 联动，附件下载与排名一屏展示。"),
+				h("div", { class: "eyebrow" }, "Central Challenge Coordinator"),
+				h("h2", {}, "平台题目调度"),
+				h("p", { class: "subtitle" }, "统一分发和监控新题、公告、题面更新与解题 run；先单根 GoT，未解出时自动升级到完整多 Agent 森林。"),
 			),
 		),
 		campaignSlot,

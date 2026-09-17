@@ -17,8 +17,6 @@ import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse } from "yaml";
 import { ConfigError, getUserConfigPath, parseZeAgentConfig, type ZeAgentConfig } from "../config.ts";
-import type { Skill } from "../pi.ts";
-import { parsePlatformSkill } from "../platform/skill.ts";
 import { discoverSkills, getUserSkillsDir } from "../skills.ts";
 import type { SettingsApi, SkillsApi } from "./api.ts";
 
@@ -126,7 +124,6 @@ export function createSkillsApi(skillsDir: string = getUserSkillsDir()): SkillsA
 				const description = (metadata as Record<string, unknown>).description;
 				if (typeof description !== "string" || description.trim() === "")
 					return { ok: false, error: "missing skill description" };
-				parsePlatformSkill({ name, description, content } as Skill);
 				const targetDir = join(skillsDir, name);
 				await mkdir(targetDir, { recursive: true });
 				const target = join(targetDir, "SKILL.md");

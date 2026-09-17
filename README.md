@@ -24,11 +24,11 @@
 | 🌲 递归森林执行 | 种子 → 树 → 子 agent 逐级分解；停滞自动唤醒、失败熔断、死亡向上归因 |
 | 🚩 flag 双阶段闸门 | 确定性校验（格式正则 + 证明来源）→ 操作员确认队列；杜绝幻觉 flag |
 | 🔢 flag 数量模式 | 单 flag（默认）/ 固定多槽 / **Auto 不限量**——确认不停止运行，手动收尾 |
-| 💬 DSH 风格对话页 | 对话 / 解题 / 混合三模式合一；会话历史侧边栏；先选工作区再对话 |
+| 💬 DSH 风格对话页 | 对话 / 解题 / 平台调度三模式合一；会话历史侧边栏；先选工作区再对话 |
 | 📡 实况流 | 主 agent 与树内各 agent 的对话、工具调用、thinking 实时分页回放 |
 | 🐳 Docker 工具层 | 可选的 tool worker（RPC）在容器里执行命令；没有 Docker 也能正常用 |
-| 🧩 Skill 系统 | 技能库注入提示词；平台 Skill 可从 API 文档生成草稿 |
-| 🏁 混合平台模式 | 对接 CTF 平台：自动发现题目、下载附件、证据达标后自动提交 |
+| 🧩 Skill 系统 | 技能库按需注入解题提示词，支持用户技能覆盖内置打法 |
+| 🏁 平台中心调度 | 固定 API 获取题目、公告与 hint；先单 Agent GoT，失败自动回退完整多 Agent 森林 |
 
 ## 总体架构
 
@@ -46,7 +46,7 @@ flowchart TB
     subgraph FOREST["森林 Forest（每次运行一片）"]
         MAIN["主 Agent<br/>侦察 · 路由 · 播种/补种"]
         T1["树 t1<br/>根 agent 递归分解子 agent"]
-        T2["树 t2 … tN<br/>互相隔离 · 只靠结构化事实协作"]
+        T2["树 t2 … tN<br/>共享统一证据黑板 · lineage 各自保留"]
     end
 
     ENG --> FOREST
@@ -98,7 +98,7 @@ docker build -f Dockerfile.attack -t ze-agent-attack:latest packages/ze-agent
 | --- | --- |
 | **对话** | 自由聊天 + bash/read/write/edit 工具，直接操作当前工作区 |
 | **解题** | 消息正文即题目描述，发送即启动一次完整解题运行；方向、target、flag 数量在方向弹层里设置 |
-| **混合** | 对接 CTF 平台的 Campaign 自动解题，同时仍可自由对话 |
+| **平台调度** | 中心协调器轮询平台并分发、监控题目；聚焦 GoT 未解时自动升级为完整森林，同时仍可自由对话 |
 
 ## flag 数量怎么定
 
@@ -146,7 +146,7 @@ Give ze-agent a challenge description (and optionally a target), and it reconnoi
 - **Recursive Tree-GoT forest**: the main agent scouts and seeds; execution trees decompose recursively with budgets, stall wake-ups, circuit breakers, and death attribution handled for you
 - **Human in the loop**: flags must pass a deterministic gate (format regex + proof source) and then your confirmation queue — no hallucinated flags; steer, wake, or kill any agent at any time
 - **Flag count modes**: single (default) / fixed N per tree / **Auto** (open-ended — confirmations never stop the run; you end it manually)
-- **Chat console**: free chat / solve / mixed platform modes in one page, session sidebar, workspace-first workflow, live run cards with paged history
+- **Chat console**: free chat / solve / platform-coordinator modes in one page, session sidebar, workspace-first workflow, live run cards with paged history
 - **Docker tool worker (RPC)**: commands run inside a hardened container; everything degrades gracefully to local tools without Docker
 - **Full audit trail**: forest state, live transcripts, artifacts, and `writeup.md` persist under `.ctf/<runID>/`
 

@@ -119,12 +119,20 @@ describe("wizard payload validation (§13.9)", () => {
 			scope: ["lab.htb", "10.0.0.0/24"],
 			constraints: ["no brute force"],
 			budgets: { maxTrees: 2 },
+			orchestrationMode: "focused",
 			mainModel: "kimi/k3",
 		});
 		expect(problems).toEqual([]);
 		expect(spec?.scope).toEqual(["lab.htb", "10.0.0.0/24"]);
 		expect(spec?.budgets).toEqual({ maxTrees: 2 });
+		expect(spec?.orchestrationMode).toBe("focused");
 		expect(spec?.roleModels.main).toBe("kimi/k3");
+	});
+
+	it("rejects an unknown orchestration mode", () => {
+		const result = validateWizardPayload({ category: "web", description: "x", orchestrationMode: "swarm" });
+		expect(result.spec).toBeUndefined();
+		expect(result.problems).toContain('"orchestrationMode" must be "forest" or "focused" when provided');
 	});
 
 	it("accepts a compiling flagTemplate and rejects a broken one (§6.1)", () => {

@@ -311,14 +311,13 @@ when still open).
 
 ### 7.3 Pentest collaboration and graphs
 
-Pentest execution trees remain reasoning-isolated: observations, claims,
-plans, and free-form model reasoning never cross tree boundaries. Horizontal
-collaboration uses only evidence-backed structured facts with the fixed types
-`asset`, `service`, `finding`, `access`, `route`, `credential`, and `session`.
-Unknown fields and non-scalar payload values are rejected. Content-identical
-facts are deduplicated while retaining every tree's independent evidence
-sources. The Graph page presents the resulting asset attack graph separately
-from the execution forest, which preserves agent lineage and lifecycle state.
+Execution trees share one logical run blackboard. An agent receives a bounded
+projection of observations, supported or verified claims, notes, and flag
+records written by other trees. Lineage, refill ownership, and record authorship
+remain tree-local and immutable, so a consumer must independently reproduce
+cross-tree evidence before citing it as proof. Pentest structured facts with the
+fixed types `asset`, `service`, `finding`, `access`, `route`, `credential`, and
+`session` continue to build the global asset graph with source tracking.
 
 ### 5.6 The worktree — running inside a project folder
 
@@ -412,23 +411,21 @@ The composer carries a dsh-style **mode chip** at its lower left (a pill that op
 
 - **Chat**: free-form conversation with tools (default).
 - **Solve**: reveals a category chip (`web`/`pwn`/`re`/`crypto`/`misc`/`pentest`; its popup footer takes an optional target). The message body is the challenge description — sending it POSTs `/api/runs` and inserts a run card into the flow (category, run ID, "open console" link). Budgets and role models come from the Settings defaults; finer overrides (`flagTemplate`/`flagCount`/budgets/role models) remain a CLI affair.
-- **Mixed**: a **Campaign status capsule** appears above the composer (platform host, running/stopped, exercise count, sync/start/stop buttons); clicking it opens a popup with the exercise cards (pause/resume/terminate/restart/submit/open run), refreshed every 5s. When platform mode is not enabled the capsule links to the Settings "Platform" category. Sending messages in Mixed mode is still free-form chat.
+- **Platform Coordinator**: a coordinator status capsule appears above the composer (platform host, running/stopped, exercise count, sync/start/stop buttons); clicking it opens a popup with exercise cards, solver stages, and recent coordinator events. Sending messages in this mode is still free-form chat.
 
-**Mixed Platform mode** (the former "Mixed Platform" page is folded in): enable it and fill in `platform` (Server Host, AccessKey, poll interval, Platform Skill, adapter) and `platformModel` (full Gateway URL, protocol, API Key) under the Settings "Platform" category, restart the supervisor so the Campaign registers, then switch the Chat page to Mixed mode to start/stop/sync the campaign. The coordinator discovers challenges and notices, starts environments, downloads attachments, and creates one isolated `maxTrees: 1` run per challenge. Challenge agents never receive the AccessKey; only the coordinator submits flags. After stop completes, the capsule immediately shows a primary Start Campaign button.
+**Platform mode**: enable it and fill in `platform` (Server Host, AccessKey, poll interval, concurrency and review threshold) plus `platformModel` under Settings. The coordinator uses the fixed `/slab-match/api/v1/agent` contract to poll challenges, announcements, match rules, and detail changes. Each challenge first launches one focused GoT solver (`maxTrees: 1`) that ranks multiple directions and may delegate only bounded child tasks. If it ends without an accepted flag, the coordinator automatically launches the original full multi-agent forest. Updates are steered into the run's unified blackboard. Challenge agents never receive the AccessKey; only the coordinator submits flags.
 
-Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for a Mixed Platform Campaign — the toggle lives in the Settings "Platform" category. Legacy files that contain `platform` but no `mode` are migrated in memory to platform mode.
+Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for central platform coordination. Files that contain `platform` but no `mode` are read as platform mode. The removed `platform.adapter` and `platform.skill` keys are rejected instead of silently selecting legacy behavior.
 
 Set `platform.maxConcurrentExercises` from 1 to 32 to choose how many exercise runs may be active or paused simultaneously; the default is 2. Per-exercise **Pause** stops new engine scheduling after current in-flight turns settle and **Resume** continues the same run. **Terminate** aborts the run permanently and leaves the exercise closed so polling cannot relaunch it. **Restart** clears that closed state and creates a new run ID.
 
-Platform mode uses the configured `platformModel.model` for main/tree/verify and accepts `baseUrlMode: "base"` or `"exact"`. Persisted state contains challenge IDs, run IDs, candidate hashes, and outcomes, but no AccessKey, model API key, or plaintext flag.
-
-An existing Platform Skill can be imported from `SKILL.md`. Alternatively upload Markdown, text, or JSON API documentation and ask the configured platform model to generate an editable draft. Documentation is treated as untrusted data and credentials are never added to the generation prompt. Installation reparses the edited draft with a strict allowlist for manifest keys, relative paths, mapping values, template variables, retry/rate limits, and flag regexes. Reported unresolved fields must be explicitly confirmed before installation.
+Platform mode uses the configured `platformModel.model` for main/tree/verify and accepts `baseUrlMode: "base"` or `"exact"`. Persisted coordinator state contains challenge IDs, run IDs, stage history, candidate hashes, and monitoring events, but no AccessKey, model API key, or plaintext flag.
 
 | Page | What it does |
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
-| **Chat** | Free-form conversation plus a mode chip on the composer: Chat (tools) / Solve (category chip + optional target, the message is the description, sending launches a run and inserts a run card) / Mixed (Campaign status capsule + exercise-card popup). |
-| **Settings** | Categorized layout (General / Model & API / Budgets / Platform / Skills) editing `ze-agent.json`: model & API (`model`, `baseUrl`, `api` protocol dropdown, `token`, `credentials`), role models, all budget keys, `webPort`, `maxConcurrentRuns`, and Mixed Platform access (Platform Skill import/generation, platform connection, platform model gateway). Empty = key not written. Save validates the whole document (all problems listed) and keeps `.bak`. Changes apply to the **next launch** — no restart needed. |
+| **Chat** | Free-form conversation plus a mode chip on the composer: Chat / Solve / Platform Coordinator (coordinator capsule + exercise stages and events). |
+| **Settings** | Categorized layout editing `ze-agent.json`, including the fixed platform connection and platform model gateway. Empty = key not written. Save validates the whole document and keeps `.bak`. Changes apply to the **next launch**. |
 | **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: free text steers globally, `steer tN/a0 <direction>` targets a tree, and `revive`, `wake`, `kill`, `flag accept/reject`, and `quit` remain commands. A pending engine question always consumes the next line before command or steering dispatch. The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept always offers the slot choice — the tree's open slots listed, defaulting to the declared one when still open), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
@@ -476,6 +473,18 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/chat/sessions/:id/messages` | Send `{ text }` → SSE frames (`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`). |
 | `POST /api/chat/sessions/:id/stop` | Abort the session's current turn. |
 | `DELETE /api/chat/sessions/:id` | Delete the session and its JSONL file. |
+| `GET /api/platform` | Coordinator state: notices, solver stages, run history, events, and reviewed candidates. |
+| `POST /api/platform/start` | Start platform synchronization, environment preparation, solver dispatch, and flag submission. |
+| `POST /api/platform/stop` | Stop future polling and dispatch without deleting existing runs. |
+| `POST /api/platform/sync` | Immediately synchronize challenges, notices, hints, and solved status. |
+| `GET /api/platform/match-info` | Read current match metadata and rules from the fixed platform API. |
+| `GET /api/platform/overview` | Read the current platform scoreboard overview. |
+| `GET /api/platform/notices/:id` | Read one platform notice. |
+| `GET /api/platform/exercises/:id` | Read one challenge's current details and hints. |
+| `POST /api/platform/exercises/:id/start\|pause\|resume\|close\|restart` | Control one challenge workflow. |
+| `GET\|POST /api/platform/exercises/:id/attachments` | List cached attachments or refresh them from the platform. |
+| `GET /api/platform/exercises/:id/attachments/:file` | Download one cached challenge attachment. |
+| `POST /api/platform/exercises/:id/submit` | Confirm and submit an `awaiting-review` flag candidate. |
 
 ---
 

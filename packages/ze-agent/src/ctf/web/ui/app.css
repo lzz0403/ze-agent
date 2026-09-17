@@ -927,7 +927,7 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .chat-runcard-link { margin-left: auto; color: var(--chat-blue); text-decoration: none; font-weight: 500; white-space: nowrap; }
 .chat-runcard-link:hover { text-decoration: underline; }
 
-/* 混合模式：composer 上方的 Campaign 状态胶囊行 + 弹层内题目卡片 */
+/* 平台调度模式：composer 上方的协调器状态胶囊行 + 弹层内题目卡片 */
 .chat-campaign-seat { padding: 8px 8px 0; }
 .chat-campaign {
 	display: flex; align-items: center; gap: 8px; padding: 5px 8px 5px 12px;

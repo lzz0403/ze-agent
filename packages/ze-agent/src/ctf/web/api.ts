@@ -5,8 +5,7 @@ import type { BlackboardStore, RunInfo } from "../blackboard.ts";
 import { BlackboardStore as Store } from "../blackboard.ts";
 import { parseBudgetOverrides } from "../config.ts";
 import type { ConfirmedScope } from "../intake.ts";
-import type { PlatformCampaignApi } from "../platform/campaign.ts";
-import type { PlatformSkillGenerator } from "../platform/generator.ts";
+import type { PlatformCoordinatorApi } from "../platform/coordinator.ts";
 import { progressSnapshot } from "../progress.ts";
 import type { ToolWorkerManager } from "../tool-worker/manager.ts";
 import { buildAssetGraph } from "../tree/asset-graph.ts";
@@ -116,8 +115,7 @@ export interface ApiContext {
 	readonly workers?: ToolWorkerManager;
 	/** Live agent stream hub: GET /api/runs/:id/live (the 实况 view). */
 	readonly live?: LiveHub;
-	readonly platformSkillGenerator?: PlatformSkillGenerator;
-	getPlatform(): PlatformCampaignApi | undefined;
+	getPlatform(): PlatformCoordinatorApi | undefined;
 }
 
 interface RunSummary {
@@ -422,12 +420,12 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	if (context.token !== undefined && bearer(request) !== context.token) return error("unauthorized", 401);
 	if (request.method === "GET" && url.pathname === "/api/platform") {
 		const platform = context.getPlatform();
-		return platform === undefined ? error("platform campaign is not configured", 409) : json(platform.view());
+		return platform === undefined ? error("platform coordinator is not configured", 409) : json(platform.view());
 	}
-	// ---- 混合赛题 console reads (api_doc.md: match-info / overview / notices) ----
+	// ---- Fixed-platform coordinator reads (match-info / overview / notices) ----
 	if (request.method === "GET" && url.pathname === "/api/platform/match-info") {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		try {
 			return json(await platform.matchInfo());
 		} catch (cause) {
@@ -436,7 +434,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	}
 	if (request.method === "GET" && url.pathname === "/api/platform/overview") {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		try {
 			return json(await platform.overview());
 		} catch (cause) {
@@ -446,7 +444,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const noticeDetail = /^\/api\/platform\/notices\/(\d+)$/.exec(url.pathname);
 	if (request.method === "GET" && noticeDetail !== null) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		try {
 			return json(await platform.noticeDetail(Number(noticeDetail[1])));
 		} catch (cause) {
@@ -456,7 +454,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const attachmentFile = /^\/api\/platform\/exercises\/(\d+)\/attachments\/(.+)$/.exec(url.pathname);
 	if (request.method === "GET" && attachmentFile !== null) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		const path = await platform.attachmentPath(Number(attachmentFile[1]), decodeURIComponent(attachmentFile[2]!));
 		if (path === undefined) return error("attachment not found", 404);
 		return new Response(await readFile(path), {
@@ -469,7 +467,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const attachmentList = /^\/api\/platform\/exercises\/(\d+)\/attachments$/.exec(url.pathname);
 	if (attachmentList !== null) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		const exerciseId = Number(attachmentList[1]);
 		try {
 			if (request.method === "GET") return json({ files: await platform.listAttachments(exerciseId) });
@@ -483,32 +481,17 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const exerciseDetail = /^\/api\/platform\/exercises\/(\d+)$/.exec(url.pathname);
 	if (request.method === "GET" && exerciseDetail !== null) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		try {
 			return json(await platform.exerciseDetail(Number(exerciseDetail[1])));
 		} catch (cause) {
 			return error((cause as Error).message, 409);
 		}
 	}
-	if (request.method === "POST" && url.pathname === "/api/platform/skills/generate") {
-		if (context.platformSkillGenerator === undefined) return error("platform model generator is not configured", 409);
-		const body = await request.json();
-		if (typeof body !== "object" || body === null || Array.isArray(body))
-			return error("invalid generation request", 400);
-		const input = body as Record<string, unknown>;
-		if (typeof input.document !== "string") return error("document must be a string", 400);
-		if (input.document.trim() === "") return error("document must not be empty", 400);
-		if (Buffer.byteLength(input.document, "utf8") > 192 * 1024) return error("document exceeds 192 KiB", 400);
-		const draft = await context.platformSkillGenerator.generate(
-			input.document,
-			typeof input.filename === "string" ? input.filename : undefined,
-		);
-		return json(draft);
-	}
 	const reviewedSubmit = /^\/api\/platform\/exercises\/(\d+)\/submit$/.exec(url.pathname);
 	if (request.method === "POST" && reviewedSubmit !== null) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		const exerciseId = Number(reviewedSubmit[1]);
 		const result = await platform.submitReviewed(exerciseId);
 		return result.ok ? json(result) : error(result.error ?? "reviewed flag submission failed", 409);
@@ -516,7 +499,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	const exerciseControl = /^\/api\/platform\/exercises\/(\d+)\/(start|pause|resume|close|restart)$/.exec(url.pathname);
 	if (request.method === "POST" && exerciseControl !== null) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		const result = await platform.controlExercise(
 			Number(exerciseControl[1]),
 			exerciseControl[2] as "start" | "pause" | "resume" | "close" | "restart",
@@ -525,7 +508,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	}
 	if (request.method === "POST" && url.pathname.startsWith("/api/platform/")) {
 		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform campaign is not configured", 409);
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		const action = url.pathname.slice("/api/platform/".length);
 		const result =
 			action === "start"

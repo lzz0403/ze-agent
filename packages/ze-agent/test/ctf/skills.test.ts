@@ -34,7 +34,6 @@ const BUNDLED_NAMES = [
 	"forensics",
 	"lateral-movement",
 	"network-enumeration",
-	"platform-dasctf",
 	"privilege-escalation",
 	"re-unicorn-emulation",
 	"reverse-engineering",

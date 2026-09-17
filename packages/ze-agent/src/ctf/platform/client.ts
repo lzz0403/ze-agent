@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { mapPlatformCategory } from "./category.ts";
 import type {
+	PlatformApiConfig,
 	PlatformAttachment,
-	PlatformConfig,
 	PlatformEndpoint,
 	PlatformExerciseDetail,
 	PlatformExerciseSummary,
@@ -102,7 +102,7 @@ function parseEndpoint(value: unknown): PlatformEndpoint {
 
 export function normalizeFlagCandidate(candidate: string): string {
 	const trimmed = candidate.trim();
-	const match = /^(?:DASCTF|flag)\{([^{}]+)\}$/i.exec(trimmed);
+	const match = /^flag\{([^{}]+)\}$/i.exec(trimmed);
 	return (match?.[1] ?? trimmed).trim();
 }
 
@@ -117,13 +117,13 @@ export function remainingAttemptsFromMessage(message: string): number | undefine
 	return Number.isInteger(remaining) && remaining >= 0 ? remaining : undefined;
 }
 
-export class PlatformClient {
-	private readonly config: PlatformConfig;
+export class PlatformApiHttpClient {
+	private readonly config: PlatformApiConfig;
 	private readonly fetch: FetchFunction;
 	private requestGate: Promise<void> = Promise.resolve();
 	private nextRequestAt = 0;
 
-	constructor(config: PlatformConfig, fetchFunction: FetchFunction = globalThis.fetch) {
+	constructor(config: PlatformApiConfig, fetchFunction: FetchFunction = globalThis.fetch) {
 		this.config = config;
 		this.fetch = fetchFunction;
 	}

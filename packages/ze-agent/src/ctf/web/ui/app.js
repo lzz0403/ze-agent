@@ -3,8 +3,8 @@
  *
  * 侧边栏（仿 dsh）：品牌行 + 全宽「＋ 新对话」圆角条 + 按工作区分组的对话
  * 历史列表（悬浮显示删除钮），底部图标条浓缩其它页面入口（运行 / 接入确认 /
- * 混合赛题 / 设置 / 主题切换 + 连接状态点）。原「启动」页已并入对话页；
- * 「混合赛题」为独立的 DASCTF 平台控制台页（连接配置仍在设置页）。
+ * 平台调度 / 设置 / 主题切换 + 连接状态点）。原「启动」页已并入对话页；
+ * 「平台调度」为中心协调器控制台（连接配置仍在设置页）。
  *
  * Rendering model: each page module exports mount(el, params) → unmount.
  * Pages patch their own dynamic regions on SSE events; the shell never
@@ -259,7 +259,7 @@ function buildShell() {
 			{ class: "side-icons" },
 			iconLink("#/", "", "运行", ICON.runs),
 			iconLink("#/intake", "intake", "接入确认", ICON.intake, intakeBadgeEl),
-			iconLink("#/platform", "platform", "混合赛题", ICON.trophy),
+			iconLink("#/platform", "platform", "平台调度", ICON.trophy),
 			iconLink("#/settings", "settings", "设置", ICON.settings),
 			themeBtn,
 			connection,

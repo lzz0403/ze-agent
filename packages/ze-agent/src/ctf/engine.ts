@@ -69,6 +69,32 @@ export interface Seed {
 	readonly prompt: string;
 }
 
+export type OrchestrationMode = "forest" | "focused";
+
+/** Fold ranked scout proposals into one primary GoT solver step. */
+export function focusedSeedFromProposals(seeds: readonly SeedProposal[]): Seed | undefined {
+	const ranked = selectSeeds(seeds, seeds.length).winners;
+	const first = ranked[0];
+	if (first === undefined) return undefined;
+	const directions = ranked
+		.map(
+			(seed, index) =>
+				`${index + 1}. ${seed.title} (priority ${seed.priority})\n` +
+				`   Why: ${seed.rationale || "no rationale supplied"}\n` +
+				`   Expected: ${seed.expectedObservation || "no expected observation supplied"}\n` +
+				`   Start: ${seed.prompt}`,
+		)
+		.join("\n");
+	return {
+		title: `Focused GoT solver: ${first.title}`,
+		prompt:
+			"You are the primary solver for this challenge. The scout ranked the plausible directions below. " +
+			"Start with the highest-ranked direction, record evidence on the unified blackboard, and reassess the ranking after every decisive observation. " +
+			"Move to the next direction when evidence refutes or exhausts the current one. Delegate only bounded downstream tasks to child agents; each child must have one concrete deliverable and must report it through the same blackboard.\n\n" +
+			`Ranked directions:\n${directions}`,
+	};
+}
+
 export type TurnKind = "task" | "refill" | "wake" | "revive";
 
 interface ScheduledTurn {
@@ -85,6 +111,7 @@ export interface EngineDeps {
 	readonly runner: AgentRunner;
 	readonly budgets: Budgets;
 	readonly scope: ConfirmedScope;
+	readonly orchestrationMode?: OrchestrationMode;
 	readonly now?: () => number;
 	/** Progress/events (§14.22 minimal form; the F5 renderer consumes the same feed). */
 	readonly onEvent?: (event: EngineEvent) => void;
@@ -147,11 +174,13 @@ export class Engine {
 	private readonly now: () => number;
 	private readonly deps: EngineDeps;
 	private budgets: Budgets;
+	private readonly orchestrationMode: OrchestrationMode;
 
 	private constructor(forest: Forest, deps: EngineDeps) {
 		this.forest = forest;
 		this.deps = deps;
 		this.budgets = deps.budgets;
+		this.orchestrationMode = deps.orchestrationMode ?? "forest";
 		this.now = deps.now ?? (() => Date.now());
 	}
 
@@ -497,6 +526,19 @@ export class Engine {
 			const seeds = generated?.seeds ?? [];
 			for (const note of generated?.rejected ?? []) this.emit("seeds", `seed rejected: ${note}`);
 			if (seeds.length > 0) {
+				if (this.orchestrationMode === "focused") {
+					const focused = focusedSeedFromProposals(seeds);
+					const root = focused === undefined ? undefined : await this.plantSeed(focused);
+					await this.setLeftoverSeeds([]);
+					if (root !== undefined) {
+						this.emit(
+							"seeds",
+							`focused GoT planted one primary solver ${root} from ${seeds.length} ranked directions`,
+						);
+						return true;
+					}
+					continue;
+				}
 				const { winners, leftovers } = selectSeeds(seeds, this.budgets.maxTrees);
 				let planted = 0;
 				for (const seed of winners) {
@@ -543,7 +585,18 @@ export class Engine {
 		if (Object.keys(this.forest.trees).length === 0) return;
 		if ((this.forest.hardWalls ?? []).some((entry) => entry.status === "active")) return;
 		const pendingDirection = (this.forest.directions ?? []).find((entry) => entry.seededAt === undefined);
-		if (pendingDirection !== undefined) {
+		if (pendingDirection !== undefined && this.orchestrationMode === "focused") {
+			await this.apply(async () => {
+				this.forest = {
+					...this.forest,
+					directions: (this.forest.directions ?? []).map((entry) =>
+						entry.id === pendingDirection.id ? { ...entry, seededAt: this.now() } : entry,
+					),
+				};
+				await this.deps.store.saveForest(this.forest);
+			});
+			this.emit("seeds", `direction ${pendingDirection.id} delivered to the focused solver blackboard`);
+		} else if (pendingDirection !== undefined) {
 			const generated = await mainAgent.generateSeeds({
 				direction: pendingDirection.text,
 				claimed: claimedSurfaceLines(this.forest),
@@ -660,7 +713,9 @@ export class Engine {
 		}
 
 		let planted = 0;
-		for (const plant of decision.plants) {
+		if (this.orchestrationMode === "focused" && decision.plants.length > 0)
+			this.emit("plant", "focused GoT ignored patrol planting; the primary solver owns all ranked directions");
+		for (const plant of this.orchestrationMode === "focused" ? [] : decision.plants) {
 			if (plant.kind === "leftover") {
 				const seed = this.forest.leftoverSeeds?.[plant.index];
 				if (seed === undefined) {

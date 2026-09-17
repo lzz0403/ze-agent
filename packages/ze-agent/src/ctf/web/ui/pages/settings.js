@@ -2,8 +2,7 @@
  * settings.js — 分类设置页（仿 dsh 设置）：左侧分类导航 + 右侧设置行
  * （label + 描述在左，控件在右，行间 1px 细线）。
  *
- * 分类：通用 / 模型与 API / 预算 / 平台（混合平台接入，自原「混合赛题」页
- * 并入：Platform Skill 导入与生成、平台连接、平台专用模型网关）/ 技能库。
+ * 分类：通用 / 模型与 API / 预算 / 平台（中心协调器连接与专用模型）/ 技能库。
  *
  * 保存仍是 ze-agent.json 整体替换（PUT /api/settings）：token 三态
  * （keep/replace/remove），平台 AccessKey/API Key 留空保持现值，
@@ -244,27 +243,12 @@ export async function mount(el) {
 		),
 	);
 
-	// --- 平台（原「混合赛题」页配置并入）--------------------------------------------
-	const platformSkills = skills.filter((skill) => skill.name.startsWith("platform-"));
+	// --- 平台中心协调器 ----------------------------------------------------------
 	const enabled = h("input", {
 		name: "platformEnabled",
 		type: "checkbox",
 		checked: config.mode === "platform" || (!config.mode && !!config.platform),
 	});
-	const skillSelect = selectInput(
-		"platformSkill",
-		platformSkills.map((skill) => [skill.name, skill.name]),
-		config.platform?.skill || platformSkills[0]?.name || "",
-	);
-	const adapterSelect = selectInput(
-		"platformAdapter",
-		[
-			["skill", "通用 Platform Skill"],
-			["dasctf", "DASCTF 现有适配器"],
-			["compare", "DASCTF + Skill 对比"],
-		],
-		config.platform?.adapter || "skill",
-	);
 	const platformApiSelect = selectInput(
 		"platformApi",
 		[
@@ -281,110 +265,18 @@ export async function mount(el) {
 		],
 		config.platformModel?.baseUrlMode || "exact",
 	);
-	const importFile = h("input", { type: "file", accept: ".md,text/markdown" });
-	const apiDocFile = h("input", { type: "file", accept: ".md,.txt,.json,text/markdown,text/plain,application/json" });
-	const draftSlot = h("div", { class: "stack" });
-	let draft;
-
-	const importSkill = async () => {
-		const file = importFile.files?.[0];
-		if (!file) return toast("请选择一个 SKILL.md", { error: true });
-		try {
-			const result = await post("/api/skills/import", { content: await file.text() });
-			if (![...skillSelect.options].some((option) => option.value === result.name)) skillSelect.append(h("option", { value: result.name }, result.name));
-			skillSelect.value = result.name;
-			toast(`平台 Skill 已导入：${result.name}`);
-		} catch (error) {
-			toast(error.message, { error: true });
-		}
-	};
-
-	const renderDraft = () => {
-		if (!draft) return patch(draftSlot);
-		const editor = h("textarea", { class: "mono", rows: "24" }, draft.content);
-		const unresolved = draft.unresolvedFields || [];
-		const confirmed = h("input", { type: "checkbox", checked: unresolved.length === 0 });
-		const installButton = h("button", { class: "btn primary", type: "button", disabled: unresolved.length > 0 }, "校验并安装草稿");
-		const install = async () => {
-			try {
-				const result = await post("/api/skills/import", { content: editor.value });
-				if (![...skillSelect.options].some((option) => option.value === result.name)) skillSelect.append(h("option", { value: result.name }, result.name));
-				skillSelect.value = result.name;
-				toast(`生成的 Platform Skill 已安装：${result.name}`);
-			} catch (error) {
-				toast(error.message, { error: true });
-			}
-		};
-		confirmed.addEventListener("change", () => {
-			installButton.disabled = unresolved.length > 0 && !confirmed.checked;
-		});
-		installButton.addEventListener("click", install);
-		patch(
-			draftSlot,
-			h(
-				"div",
-				{ class: "card stack" },
-				h("h3", {}, `Skill 草稿：${draft.name}`),
-				unresolved.length
-					? h("div", { class: "problems" }, h("strong", {}, "需要人工确认"), unresolved.map((value) => h("div", { class: "problem" }, value)))
-					: h("div", { class: "small muted" }, "模型未报告未解决字段；仍需人工检查接口和字段映射。"),
-				editor,
-				unresolved.length ? field("我已核对并补齐上述未解决字段", confirmed, "未确认前禁止安装。") : null,
-				installButton,
-			),
-		);
-	};
-
-	const generateSkill = async () => {
-		const file = apiDocFile.files?.[0];
-		if (!file) return toast("请选择 API 文档", { error: true });
-		try {
-			patch(draftSlot, h("div", { class: "empty" }, "正在调用平台模型分析 API 文档并生成 Skill 草稿…"));
-			draft = await post("/api/platform/skills/generate", { filename: file.name, document: await file.text() });
-			renderDraft();
-		} catch (error) {
-			patch(draftSlot, h("div", { class: "problems" }, h("div", { class: "problem" }, error.message)));
-		}
-	};
-
 	const platformBody = h(
 		"div",
 		{},
 		h(
 			"div",
 			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "Platform Skill"),
-			row("已安装 Skill", "", skillSelect),
-			row("适配方式", "compare 只让现有 DASCTF 客户端执行写操作，通用 Skill 影子读取并报告差异。", adapterSelect),
-		),
-		h(
-			"div",
-			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "Skill 导入与生成"),
-			h(
-				"div",
-				{ class: "settings-block" },
-				h("strong", {}, "导入现有 Platform Skill"),
-				h("div", { class: "row" }, importFile, h("button", { class: "btn small", type: "button", onclick: importSkill }, "导入 SKILL.md")),
-			),
-			h(
-				"div",
-				{ class: "settings-block" },
-				h("strong", {}, "从 API 文档生成 Platform Skill"),
-				h("div", { class: "small muted" }, "支持 Markdown、文本和 JSON。模型只生成草稿，必须预览并通过确定性校验后才能安装。"),
-				h("div", { class: "row" }, apiDocFile, h("button", { class: "btn small", type: "button", onclick: generateSkill }, "调用平台模型生成草稿")),
-			),
-			draftSlot,
-		),
-		h(
-			"div",
-			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "平台连接"),
+			h("div", { class: "settings-group-title" }, "固定平台 API"),
 			row("Server Host", "", textInput("platformServerHost", config.platform?.serverHost)),
 			row("AccessKey", config.platform?.accessKey ? "留空保持现有 AccessKey。" : "仅协调器持有。", textInput("platformAccessKey", "", "password")),
 			row("轮询间隔（秒）", "", textInput("platformPollIntervalSec", config.platform?.pollIntervalSec ?? 30, "number")),
 			row("人工确认阈值", "剩余提交次数低于该值时转入人工确认。", textInput("platformManualReviewRemainingAttempts", config.platform?.manualReviewRemainingAttempts ?? 5, "number")),
-			row("最大并发题目数", "允许同时保持运行或暂停状态的题目 run；保存后重启 supervisor 生效。", textInput("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 2, "number")),
+			row("最大并发题目数", "中心协调器同时分发和监控的题目上限；保存后重启 supervisor 生效。", textInput("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 2, "number")),
 			row("自动启动环境", "", h("input", { name: "platformAutoStart", type: "checkbox", checked: config.platform?.autoStartEnvironments !== false })),
 		),
 		h(
@@ -409,7 +301,7 @@ export async function mount(el) {
 		h(
 			"div",
 			{ class: "settings-group" },
-			row("启用混合平台模式", "关闭后普通单题模式生效，平台配置会保留但 Campaign 不会注册。", enabled),
+			row("启用中心调度模式", "关闭后普通单题模式生效；开启后协调器轮询题目、公告和解题 run。", enabled),
 		),
 		platformBody,
 	);
@@ -524,8 +416,6 @@ export async function mount(el) {
 			doc.platform = {
 				serverHost: String(values.platformServerHost || "").trim(),
 				accessKey: String(values.platformAccessKey || "").trim() || config.platform?.accessKey || "",
-				adapter: values.platformAdapter || "skill",
-				skill: values.platformSkill || "",
 				pollIntervalSec: Number(values.platformPollIntervalSec || 30),
 				autoStartEnvironments: values.platformAutoStart === "on",
 				manualReviewRemainingAttempts: Number(values.platformManualReviewRemainingAttempts || 0),

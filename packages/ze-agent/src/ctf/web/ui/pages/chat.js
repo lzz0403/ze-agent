@@ -10,9 +10,9 @@
  * 该会话的 bash/read/write/edit 工具即以它为 cwd。
  *
  * composer 左下是 dsh 风格模式 chip：对话（自由聊天）/ 解题（消息正文即
- * 描述，POST /api/runs，方向 chip 选方向、弹层底部可填 target）/ 混合
- * （composer 上方出现 Campaign 状态胶囊，点开的弹层里是题目卡片与
- * 启动/停止/同步控制）。原「启动」「混合赛题」页已浓缩进这里与设置页。
+ * 描述，POST /api/runs，方向 chip 选方向、弹层底部可填 target）/ 平台调度
+ * （composer 上方出现中心协调器状态胶囊，点开的弹层里是题目卡片与
+ * 启动/停止/同步控制）。
  *
  * 解题启动后的运行卡片下方内嵌可折叠实况面板（lib/liveView.js 的 LiveFeed）：
  * 单 agent 视野，默认主代理，面板顶部 chip 条可切到任意树代理；「完整实况 →」
@@ -103,17 +103,17 @@ export async function mount(el, params) {
 	});
 	const sendBtn = h("button", { class: "chat-send", type: "button", title: "发送", html: SVG.send });
 
-	// ---- 模式 chip（对话 / 解题 / 混合）+ Campaign 胶囊 -------------------------
+	// ---- 模式 chip（对话 / 解题 / 平台调度）+ 协调器胶囊 -------------------------
 
 	const MODES = {
 		chat: { label: "对话", icon: SVG.chat, desc: "自由对话与工具操作", placeholder: "发送消息…（Enter 发送，Shift+Enter 换行）" },
 		solve: { label: "解题", icon: SVG.flag, desc: "启动一次完整解题运行", placeholder: "描述题目…（Enter 启动解题运行）" },
-		platform: { label: "混合", icon: SVG.layers, desc: "平台 Campaign 自动解题", placeholder: "发送消息…（混合模式下仍可自由对话）" },
+		platform: { label: "平台调度", icon: SVG.layers, desc: "中心协调器自动分发、监控和升级解题", placeholder: "发送消息…（平台调度仍可自由对话）" },
 	};
 	const HERO_SUB = {
 		chat: "和 ze-agent 自由对话 — 支持 bash / read / write / edit 工具，直接操作当前工作目录",
 		solve: "描述题目后发送即启动一次解题运行；方向用左侧 chip 选择，target 可在方向弹层底部填",
-		platform: "混合赛题模式：Campaign 状态在输入框上方胶囊里，仍可自由对话",
+		platform: "中心协调器监控题目、公告与 hint；先单 Agent GoT，未解出自动升级为完整多 Agent 森林",
 	};
 	const CATEGORIES = ["web", "pwn", "re", "crypto", "misc", "pentest"];
 	const storedMode = localStorage.getItem("ze-chat-mode");
@@ -123,13 +123,13 @@ export async function mount(el, params) {
 	// F25：flag 数量 —— 默认 1；Auto（flagCount 0）= 不限数量，确认不结束运行
 	let solveFlagCount = Math.min(32, Math.max(1, Number(localStorage.getItem("ze-chat-flagcount")) || 1));
 	let solveFlagAuto = localStorage.getItem("ze-chat-flagauto") === "1";
-	let campState; // undefined = Campaign 未注册（平台模式未启用）
+	let campState; // undefined = 协调器未注册（平台模式未启用）
 	let campTimer = null;
-	let campMenuEl = null; // 打开中的 Campaign 弹层内容（轮询/操作后原地刷新）
+	let campMenuEl = null; // 打开中的协调器弹层内容（轮询/操作后原地刷新）
 
 	const modeChip = chip({ icon: SVG.chat, label: "对话", title: "选择工作模式" });
 	const catChip = chip({ icon: SVG.target, label: solveCategory, title: "解题方向（弹层底部可填 target）" });
-	const campChip = chip({ icon: SVG.layers, label: "Campaign", title: "Campaign 状态与题目列表" });
+	const campChip = chip({ icon: SVG.layers, label: "中心协调器", title: "协调器状态与题目列表" });
 
 	const renderCampaign = async () => {
 		let state;
@@ -155,14 +155,14 @@ export async function mount(el, params) {
 					"div",
 					{ class: "chat-campaign" },
 					h("span", { class: "chat-campaign-dot" }),
-					h("span", { class: "chat-campaign-text muted" }, "未启用混合平台"),
+					h("span", { class: "chat-campaign-text muted" }, "未启用平台协调器"),
 					h("a", { class: "chat-campaign-link", href: "#/settings" }, "去设置开启 →"),
 				),
 			);
 			return;
 		}
 		const count = Object.keys(state.exercises || {}).length;
-		campChip.set({ label: `${state.serverHost || "Campaign"} · ${state.running ? "运行中" : "已停止"} · ${count} 题` });
+		campChip.set({ label: `${state.serverHost || "协调器"} · ${state.running ? "运行中" : "已停止"} · ${count} 题` });
 		patch(
 			campaignSeat,
 			h(
@@ -232,7 +232,11 @@ export async function mount(el, params) {
 			"div",
 			{ class: "camp-card" },
 			h("div", { class: "camp-card-head" }, h("strong", {}, `${exercise.categoryName} / ${exercise.name}`), h("span", { class: "pill" }, exercise.status)),
-			h("div", { class: "mono small muted" }, `exercise ${exercise.exerciseId}${exercise.runID ? ` · run ${shortRunID(exercise.runID)}` : ""}`),
+			h(
+				"div",
+				{ class: "mono small muted" },
+				`exercise ${exercise.exerciseId} · ${exercise.solverStage === "forest" ? "多 Agent 回退" : "单根 GoT"}${exercise.runID ? ` · run ${shortRunID(exercise.runID)}` : ""}`,
+			),
 			exercise.lastError ? h("div", { class: "problem" }, exercise.lastError) : null,
 			h(
 				"div",
@@ -266,7 +270,7 @@ export async function mount(el, params) {
 		if (!campMenuEl) return;
 		const state = campState;
 		if (state === undefined) {
-			patch(campMenuEl, h("div", { class: "chip-empty muted small" }, "尚未启用混合平台，请到设置页的「平台」分类开启。"));
+			patch(campMenuEl, h("div", { class: "chip-empty muted small" }, "尚未启用平台协调器，请到设置页的「平台」分类开启。"));
 			return;
 		}
 		const exercises = Object.values(state.exercises || {}).sort((left, right) => left.exerciseId - right.exerciseId);
@@ -277,12 +281,15 @@ export async function mount(el, params) {
 				{ class: "camp-meta small muted" },
 				`最近同步：${state.lastSyncedAt ? new Date(state.lastSyncedAt).toLocaleString() : "尚未同步"} · 公告 ${state.notices?.length ?? 0} 条`,
 			),
-			(state.comparisonProblems || []).length
+			(state.events || []).length
 				? h(
 						"div",
 						{ class: "camp-problems" },
-						h("strong", { class: "small" }, "适配器差异"),
-						state.comparisonProblems.map((problem) => h("div", { class: "problem mono small" }, problem)),
+						h("strong", { class: "small" }, "最近调度事件"),
+						state.events
+							.slice(-5)
+							.reverse()
+							.map((event) => h("div", { class: "mono small muted" }, `${event.type} · ${event.message}`)),
 					)
 				: null,
 			exercises.length ? exercises.map(exerciseCard) : h("div", { class: "chip-empty muted small" }, "尚未发现题目。"),

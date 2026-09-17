@@ -441,6 +441,7 @@ export interface ProjectionCaps {
 	readonly synthesisEvidence: number;
 	readonly directions: number;
 	readonly toolEvidence: number;
+	readonly globalRecords: number;
 }
 
 export const DEFAULT_PROJECTION_CAPS: ProjectionCaps = {
@@ -451,6 +452,7 @@ export const DEFAULT_PROJECTION_CAPS: ProjectionCaps = {
 	synthesisEvidence: 32,
 	directions: 4,
 	toolEvidence: 16,
+	globalRecords: 32,
 };
 
 /**
@@ -475,4 +477,10 @@ export interface Projection {
 	readonly directions?: readonly OperatorDirection[];
 	/** Orchestrator-captured tool executions, newest first. */
 	readonly toolEvidence?: readonly BlackboardRecord[];
+	/**
+	 * Newest evidence and conclusions written by other trees in this run.
+	 * Records stay immutable; every agent contributes by submitting its own
+	 * records through the engine, giving the run one logical blackboard.
+	 */
+	readonly globalRecords?: readonly BlackboardRecord[];
 }

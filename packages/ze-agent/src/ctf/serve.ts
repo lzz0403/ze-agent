@@ -13,13 +13,7 @@ import chalk from "chalk";
 import type { Args } from "../cli/args.ts";
 import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } from "./config.ts";
 import { printZeBanner } from "./intake.ts";
-import { PlatformCampaign } from "./platform/campaign.ts";
-import { PlatformClient } from "./platform/client.ts";
-import { ComparingPlatformClient } from "./platform/comparison-client.ts";
-import { createPlatformSkillGenerator } from "./platform/generator.ts";
-import { GenericPlatformClient } from "./platform/generic-client.ts";
-import { parsePlatformSkill } from "./platform/skill.ts";
-import type { PlatformApiClient } from "./platform/types.ts";
+import { PlatformCoordinator } from "./platform/coordinator.ts";
 import { createLiveModelsFromEnv, type LiveApiConfig, type RoleModelNames } from "./run.ts";
 import { discoverSkills } from "./skills.ts";
 import { ToolWorkerManager } from "./tool-worker/manager.ts";
@@ -69,7 +63,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 					? "warning: no live model configured — launches will be refused until the model/API settings " +
 							"(model, baseUrl, token or credentials) are provided via the settings view or ZE_* env"
 					: "warning: no global live model configured — ordinary wizard launches are disabled; " +
-							"the mixed platform campaign remains available through its separately configured model gateway",
+							"the platform coordinator remains available through its separately configured model gateway",
 			),
 		);
 	}
@@ -109,21 +103,6 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
 		...(parsed.budget !== undefined ? { cliBudgets: parsed.budget } : {}),
 	});
-	const platformLive =
-		resolved.mode === "platform" && resolved.platformModel !== undefined
-			? createLiveModelsFromEnv(
-					{ default: resolved.platformModel.model },
-					{
-						baseUrl: resolved.platformModel.baseUrl,
-						baseUrlMode: resolved.platformModel.baseUrlMode,
-						api: resolved.platformModel.api,
-						...(resolved.platformModel.token !== undefined ? { token: resolved.platformModel.token } : {}),
-						...(resolved.platformModel.credentials !== undefined
-							? { credentials: resolved.platformModel.credentials }
-							: {}),
-					},
-				)
-			: undefined;
 	const controlPlane = await startWebControlPlane({
 		worktree,
 		host: parsed.webHost,
@@ -143,46 +122,16 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		}),
 		workers: toolWorkers,
 		live: liveHub,
-		...(platformLive !== undefined
-			? { platformSkillGenerator: createPlatformSkillGenerator(platformLive.models, platformLive.mainModel) }
-			: {}),
 	});
 	manager.attachControlPlane(controlPlane);
-	let platform: PlatformCampaign | undefined;
+	let platform: PlatformCoordinator | undefined;
 	if (resolved.mode === "platform" && resolved.platform !== undefined && resolved.platformModel !== undefined) {
-		const adapter = resolved.platform.adapter ?? "dasctf";
-		let client: PlatformApiClient | undefined;
-		let comparisonProblems: readonly string[] | undefined;
-		if (adapter === "skill" || adapter === "compare") {
-			const skill = skills.skills.find((entry) => entry.name === resolved.platform?.skill);
-			if (skill === undefined) throw new Error(`configured platform skill not found: ${resolved.platform.skill}`);
-			const definition = parsePlatformSkill(skill);
-			const generic = new GenericPlatformClient(
-				definition,
-				resolved.platform.serverHost,
-				resolved.platform.accessKey,
-			);
-			if (adapter === "skill") client = generic;
-			else {
-				const legacy = new PlatformClient({
-					serverHost: resolved.platform.serverHost,
-					accessKey: resolved.platform.accessKey,
-					pollIntervalSec: resolved.platform.pollIntervalSec ?? 30,
-					autoStartEnvironments: resolved.platform.autoStartEnvironments ?? true,
-				});
-				const comparing = new ComparingPlatformClient(legacy, generic);
-				client = comparing;
-				comparisonProblems = comparing.problems;
-			}
-		}
-		platform = new PlatformCampaign({
+		platform = new PlatformCoordinator({
 			worktree,
 			settings: resolved.platform,
 			model: resolved.platformModel,
 			manager,
 			controlPlane,
-			...(client !== undefined ? { client } : {}),
-			...(comparisonProblems !== undefined ? { comparisonProblems } : {}),
 		});
 		await platform.load();
 		controlPlane.registerPlatform(platform);

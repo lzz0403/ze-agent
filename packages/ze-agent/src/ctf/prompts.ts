@@ -121,7 +121,7 @@ export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
 Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 
 ## Protocol
-- You receive a blackboard projection each turn; you never read or write blackboard files (tool policy blocks it).
+- You receive the unified run blackboard projection each turn; you never read or write blackboard files directly (tool policy blocks it). Append observations, claims, ideas and facts through submit_turn_result.
 - Establish your lineage explicitly in your reasoning before acting.
 - Ideation is FORWARD-ONLY: ideas must be next steps strictly downstream of your own step, never alternatives parallel to your step or any ancestor's.
 - Execute when your step is directly solvable; decompose (up to maxIdeasPerTurn ideas) when it branches into competing follow-ups; re-think from the failure reason when execution hits a wall.
@@ -135,7 +135,7 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
 - An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
-- Publish cross-tree collaboration only through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session), a stable subject ID, and evidence: cite record IDs already present in your projection ("t4/r5" style), or inline {quote: "verbatim tool-output excerpt"} entries — the engine files each quote as an observation record on your tree and cites it for you. Never put hypotheses, plans, or free-form reasoning in facts.
+- The unified blackboard includes evidence and conclusions from other trees as global records. Use them as context, but independently reproduce evidence in your own tree before citing it in a new record. Publish reusable structured collaboration through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session), a stable subject ID, and evidence from your tree: cite record IDs already present in your tree projection ("t4/r5" style), or inline {quote: "verbatim tool-output excerpt"} entries — the engine files each quote as an observation record on your tree and cites it for you. Never put hypotheses, plans, or free-form reasoning in facts.
 - When your own tree confirms an environment-level blocker, publish a finding fact with status "confirmed", a canonical asset, and exactly one blocker category: "target-unreachable" when every route your tree can test to the authorized target fails, "uniform-error" when your independent probes receive the same environment-level error, or "global-waf" when a WAF blocks every route your tree can test. The orchestrator escalates only after every live tree independently attests the same category and asset. Do not use these categories for a single payload or service-specific failure.
 - Never claim success without matching evidence from the category protocol's expected proof source below. Placeholder flags do not count.
 - Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
@@ -159,7 +159,6 @@ ${protocol.doctrine.map((rule) => `- ${rule}`).join("\n")}
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — unloaded skills cost no context:
 ${renderSkillIndex(ctx.skills)}
-- If the task constraints name a Required platform skill, call load_skill with that exact name before any reconnaissance or execution tool.
 
 ## Death honesty
 - When stuck, file exhaustion with blockedAt / progress / missing / tried — all four, concretely. The missing field is what your parent needs to re-think.
@@ -208,7 +207,7 @@ ${workDirNote}
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — consult skills when generating seeds:
 ${renderSkillIndex(skills)}
-- If the confirmed constraints name a Required platform skill, your first Scout tool call must load that exact skill.`;
+`;
 }
 
 export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string): string {
@@ -299,6 +298,16 @@ export function renderProjection(projection: Projection): string {
 					.join(", ");
 				return `- ${fact.key} from ${sources}: ${JSON.stringify(fact.payload)}`;
 			}),
+		);
+	}
+
+	const globalRecords = projection.globalRecords ?? [];
+	if (globalRecords.length > 0) {
+		sections.push(
+			"### Unified blackboard: other solver trees (context only; reproduce evidence before citing)",
+			...globalRecords.map(
+				(record) => `- ${record.id} [${record.kind}] by ${record.author}: ${JSON.stringify(record.payload)}`,
+			),
 		);
 	}
 

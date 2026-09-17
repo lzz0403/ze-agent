@@ -68,8 +68,6 @@ export interface ToolWorkerSettings {
 export interface PlatformSettings {
 	readonly serverHost: string;
 	readonly accessKey: string;
-	readonly adapter?: "dasctf" | "skill" | "compare";
-	readonly skill?: string;
 	readonly pollIntervalSec?: number;
 	readonly autoStartEnvironments?: boolean;
 	readonly manualReviewRemainingAttempts?: number;
@@ -265,8 +263,6 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			const platform = doc.platform as Record<string, unknown>;
 			const serverHost = platform.serverHost;
 			const accessKey = platform.accessKey;
-			const adapter = platform.adapter;
-			const skill = platform.skill;
 			const pollIntervalSec = platform.pollIntervalSec;
 			const autoStartEnvironments = platform.autoStartEnvironments;
 			const manualReviewRemainingAttempts = platform.manualReviewRemainingAttempts;
@@ -275,12 +271,10 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 				problems.push(`${origin}: "platform.serverHost" must be an http(s) URL`);
 			if (typeof accessKey !== "string" || accessKey.trim() === "")
 				problems.push(`${origin}: "platform.accessKey" must be a non-empty string`);
-			if (adapter !== undefined && adapter !== "dasctf" && adapter !== "skill" && adapter !== "compare")
-				problems.push(`${origin}: "platform.adapter" must be "dasctf", "skill", or "compare"`);
-			if (skill !== undefined && (typeof skill !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(skill)))
-				problems.push(`${origin}: "platform.skill" must be a lowercase skill name`);
-			if ((adapter === "skill" || adapter === "compare") && typeof skill !== "string")
-				problems.push(`${origin}: "platform.skill" is required for adapter ${String(adapter)}`);
+			if (platform.adapter !== undefined || platform.skill !== undefined)
+				problems.push(
+					`${origin}: "platform.adapter" and "platform.skill" were removed; this build uses the fixed platform API`,
+				);
 			if (
 				pollIntervalSec !== undefined &&
 				(typeof pollIntervalSec !== "number" || !Number.isInteger(pollIntervalSec) || pollIntervalSec < 5)
@@ -326,8 +320,6 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 				config.platform = {
 					serverHost,
 					accessKey,
-					...(adapter === "dasctf" || adapter === "skill" || adapter === "compare" ? { adapter } : {}),
-					...(typeof skill === "string" ? { skill } : {}),
 					...(typeof pollIntervalSec === "number" ? { pollIntervalSec } : {}),
 					...(typeof autoStartEnvironments === "boolean" ? { autoStartEnvironments } : {}),
 					...(typeof manualReviewRemainingAttempts === "number" ? { manualReviewRemainingAttempts } : {}),

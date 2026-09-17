@@ -30,7 +30,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AgentRunner } from "./agent-runner.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
-import { Engine, type EngineResult } from "./engine.ts";
+import { Engine, type EngineResult, type OrchestrationMode } from "./engine.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { MainAgent } from "./main-agent.ts";
 import {
@@ -589,6 +589,7 @@ export interface ExecuteRunOptions {
 	readonly run: RunInfo;
 	readonly scope: ConfirmedScope;
 	readonly budgets: Budgets;
+	readonly orchestrationMode?: OrchestrationMode;
 	readonly skills: readonly Skill[];
 	readonly nextLine: () => Promise<string | undefined>;
 	readonly print: (text: string) => void;
@@ -727,6 +728,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		runner,
 		budgets,
 		scope: effectiveScope,
+		...(options.orchestrationMode !== undefined ? { orchestrationMode: options.orchestrationMode } : {}),
 		onEvent: (event) => {
 			print(renderProgress(event, engine.state, engine.state.budgets));
 			options.controlPlane?.publishEngineEvent(run.runID, event);

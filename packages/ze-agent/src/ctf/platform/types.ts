@@ -1,10 +1,8 @@
 import type { ChallengeCategory } from "../challenge.ts";
 
-export interface PlatformConfig {
+export interface PlatformApiConfig {
 	readonly serverHost: string;
 	readonly accessKey: string;
-	readonly pollIntervalSec: number;
-	readonly autoStartEnvironments: boolean;
 }
 
 export interface PlatformAttachment {
@@ -47,7 +45,7 @@ export interface PlatformExerciseDetail {
 	readonly endpoints: readonly PlatformEndpoint[];
 	readonly isNeedInit: boolean;
 	readonly isNeedCheck: boolean;
-	/** Display-only fields surfaced by the DASCTF adapter for the console page. */
+	/** Display-only fields surfaced by the fixed platform API. */
 	readonly score?: string;
 	readonly difficulty?: string;
 }
@@ -81,6 +79,14 @@ export type PlatformExerciseStatus =
 	| "solved"
 	| "exhausted"
 	| "error";
+export type PlatformSolverStage = "focused" | "forest";
+export interface PlatformRunAttempt {
+	readonly runID: string;
+	readonly stage: PlatformSolverStage;
+	readonly startedAt: number;
+	readonly finishedAt?: number;
+	readonly end?: string;
+}
 export interface PlatformFlagReview {
 	readonly source: "pending" | "terminal";
 	readonly recordId: string;
@@ -106,16 +112,37 @@ export interface PlatformExerciseState {
 	readonly lastError?: string;
 	readonly remainingAttempts?: number;
 	readonly review?: PlatformFlagReview;
+	readonly solverStage: PlatformSolverStage;
+	readonly runHistory: readonly PlatformRunAttempt[];
+	readonly descriptionHash?: string;
+	readonly lastHintAt?: number;
 }
-export interface PlatformCampaignState {
-	readonly version: 1;
+export type PlatformCoordinatorEventType =
+	| "exercise-discovered"
+	| "notice"
+	| "hint"
+	| "run-started"
+	| "fallback"
+	| "solved"
+	| "error";
+export interface PlatformCoordinatorEvent {
+	readonly id: string;
+	readonly type: PlatformCoordinatorEventType;
+	readonly at: number;
+	readonly message: string;
+	readonly exerciseId?: number;
+	readonly runID?: string;
+}
+export interface PlatformCoordinatorState {
+	readonly version: 2;
 	readonly serverHost: string;
 	readonly running: boolean;
 	readonly startedAt?: number;
 	readonly lastSyncedAt?: number;
 	readonly notices: readonly PlatformNotice[];
 	readonly exercises: Readonly<Record<string, PlatformExerciseState>>;
-	readonly comparisonProblems?: readonly string[];
+	readonly events: readonly PlatformCoordinatorEvent[];
+	readonly matchInfo?: PlatformMatchInfo;
 }
 
 export interface PlatformApiClient {
@@ -127,9 +154,8 @@ export interface PlatformApiClient {
 		exerciseId: number,
 		candidate: string,
 	): Promise<{ accepted: boolean; message?: string; remainingAttempts?: number }>;
-	/** DASCTF-adapter extras (api_doc.md); generic skill adapters may omit them. */
-	matchInfo?(): Promise<PlatformMatchInfo>;
-	overview?(): Promise<PlatformOverview>;
-	noticeDetail?(id: number): Promise<PlatformNoticeDetail>;
-	recoverEnvironment?(exerciseId: number): Promise<void>;
+	matchInfo(): Promise<PlatformMatchInfo>;
+	overview(): Promise<PlatformOverview>;
+	noticeDetail(id: number): Promise<PlatformNoticeDetail>;
+	recoverEnvironment(exerciseId: number): Promise<void>;
 }

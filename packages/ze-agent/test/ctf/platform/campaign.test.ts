@@ -1,8 +1,14 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PlatformCampaign } from "../../../src/ctf/platform/campaign.ts";
+import { PlatformCoordinator } from "../../../src/ctf/platform/coordinator.ts";
+import type {
+	PlatformApiClient,
+	PlatformExerciseDetail,
+	PlatformExerciseSummary,
+	PlatformNotice,
+} from "../../../src/ctf/platform/types.ts";
 import type { WebControlPlane } from "../../../src/ctf/web/server.ts";
 import type { RunManager } from "../../../src/ctf/web/supervisor.ts";
 
@@ -11,38 +17,69 @@ let worktree: string;
 beforeEach(async () => {
 	worktree = await mkdtemp(join(tmpdir(), "ze-platform-"));
 });
+
 afterEach(async () => {
 	await rm(worktree, { recursive: true, force: true });
 });
 
-function response(data: unknown): Response {
-	return new Response(JSON.stringify({ code: "00000", message: "", data }), { status: 200 });
+function summary(id = 42): PlatformExerciseSummary {
+	return { id, name: `exercise-${id}`, categoryName: "Misc", category: "misc", isOpen: true, hasSolved: false };
 }
 
-describe("platform campaign", () => {
-	it("launches one single-tree run with the forced exact gateway model", async () => {
-		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-platform" }));
-		const manager = { launchPlatform, consoleView: () => ({ active: true }) } as unknown as RunManager;
-		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
-		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async (input) => {
-			const url = String(input);
-			if (url.endsWith("/ctf/exercise-list"))
-				return response([{ name: "Misc", corpus: [{ id: 42, name: "offline", isOpen: true, hasSolved: false }] }]);
-			if (url.endsWith("/match/notice/now-list")) return response([]);
-			if (url.includes("/ctf/exercise?"))
-				return response({
-					id: 42,
-					name: "offline",
-					description: "solve locally",
-					hasSolved: false,
-					attachment: null,
-					endpoints: [],
-					isNeedInit: false,
-					isNeedCheck: false,
-				});
-			throw new Error(`unexpected request ${url}`);
-		});
-		const campaign = new PlatformCampaign({
+function detail(id = 42, description = "solve locally"): PlatformExerciseDetail {
+	return {
+		id,
+		name: `exercise-${id}`,
+		description,
+		hasSolved: false,
+		attachments: [],
+		endpoints: [],
+		isNeedInit: false,
+		isNeedCheck: false,
+	};
+}
+
+function fakeClient(
+	options: {
+		summaries?: () => PlatformExerciseSummary[];
+		detail?: (exerciseId: number) => PlatformExerciseDetail;
+		notices?: () => PlatformNotice[];
+	} = {},
+): PlatformApiClient {
+	return {
+		listExercises: vi.fn(async () => options.summaries?.() ?? [summary()]),
+		exercise: vi.fn(async (exerciseId) => options.detail?.(exerciseId) ?? detail(exerciseId)),
+		buildEnvironment: vi.fn(async () => undefined),
+		notices: vi.fn(async () => options.notices?.() ?? []),
+		submitFlag: vi.fn(async () => ({ accepted: false })),
+		matchInfo: vi.fn(async () => ({ note: "authorized event", rule: "stay in scope" })),
+		overview: vi.fn(async () => ({ stagePoint: 0, stageRank: 0 })),
+		noticeDetail: vi.fn(async (id) => ({ id, title: `notice-${id}`, content: "detail", files: [] })),
+		recoverEnvironment: vi.fn(async () => undefined),
+	};
+}
+
+function coordinator(
+	client: PlatformApiClient,
+	managerOverrides: Partial<RunManager> = {},
+	controlPlaneOverrides: Partial<WebControlPlane> = {},
+): { coordinator: PlatformCoordinator; manager: RunManager } {
+	const manager = {
+		launchPlatform: vi.fn(async () => ({ ok: true, runID: "run-focused" })),
+		consoleView: vi.fn(() => ({ active: true })),
+		steerPlatform: vi.fn(async () => ({ ok: true })),
+		terminatePlatform: vi.fn(async () => ({ ok: true })),
+		pausePlatform: vi.fn(async () => ({ ok: true })),
+		resumePlatform: vi.fn(async () => ({ ok: true })),
+		...managerOverrides,
+	} as unknown as RunManager;
+	const controlPlane = {
+		getRun: () => undefined,
+		...controlPlaneOverrides,
+	} as unknown as WebControlPlane;
+	return {
+		manager,
+		coordinator: new PlatformCoordinator({
 			worktree,
 			settings: { serverHost: "https://ctf.example", accessKey: "platform-secret" },
 			model: {
@@ -54,12 +91,31 @@ describe("platform campaign", () => {
 			},
 			manager,
 			controlPlane,
-			fetch,
+			client,
+		}),
+	};
+}
+
+describe("platform coordinator", () => {
+	it("launches the first attempt as one focused GoT solver", async () => {
+		const { coordinator: subject, manager } = coordinator(fakeClient());
+
+		await expect(subject.sync()).resolves.toEqual({ ok: true });
+
+		expect(manager.launchPlatform).toHaveBeenCalledTimes(1);
+		const [payload, liveApi, models] = vi.mocked(manager.launchPlatform).mock.calls[0] ?? [];
+		const wizard = payload as {
+			readonly constraints: readonly string[];
+			readonly category: string;
+			readonly orchestrationMode: string;
+			readonly budgets: Readonly<Record<string, number>>;
+		};
+		expect(wizard).toMatchObject({
+			category: "misc",
+			orchestrationMode: "focused",
+			budgets: { maxTrees: 1 },
 		});
-		await expect(campaign.sync()).resolves.toEqual({ ok: true });
-		expect(launchPlatform).toHaveBeenCalledTimes(1);
-		const [wizard, liveApi, models] = launchPlatform.mock.calls[0] ?? [];
-		expect(wizard).toMatchObject({ category: "misc", budgets: { maxTrees: 1 } });
+		expect(wizard.constraints.join("\n")).toContain("rank several plausible directions");
 		expect(liveApi).toEqual({
 			baseUrl: "https://gateway.example/exact",
 			baseUrlMode: "exact",
@@ -67,251 +123,113 @@ describe("platform campaign", () => {
 			token: "model-secret",
 		});
 		expect(models).toEqual({ default: "k3-256k", main: "k3-256k", tree: "k3-256k", verify: "k3-256k" });
-		expect(JSON.stringify(campaign.view())).not.toContain("platform-secret");
-		expect(JSON.stringify(campaign.view())).not.toContain("model-secret");
+		expect(subject.view().exercises["42"]).toMatchObject({
+			status: "running",
+			solverStage: "focused",
+			runHistory: [{ runID: "run-focused", stage: "focused" }],
+		});
+		expect(JSON.stringify(subject.view())).not.toContain("platform-secret");
+		expect(JSON.stringify(subject.view())).not.toContain("model-secret");
 	});
 
-	it("resolves relative attachment URLs against the platform host", async () => {
-		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-attachment" }));
-		const manager = { launchPlatform, consoleView: () => ({ active: true }) } as unknown as RunManager;
-		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
-		const fetched: string[] = [];
-		const fetch = vi.fn<(input: string | URL | Request) => Promise<Response>>(async (input) => {
-			const url = String(input);
-			fetched.push(url);
-			if (url.endsWith("/ctf/exercise-list"))
-				return response([
-					{ name: "Crypto", corpus: [{ id: 46, name: "attachment", isOpen: true, hasSolved: false }] },
-				]);
-			if (url.endsWith("/match/notice/now-list")) return response([]);
-			if (url.includes("/ctf/exercise?"))
-				return response({
-					id: 46,
-					name: "attachment",
-					description: "solve",
-					hasSolved: false,
-					attachment: { name: "task.zip", url: "/files/task.zip" },
-					endpoints: [],
-					isNeedInit: false,
-					isNeedCheck: false,
-				});
-			if (url === "https://ctf.example/files/task.zip") return new Response(new Uint8Array([1, 2, 3]));
-			throw new Error(`unexpected request ${url}`);
-		});
-		const campaign = new PlatformCampaign({
-			worktree,
-			settings: { serverHost: "https://ctf.example", accessKey: "secret" },
-			model: {
-				model: "model",
-				baseUrl: "https://gateway.example",
-				baseUrlMode: "exact",
-				api: "anthropic",
-				token: "token",
-			},
-			manager,
-			controlPlane,
-			fetch,
-		});
-		await expect(campaign.sync()).resolves.toEqual({ ok: true });
-		expect(fetched).toContain("https://ctf.example/files/task.zip");
-		expect(launchPlatform).toHaveBeenCalledTimes(1);
-	});
-
-	it("automatically submits a terminal flag and trusts the platform result", async () => {
-		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({ ok: true, runID: "run-terminal" }));
-		const manager = {
-			launchPlatform,
-			consoleView: () => ({
-				active: false,
-				result: { end: "flag", flag: "DASCTF{terminal-answer}", finishedAt: 1 },
-			}),
-		} as unknown as RunManager;
-		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
-		let submittedBody: unknown;
-		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(
-			async (input, init) => {
-				const url = String(input);
-				if (url.endsWith("/ctf/exercise-list"))
-					return response([
-						{ name: "Misc", corpus: [{ id: 43, name: "terminal", isOpen: true, hasSolved: false }] },
-					]);
-				if (url.endsWith("/match/notice/now-list")) return response([]);
-				if (url.includes("/ctf/exercise?"))
-					return response({
-						id: 43,
-						name: "terminal",
-						description: "solve",
-						hasSolved: false,
-						attachment: null,
-						endpoints: [],
-						isNeedInit: false,
-						isNeedCheck: false,
-					});
-				if (url.endsWith("/answer-panel/answer")) {
-					submittedBody = JSON.parse(String(init?.body));
-					return response({ isCorrect: true });
-				}
-				throw new Error(`unexpected request ${url}`);
-			},
-		);
-		const campaign = new PlatformCampaign({
-			worktree,
-			settings: { serverHost: "https://ctf.example", accessKey: "secret" },
-			model: {
-				model: "k3-256k",
-				baseUrl: "https://gateway.example/exact",
-				baseUrlMode: "exact",
-				api: "anthropic",
-				token: "model-secret",
-			},
-			manager,
-			controlPlane,
-			fetch,
-		});
-		await campaign.sync();
-		expect(submittedBody).toEqual({ exerciseId: 43, flag: "terminal-answer" });
-		expect(campaign.view().exercises["43"]).toMatchObject({ status: "solved", submissions: [{ accepted: true }] });
-	});
-
-	it("pauses at the remaining-attempt threshold until manually confirmed", async () => {
-		await mkdir(join(worktree, ".ze-agent", "platform"), { recursive: true });
-		await mkdir(join(worktree, ".ctf", "run-review"), { recursive: true });
-		await writeFile(
-			join(worktree, ".ctf", "run-review", "forest.json"),
-			JSON.stringify({ flag: "DASCTF{review-answer}" }),
-		);
-		await writeFile(
-			join(worktree, ".ze-agent", "platform", "campaign.json"),
-			JSON.stringify({
-				version: 1,
-				serverHost: "https://ctf.example",
-				running: false,
-				notices: [],
-				exercises: {
-					"44": {
-						exerciseId: 44,
-						category: "misc",
-						categoryName: "Misc",
-						name: "review",
-						status: "running",
-						runID: "run-review",
-						submissions: [],
-						remainingAttempts: 3,
-					},
-				},
-			}),
-		);
-		const manager = { launchPlatform: vi.fn(), consoleView: () => ({ active: false }) } as unknown as RunManager;
-		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
-		let answerCalls = 0;
-		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async (input) => {
-			const url = String(input);
-			if (url.endsWith("/ctf/exercise-list"))
-				return response([{ name: "Misc", corpus: [{ id: 44, name: "review", isOpen: true, hasSolved: false }] }]);
-			if (url.endsWith("/match/notice/now-list")) return response([]);
-			if (url.endsWith("/answer-panel/answer")) {
-				answerCalls++;
-				return response({ isCorrect: true });
-			}
-			throw new Error(`unexpected request ${url}`);
-		});
-		const campaign = new PlatformCampaign({
-			worktree,
-			settings: { serverHost: "https://ctf.example", accessKey: "secret", manualReviewRemainingAttempts: 5 },
-			model: {
-				model: "k3-256k",
-				baseUrl: "https://gateway.example/exact",
-				baseUrlMode: "exact",
-				api: "anthropic",
-				token: "model-secret",
-			},
-			manager,
-			controlPlane,
-			fetch,
-		});
-		await campaign.load();
-		await campaign.sync();
-		expect(answerCalls).toBe(0);
-		expect(campaign.view().exercises["44"]?.status).toBe("awaiting-review");
-		await expect(campaign.submitReviewed(44)).resolves.toEqual({ ok: true });
-		expect(answerCalls).toBe(1);
-		expect(campaign.view().exercises["44"]?.status).toBe("solved");
-	});
-
-	it("pauses, resumes, terminates, and explicitly restarts one exercise", async () => {
-		let launchIndex = 0;
-		let recoverCalls = 0;
+	it("falls back to the full multi-agent forest when the focused run is unresolved", async () => {
+		let launch = 0;
+		let active = true;
 		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({
 			ok: true,
-			runID: `run-control-${++launchIndex}`,
+			runID: ++launch === 1 ? "run-focused" : "run-forest",
+		}));
+		const { coordinator: subject } = coordinator(fakeClient(), {
+			launchPlatform,
+			consoleView: () => ({ active, ...(active ? {} : { result: { end: "finished", finishedAt: 1 } }) }),
+		});
+
+		await subject.sync();
+		active = false;
+		await subject.sync();
+
+		expect(launchPlatform).toHaveBeenCalledTimes(2);
+		expect(launchPlatform.mock.calls[1]?.[0]).toMatchObject({ orchestrationMode: "forest", budgets: {} });
+		expect(subject.view().exercises["42"]).toMatchObject({
+			status: "running",
+			runID: "run-forest",
+			solverStage: "forest",
+			runHistory: [
+				{ runID: "run-focused", stage: "focused", end: "finished" },
+				{ runID: "run-forest", stage: "forest" },
+			],
+		});
+		expect(subject.view().events.some((event) => event.type === "fallback")).toBe(true);
+	});
+
+	it("polls announcements and challenge updates into every active run", async () => {
+		let revision = 0;
+		const client = fakeClient({
+			detail: (exerciseId) => detail(exerciseId, revision === 0 ? "initial statement" : "new hint in statement"),
+			notices: () =>
+				revision === 0 ? [] : [{ id: 9, title: "New notice", content: "check the alternate service" }],
+		});
+		const steerPlatform = vi.fn<RunManager["steerPlatform"]>(async () => ({ ok: true }));
+		const { coordinator: subject } = coordinator(client, { steerPlatform });
+
+		await subject.sync();
+		revision = 1;
+		await subject.sync();
+
+		expect(steerPlatform.mock.calls.some(([, message]) => message.includes("New platform announcement"))).toBe(true);
+		expect(steerPlatform.mock.calls.some(([, message]) => message.includes("new hint in statement"))).toBe(true);
+		expect(subject.view().events.map((event) => event.type)).toEqual(expect.arrayContaining(["notice", "hint"]));
+	});
+
+	it("submits terminal candidates and trusts the fixed platform API result", async () => {
+		let active = true;
+		const client = fakeClient();
+		vi.mocked(client.submitFlag).mockResolvedValue({ accepted: true });
+		const { coordinator: subject } = coordinator(client, {
+			consoleView: () => ({
+				active,
+				...(active ? {} : { result: { end: "flag", flag: "flag{terminal-answer}", finishedAt: 1 } }),
+			}),
+		});
+
+		await subject.sync();
+		active = false;
+		await subject.sync();
+
+		expect(client.submitFlag).toHaveBeenCalledWith(42, "flag{terminal-answer}");
+		expect(subject.view().exercises["42"]).toMatchObject({ status: "solved", submissions: [{ accepted: true }] });
+	});
+
+	it("routes operator lifecycle controls and restarts from the focused stage", async () => {
+		let launch = 0;
+		const launchPlatform = vi.fn<RunManager["launchPlatform"]>(async () => ({
+			ok: true,
+			runID: `run-${++launch}`,
 		}));
 		const pausePlatform = vi.fn(async () => ({ ok: true }));
 		const resumePlatform = vi.fn(async () => ({ ok: true }));
 		const terminatePlatform = vi.fn(async () => ({ ok: true }));
-		const manager = {
+		const client = fakeClient();
+		const { coordinator: subject } = coordinator(client, {
 			launchPlatform,
 			pausePlatform,
 			resumePlatform,
 			terminatePlatform,
-			consoleView: () => ({ active: true }),
-		} as unknown as RunManager;
-		const controlPlane = { getRun: () => undefined } as unknown as WebControlPlane;
-		const fetch = vi.fn<(input: string | URL | Request) => Promise<Response>>(async (input) => {
-			const url = String(input);
-			if (url.endsWith("/ctf/exercise-list"))
-				return response([{ name: "Misc", corpus: [{ id: 45, name: "control", isOpen: true, hasSolved: false }] }]);
-			if (url.endsWith("/match/notice/now-list")) return response([]);
-			if (url.endsWith("/ctf/recover-exercise-env")) {
-				recoverCalls += 1;
-				return response({});
-			}
-			if (url.includes("/ctf/exercise?"))
-				return response({
-					id: 45,
-					name: "control",
-					description: "solve",
-					hasSolved: false,
-					attachment: null,
-					endpoints: [],
-					isNeedInit: false,
-					isNeedCheck: false,
-				});
-			throw new Error(`unexpected request ${url}`);
 		});
-		const campaign = new PlatformCampaign({
-			worktree,
-			settings: { serverHost: "https://ctf.example", accessKey: "secret", maxConcurrentExercises: 4 },
-			model: {
-				model: "model",
-				baseUrl: "https://gateway.example/exact",
-				baseUrlMode: "exact",
-				api: "anthropic",
-				token: "model-secret",
-			},
-			manager,
-			controlPlane,
-			fetch,
+
+		await subject.sync();
+		await expect(subject.controlExercise(42, "pause")).resolves.toEqual({ ok: true });
+		expect(pausePlatform).toHaveBeenCalledWith("run-1");
+		await expect(subject.controlExercise(42, "resume")).resolves.toEqual({ ok: true });
+		expect(resumePlatform).toHaveBeenCalledWith("run-1");
+		await expect(subject.controlExercise(42, "restart")).resolves.toEqual({ ok: true });
+
+		expect(terminatePlatform).toHaveBeenCalledWith("run-1");
+		expect(client.recoverEnvironment).toHaveBeenCalledWith(42);
+		expect(subject.view().exercises["42"]).toMatchObject({
+			status: "running",
+			runID: "run-2",
+			solverStage: "focused",
 		});
-		await campaign.sync();
-		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-1" });
-		await expect(campaign.controlExercise(45, "pause")).resolves.toEqual({ ok: true });
-		expect(pausePlatform).toHaveBeenCalledWith("run-control-1");
-		expect(campaign.view().exercises["45"]?.status).toBe("paused");
-		await expect(campaign.controlExercise(45, "resume")).resolves.toEqual({ ok: true });
-		expect(resumePlatform).toHaveBeenCalledWith("run-control-1");
-		await expect(campaign.controlExercise(45, "close")).resolves.toEqual({ ok: true });
-		expect(terminatePlatform).toHaveBeenCalledWith("run-control-1");
-		// 关闭随解题 run 一并回收平台环境
-		expect(recoverCalls).toBe(1);
-		expect(campaign.view().exercises["45"]?.status).toBe("closed");
-		await campaign.sync();
-		expect(launchPlatform).toHaveBeenCalledTimes(1);
-		await expect(campaign.controlExercise(45, "start")).resolves.toEqual({ ok: true });
-		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-2" });
-		// restart = 终结当前 run + 回收环境 + sync 重建新 run
-		await expect(campaign.controlExercise(45, "restart")).resolves.toEqual({ ok: true });
-		expect(terminatePlatform).toHaveBeenCalledWith("run-control-2");
-		expect(recoverCalls).toBe(2);
-		expect(campaign.view().exercises["45"]).toMatchObject({ status: "running", runID: "run-control-3" });
 	});
 });

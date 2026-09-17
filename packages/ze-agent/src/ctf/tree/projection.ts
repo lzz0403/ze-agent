@@ -4,9 +4,10 @@
  * An agent's prompt context contains exactly: its full lineage chain
  * (uncapped), capped tree-wide observations and verified/supported claims,
  * the tree's dead idea records with death reasons, and — for refill turns —
- * the children's exhaustion reports. Isolation scope is the tree (§2.7):
- * the projection is computed from one tree only, so cross-tree content can
- * never appear.
+ * the children's exhaustion reports. Lineage and refill ownership stay
+ * tree-local. Evidence from other trees is projected through
+ * `globalRecords`, making the run one logical blackboard without allowing
+ * agents to mutate another tree's immutable records.
  */
 
 import { ideaPayloadOf } from "./merge.ts";
@@ -79,6 +80,17 @@ export function projectionFor(
 	deadIdeas.sort(byNewestFirst);
 	childExhaustions.sort((a, b) => a.ts - b.ts);
 	toolEvidence.sort(byNewestFirst);
+	const globalRecords = Object.values(forest?.trees ?? {})
+		.filter((candidate) => candidate.root !== tree.root)
+		.flatMap((candidate) => Object.values(candidate.records))
+		.filter((record) => {
+			if (record.kind === "observation" || record.kind === "flag" || record.kind === "note") return true;
+			if (record.kind !== "claim") return false;
+			const status = (record.payload as { status?: unknown }).status;
+			return status === "verified" || status === "supported";
+		})
+		.sort(byNewestFirst)
+		.slice(0, caps.globalRecords);
 
 	return {
 		lineage,
@@ -93,6 +105,7 @@ export function projectionFor(
 			.sort((a, b) => b.at - a.at)
 			.slice(0, caps.directions),
 		toolEvidence: toolEvidence.slice(0, caps.toolEvidence),
+		globalRecords,
 	};
 }
 

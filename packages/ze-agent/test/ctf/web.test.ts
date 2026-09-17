@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
-import type { PlatformCampaignApi } from "../../src/ctf/platform/campaign.ts";
+import type { PlatformCoordinatorApi } from "../../src/ctf/platform/coordinator.ts";
 import type { Budgets, Forest } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import { parseRunIDTimestamp } from "../../src/ctf/web/api.ts";
@@ -30,16 +30,23 @@ async function fixtureRun(): Promise<{ runID: string; forest: Forest; store: Bla
 	return { runID, forest: await store.loadForest(), store };
 }
 
-/** Full PlatformCampaignApi stub for the 混合赛题 console routes (web/api.ts). */
+/** Full coordinator stub for the fixed-platform console routes (web/api.ts). */
 function platformStub({
 	controlExercise,
 	attachmentPath,
 }: {
-	controlExercise?: PlatformCampaignApi["controlExercise"];
-	attachmentPath?: PlatformCampaignApi["attachmentPath"];
-}): PlatformCampaignApi {
+	controlExercise?: PlatformCoordinatorApi["controlExercise"];
+	attachmentPath?: PlatformCoordinatorApi["attachmentPath"];
+}): PlatformCoordinatorApi {
 	return {
-		view: () => ({ version: 1, serverHost: "https://ctf.example", running: true, notices: [], exercises: {} }),
+		view: () => ({
+			version: 2,
+			serverHost: "https://ctf.example",
+			running: true,
+			notices: [],
+			exercises: {},
+			events: [],
+		}),
 		start: async () => ({ ok: true }),
 		stop: async () => ({ ok: true }),
 		sync: async () => ({ ok: true }),
@@ -344,54 +351,6 @@ describe("F6 web control plane", () => {
 		signal.abort();
 	});
 
-	it("reports an unavailable platform skill generator", async () => {
-		controlPlane = await startWebControlPlane({ worktree, port: 0 });
-		const response = await fetch(`${controlPlane.url}/api/platform/skills/generate`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ filename: "api.md", document: "# API" }),
-		});
-		expect(response.status).toBe(409);
-	});
-
-	it("rejects an empty platform API document before model invocation", async () => {
-		const generate = vi.fn();
-		controlPlane = await startWebControlPlane({ worktree, port: 0, platformSkillGenerator: { generate } });
-		const response = await fetch(`${controlPlane.url}/api/platform/skills/generate`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ filename: "empty.md", document: "  " }),
-		});
-		expect(response.status).toBe(400);
-		expect(generate).not.toHaveBeenCalled();
-	});
-
-	it("returns a deterministically validated platform skill draft", async () => {
-		const generate = vi.fn(async (_document: string, _filename?: string) => ({
-			name: "platform-example",
-			description: "example",
-			content: "draft",
-			manifest: { schemaVersion: 1 },
-			unresolvedFields: ["submission.accepted"],
-		}));
-		controlPlane = await startWebControlPlane({
-			worktree,
-			port: 0,
-			platformSkillGenerator: { generate },
-		});
-		const response = await fetch(`${controlPlane.url}/api/platform/skills/generate`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ filename: "api.md", document: "# API" }),
-		});
-		expect(response.status).toBe(200);
-		expect(await response.json()).toMatchObject({
-			name: "platform-example",
-			unresolvedFields: ["submission.accepted"],
-		});
-		expect(generate).toHaveBeenCalledWith("# API", "api.md");
-	});
-
 	it("routes per-exercise platform lifecycle controls", async () => {
 		const controlExercise = vi.fn(async () => ({ ok: true }));
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
@@ -411,7 +370,7 @@ describe("F6 web control plane", () => {
 		]);
 	});
 
-	it("serves the 混合赛题 console reads (match-info / overview / notice + exercise detail)", async () => {
+	it("serves fixed-platform coordinator reads (match-info / overview / notice + exercise detail)", async () => {
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
 		controlPlane.registerPlatform(platformStub({}));
 		const matchInfo = await fetch(`${controlPlane.url}/api/platform/match-info`);

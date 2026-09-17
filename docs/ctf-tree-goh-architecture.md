@@ -3337,280 +3337,72 @@ The rule is: **do not replace a long conversation with another long prose
 summary**. Use short working context, cited private state, graph-selected facts,
 artifact references, and disposable epochs.
 
-## 23. DASCTF Platform Campaign Integration
+## 23. Fixed-API Central Platform Coordinator
 
-**Status:** implemented as the first concrete adapter. The current code follows
-`api_doc.md` and keeps competition credentials outside challenge-agent
-contexts. It is the compatibility baseline for the generic Platform Skill
-design in §24, not the intended long-term one-platform-only architecture.
+**Status:** implemented. Platform mode deliberately supports one fixed API
+contract. The removed generic adapters and platform-skill execution path are
+not compatibility layers.
 
-### 23.1 Trust and process boundary
+### 23.1 Trust boundary and monitoring loop
 
-A deterministic `PlatformCampaign` coordinator is the only component that owns
-the platform AccessKey and calls the competition API. It discovers challenges,
-prepares environments, downloads attachments, launches runs, watches candidate
-flags, submits answers, and reconciles solved state. Challenge main/tree/verify
-agents receive challenge data and local attachment paths, but never receive the
-AccessKey and never submit directly.
-
-Each open unsolved challenge becomes an independent run with `maxTrees: 1`.
-This expresses the platform's one-challenge/one-solving-tree model while
-retaining recursive decomposition inside that tree.
-
-### 23.2 API mapping
+`PlatformCoordinator` is the only component that owns the AccessKey. It polls
+challenge discovery, challenge details, match rules, announcements, and solved
+state; prepares environments; downloads attachments; starts and monitors runs;
+submits candidates; and recovers environments. Challenge agents receive only
+authorized challenge data and local attachment paths. New announcements and
+detail/hint changes are steered into every affected active run.
 
 The typed client prefixes requests with `/slab-match/api/v1/agent` and sends
-`X-Agent-AccessKey`:
+`X-Agent-AccessKey`. It implements exercise discovery/detail, environment
+build/recovery, current announcements and announcement detail, match info,
+score overview, and answer submission. Calls are serialized and HTTP 429
+retries honor `Retry-After` or exponential backoff. Transport failures are
+never recorded as wrong flags.
 
-| `api_doc.md` endpoint | Integration behavior |
-| --- | --- |
-| `GET /ctf/exercise-list` | Discovers categories/challenges, maps them to `web`, `pwn`, `re`, `crypto`, `misc`, or `pentest`, and synchronizes `hasSolved`. |
-| `GET /ctf/exercise?exerciseId=...` | Reads the statement, environment state, endpoints, accounts, port/proxy mappings, and attachments. |
-| `POST /ctf/build-exercise-env` | Starts an environment when required; detail polling waits for usable endpoints. |
-| `GET /match/notice/now-list` | Imports current notices into campaign state and challenge constraints. |
-| `POST /answer-panel/answer` | Submits normalized flag content and records the platform verdict. |
+### 23.2 Two-stage solver policy
 
-The documented match-info, score overview, notice-detail, and environment-
-recovery endpoints are not required by the current solve loop and are not yet
-wired into `PlatformClient`. They can be added inside the adapter without
-changing the orchestration architecture.
+Each open unsolved challenge starts in `focused` mode. Scout proposals are
+ranked and folded into one primary root prompt instead of creating competing
+root trees. The root attacks the highest-ranked direction first, reassesses
+after decisive evidence, and may create children only for bounded downstream
+tasks with a concrete deliverable.
 
-The live service exposed both the documented `attachment.files[]` shape and a
-single attachment object; the parser accepts both. Calls are serialized with a
-minimum interval, and HTTP 429 retries honor `Retry-After` or exponential
-backoff. Transport failures remain errors and are never treated as wrong flags.
+If that run ends without an accepted platform flag, the coordinator records
+the attempt and immediately launches `forest` mode with the ordinary full
+multi-agent Tree-GoT budgets. A failed forest run becomes exhausted; operator
+start/restart explicitly returns the challenge to the focused stage.
 
-### 23.3 Challenge launch and exact model gateway
+### 23.3 Unified blackboard
 
-The coordinator converts platform detail into normal run intake: description
-becomes the statement; endpoints, accounts, proxy mappings, expiry, notices,
-and downloaded files become constraints; and the mapped category selects its
-protocol and skills. Platform runs use the user-selected `platformModel.model`
-for main/tree/verify.
+Tree records retain immutable authorship, lineage, and refill ownership, while
+agent projections include a bounded run-wide view of observations, supported
+or verified claims, notes, and flag records from other trees. All agents can
+consume shared evidence and append new records through their own turn results.
+Cross-tree evidence must be independently reproduced before it is used as
+terminal proof.
 
-The platform model accepts `baseUrlMode: "base"` or `"exact"`. Exact mode treats
-the configured Gateway URL as the complete request URL; base mode lets the
-selected OpenAI-like or Anthropic-like adapter append its standard path. Model
-credentials stay in supervisor configuration and are passed only to transport.
+### 23.4 Submission, persistence, and controls
 
-### 23.4 Automatic flag submission
+Live pending candidates and terminal flags use one deduplicated submission
+path. `hasSolved` remains the platform source of truth. Known remaining
+attempts at or below `platform.manualReviewRemainingAttempts` enter
+`awaiting-review`; transport failure defers submission without consuming the
+candidate.
 
-The coordinator observes both live pending candidates and terminal verified
-flags from the run result or persisted `forest.json`. All candidates use one
-submission path, deduplicated by the SHA-256 hash of normalized flag content.
-Plaintext flags and credentials are not persisted in campaign state.
+State is stored in `.ze-agent/platform/coordinator.json` and contains challenge
+and run IDs, solver-stage history, candidate hashes, attempt counts, notices,
+and coordinator events. It excludes the AccessKey, model API key, and plaintext
+flags. The control plane exposes coordinator start/stop/sync, per-exercise
+start/pause/resume/close/restart, reviewed submission, match/score/notice/detail
+reads, and attachment caching. `platform.maxConcurrentExercises` limits active
+or paused challenge workflows.
 
-Platform `hasSolved`, not local run completion, is the source of truth. A local
-flag alone never marks a challenge solved; list/detail reconciliation can do so
-after an accepted submission or a restart.
+## 24. Removed Platform Adapter Surface
 
-Submission is automatic while the known remaining-attempt count is greater
-than `platform.manualReviewRemainingAttempts` (default 5). At or below the
-threshold, the candidate enters `awaiting-review` and the operator confirms it
-through the platform page or `POST /api/platform/exercises/:id/submit`. A value
-of `0` postpones review until the final known attempt. Platform rejection text
-is parsed for an updated remaining count; network failures do not consume the
-candidate as a rejection.
-
-### 23.5 Persistence and control plane
-
-Campaign state stores challenge IDs, categories, run IDs, statuses, candidate
-hashes, attempt counts, notices, and submission outcomes. It excludes the
-platform AccessKey, model API key, and plaintext flags. The supervisor exposes
-`GET /api/platform`, start/stop/sync actions, and reviewed submission; the Mixed
-Challenges page is a view/controller over those routes.
-
-### 23.6 Per-exercise lifecycle and concurrency
-
-The mixed campaign exposes `start`, `pause`, `resume`, and `close` per exercise.
-Pause is an engine scheduling gate: an already in-flight turn may settle, but
-the pump and main patrol start no further work until resume. The same run ID,
-forest, sessions, queue, and blackboards remain attached. Close aborts the run,
-persists the exercise as `closed`, and prevents polling from relaunching it;
-start explicitly clears that terminal control state and creates a fresh run.
-
-`platform.maxConcurrentExercises` is a validated integer from 1 to 32 (default
-2). In platform mode it supplies the supervisor run cap, so paused runs still
-consume a slot while closed and completed runs do not.
-
-## 24. Portable Platform Skill Standard
-
-**Status:** initial runtime implemented. Skill import, manifest parsing, generic
-client execution, DASCTF compatibility mode, shadow comparison, configurable
-platform models, and required-skill prompt injection are present. Strict tool-
-hook enforcement of the first `load_skill` call remains a follow-up. A competition platform
-must be installable as one uploaded `SKILL.md` instead of requiring platform-
-specific TypeScript changes. The file has two consumers with separate trust
-levels:
-
-- the **Agent** loads the Markdown instructions through `load_skill` to learn
-  platform semantics, workflow, flag rules, and operator constraints; and
-- the **Platform Coordinator** parses one restricted machine manifest embedded
-  in the file and performs authenticated HTTP deterministically.
-
-The Markdown never receives credential values and cannot execute JavaScript,
-shell, templates with arbitrary evaluation, or unrestricted HTTP requests.
-
-### 24.1 Single-file contract
-
-The file uses normal ze-agent Skill frontmatter. `description` is the automatic
-trigger surface and must state that the skill applies when a user configures or
-runs the named platform:
-
-```markdown
----
-name: platform-example
-description: Operate Example CTF through its Agent API. Use when the configured
-  platform skill is platform-example or the target host matches Example CTF.
----
-```
-
-The body must contain these human-readable sections:
-
-1. **Platform identity:** names, supported API version, and host-match hints.
-2. **Competition workflow:** discover, inspect, initialize, poll, solve, submit,
-   reconcile, and optionally recover.
-3. **Challenge interpretation:** category mapping, endpoint/account semantics,
-   attachment handling, notices, and flag format.
-4. **Submission policy:** normalization, accepted/rejected meaning, remaining-
-   attempt extraction, and when manual review is required.
-5. **Safety constraints:** authorization boundary, credential non-disclosure,
-   rate limits, allowed attachment hosts, and destructive-operation rules.
-6. **Machine manifest:** exactly one fenced `ze-agent-platform` JSON object.
-
-### 24.2 Machine manifest
-
-The minimum v1 manifest shape is:
-
-```ze-agent-platform
-{
-  "schemaVersion": 1,
-  "platformId": "example-ctf",
-  "displayName": "Example CTF",
-  "auth": { "placement": "header", "name": "X-Agent-AccessKey" },
-  "transport": {
-    "apiPrefix": "/api/v1/agent",
-    "minimumIntervalMs": 1500,
-    "maxRetries": 5
-  },
-  "operations": {
-    "listExercises": { "method": "GET", "path": "/ctf/exercise-list" },
-    "getExercise": {
-      "method": "GET",
-      "path": "/ctf/exercise",
-      "query": { "exerciseId": "${exerciseId}" }
-    },
-    "startEnvironment": {
-      "method": "POST",
-      "path": "/ctf/build-exercise-env",
-      "body": { "exerciseId": "${exerciseId}" }
-    },
-    "listNotices": { "method": "GET", "path": "/match/notice/now-list" },
-    "submitFlag": {
-      "method": "POST",
-      "path": "/answer-panel/answer",
-      "body": { "exerciseId": "${exerciseId}", "flag": "${flag}" }
-    }
-  },
-  "mapping": {
-    "exerciseList": { "mode": "grouped", "groups": "$", "items": "corpus" },
-    "fields": {
-      "groupName": "name",
-      "exerciseId": "id",
-      "exerciseName": "name",
-      "isOpen": "isOpen",
-      "hasSolved": "hasSolved"
-    },
-    "detail": {
-      "description": "description",
-      "attachments": "attachment",
-      "endpoints": "endpoints",
-      "isNeedInit": "isNeedInit",
-      "isNeedCheck": "isNeedCheck"
-    },
-    "submission": { "accepted": "isCorrect", "message": "message" }
-  },
-  "flag": {
-    "acceptedPatterns": ["^(?:flag|EXAMPLE)\\{[^{}]+\\}$"],
-    "submitInnerValue": true,
-    "manualReviewRemainingAttemptsDefault": 5
-  }
-}
-```
-
-Path selectors use a deliberately small property/index grammar, not JSONPath
-scripts. Operation methods are limited to `GET` and `POST`; paths must be
-relative; substitution variables come from a fixed allowlist such as
-`exerciseId` and `flag`; authentication comes only from supervisor settings.
-The parser rejects duplicate manifests, unknown top-level keys, absolute
-operation URLs, unsupported methods, executable expressions, and secret-like
-values in the file.
-
-### 24.3 Installation and selection
-
-The dedicated **Mixed Platform** page owns the **Import Platform Skill** input. Import performs
-the following deterministic steps:
-
-1. read one Markdown file with a bounded size;
-2. validate Skill frontmatter and the embedded manifest;
-3. reject names that escape `~/.ze-agent/skills/`;
-4. write it atomically to `~/.ze-agent/skills/<name>/SKILL.md` with a `.bak`;
-5. rediscover the Skill index; and
-6. make its name selectable as `platform.skill`.
-
-`serverHost`, AccessKey, model Gateway URL, and model API key remain settings,
-never Skill contents. One Skill can therefore be reused with development,
-qualification, and final-event hosts without editing the Markdown.
-
-Selection is explicit first and heuristic second. `platform.skill` wins. When
-it is absent, the supervisor may match the configured host against exactly one
-installed manifest. Zero matches is a configuration error; multiple matches
-require operator selection. The model is never allowed to choose which Skill
-receives a credential.
-
-The same page can upload bounded Markdown, text, or JSON API documentation and
-ask the separately configured platform model to produce a draft. The API
-document is delimited as untrusted data; platform/model credentials are never
-included. Generation terminates through one structured tool result, renders an
-editable `SKILL.md`, and immediately runs the same deterministic parser used by
-installation. Reported unresolved fields disable installation until the
-operator explicitly confirms that they were reviewed.
-
-The parser accepts only the v1 top-level keys shown above, exact operation and
-transport key sets, safe relative paths, string-valued query/body maps, the
-`${exerciseId}` and `${flag}` variable allowlist, bounded integer retry/rate
-settings, safe dotted mapping selectors, compilable flag regexes, and no
-secret-like values. This keeps generated Markdown advisory while the executable
-HTTP contract remains a narrow, deterministic data structure.
-
-### 24.4 Automatic Agent invocation
-
-After the coordinator selects a Platform Skill, every platform-launched run
-records its name in the constraints as a required Skill. Main Scout and tree
-prompts explicitly require `load_skill(<platform-skill>)` before reconnaissance
-or execution. Strict runtime rejection of other first actions is the remaining
-hardening step. Children can load the full Skill when their step needs
-platform-specific semantics.
-
-This is intentional invocation rather than keyword luck: configuration selects
-the Skill and the prompt names the exact required call. Once hard enforcement
-lands, runtime policy will also verify it was loaded. The
-Agent uses the prose instructions to interpret the platform, while discovery,
-environment lifecycle, attachment retrieval, and flag submission stay in the
-deterministic coordinator using the manifest.
-
-### 24.5 Migration from the current adapter
-
-The existing DASCTF client becomes the reference conformance fixture:
-
-1. express its endpoint and mapping behavior in a credential-free
-   `platform-dasctf/SKILL.md`;
-2. run the generic client and current typed client against the same mocked
-   `api_doc.md` responses;
-3. require identical normalized exercises, environment decisions, notices,
-   attachment metadata, flag payloads, and attempt counts;
-4. switch `PlatformCampaign` to the generic client; and
-5. delete the DASCTF-only mapping code only after the conformance suite passes.
-
-This preserves the already-debugged behavior while making future platform
-support a validated Skill upload rather than a code fork.
+The former portable manifest, generic HTTP client, shadow comparison mode,
+API-document generator, bundled platform instructions, and adapter selection
+settings were deleted. Platform configuration now contains only the
+fixed API connection, coordinator policy, and platform model transport. Adding
+another platform is future source-level work with an explicit typed client and
+test suite; untrusted Markdown is never an executable authenticated API
+contract.

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentRunner } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
-import { Engine, type EngineEvent } from "../../src/ctf/engine.ts";
+import { Engine, type EngineEvent, focusedSeedFromProposals } from "../../src/ctf/engine.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
@@ -32,6 +32,19 @@ const SCOPE: ConfirmedScope = {
 	constraints: [],
 };
 const SEED = { title: "Probe the login parameter surface", prompt: "enumerate the login endpoint" };
+
+describe("focused GoT seed", () => {
+	it("folds ranked scout directions into one primary solver prompt", () => {
+		const seed = focusedSeedFromProposals([
+			{ title: "fallback", prompt: "try B", rationale: "less likely", expectedObservation: "B", priority: 2 },
+			{ title: "primary", prompt: "try A", rationale: "strong signal", expectedObservation: "A", priority: 9 },
+		]);
+		expect(seed?.title).toContain("primary");
+		expect(seed?.prompt).toContain("1. primary");
+		expect(seed?.prompt).toContain("2. fallback");
+		expect(seed?.prompt).toContain("bounded downstream tasks");
+	});
+});
 
 let worktree: string;
 

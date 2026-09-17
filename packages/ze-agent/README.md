@@ -20,15 +20,13 @@ Leave Target empty for a local/offline challenge; network access is then denied.
 
 ## Web control plane
 
-The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Mixed platform mode moves the Platform Skill, platform API, platform-model gateway, and Campaign controls into **混合赛题**; only settings relevant to the selected mode are shown.
+The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Platform mode exposes the fixed platform API connection, platform-model gateway, and central coordinator controls under **平台调度**.
 
-In mixed platform mode, one deterministic coordinator owns the platform AccessKey, discovers challenges and notices, starts environments, downloads attachments, and submits evidence-gated candidates. Every challenge is an isolated run with `maxTrees: 1`; challenge agents never receive the AccessKey or call platform APIs. Stopping a Campaign immediately exposes a primary **启动 Campaign** action.
+In platform mode, one deterministic coordinator owns the AccessKey, polls new challenges, notices, match rules, and challenge-detail changes, starts environments, downloads attachments, and submits evidence-gated candidates. A challenge begins with one focused GoT solver: it ranks several plausible directions, attacks the strongest one first, and may create children only for bounded downstream work. If that run ends unresolved, the coordinator automatically launches the original full multi-agent forest. Challenge agents never receive the AccessKey or call platform APIs.
 
 Each exercise has independent lifecycle controls. **Pause** lets in-flight work settle, freezes new scheduling, and resumes the same run. **Terminate** aborts that run permanently and marks the exercise closed; only an explicit restart creates a new run. `platform.maxConcurrentExercises` (1–32, default 2) controls how many exercise runs may remain active or paused at once.
 
-Platform model traffic uses the user-selected model and `baseUrlMode` (`base` or `exact`). Campaign state stores challenge/run IDs and candidate hashes, not platform/model secrets or plaintext flags.
-
-Platform Skills can be imported as existing `SKILL.md` files or generated as editable drafts from uploaded API documentation. Generation uses the separately configured platform model without sending platform or model credentials in the prompt. The draft must pass the restricted manifest parser; unresolved fields require explicit operator confirmation before installation.
+Platform model traffic uses the user-selected model and `baseUrlMode` (`base` or `exact`). Coordinator state stores challenge/run IDs, solver-stage history, candidate hashes, and monitoring events, not platform/model secrets or plaintext flags. The removed adapter/Platform-Skill configuration is intentionally unsupported; this version targets the fixed `/slab-match/api/v1/agent` API.
 
 The embedded control plane is opt-in (`--web`, or implicitly via
 `--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
@@ -110,16 +108,13 @@ terminal `writeup.md` below `.ctf/<runID>/`.
 
 ## Pentest collaboration model
 
-Pentest runs keep the recursive execution trees isolated: agents do not receive
-another tree's observations, claims, plans, or free-form reasoning. Cross-tree
-collaboration happens only through evidence-backed structured facts (`asset`,
-`service`, `finding`, `access`, `route`, `credential`, `session`). Unknown
-payload fields are rejected, so notes, plans, and reasoning cannot be smuggled
-through facts. Content-identical facts remain deduplicated while retaining each
-tree's independent evidence source. The orchestrator injects the bounded global
-fact registry into later turns and projects it as an asset attack graph. The web
-Graph page therefore shows two separate models: the asset graph for shared
-campaign knowledge and the forest graph for agent execution lineage.
+All execution trees contribute to a unified run blackboard. Each agent receives
+a bounded projection of evidence, supported conclusions, notes, and flag records
+from the other trees, while lineage, refill ownership, and immutable record
+authorship remain tree-local. Pentest structured facts (`asset`, `service`,
+`finding`, `access`, `route`, `credential`, `session`) still build the global
+asset attack graph with evidence-source tracking. The web Graph page therefore
+shows both shared campaign knowledge and the forest's execution lineage.
 
 ## Pentest Container Boundary
 

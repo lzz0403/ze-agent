@@ -4,7 +4,7 @@
  * Multi-session, tool-enabled conversations over AgentHarness (bash / read /
  * write / edit in the session's workspace), persisted as JSONL sessions under
  * <worktree>/.ze-agent/chat-sessions/ (the same .ze-agent/ directory convention
- * as platform/campaign.ts). Each session is bound at creation to a workspace
+ * as the platform coordinator). Each session is bound at creation to a workspace
  * directory (the JSONL store groups by cwd); the harness's tools run with that
  * directory as cwd. The picker dialog is fed by browse(). The harness is the
  * volatile wrapper; the session file is the durable body — restarts lose only
