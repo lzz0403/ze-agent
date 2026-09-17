@@ -86,10 +86,10 @@ npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运�
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `model` | string | 所有角色的默认模型 id(如 `"k3"`)。 |
-| `mainModel` / `treeModel` / `verifyModel` | string | 按角色的模型覆盖,`provider/model` 形式(目前仅支持 `kimi/<id>`)。 |
+| `mainModel` / `treeModel` / `verifyModel` | string | 按角色的模型覆盖。通用端点可用裸模型 id 或 `kimi/<id>`；OpenCode Go 可用裸 id 或 `opencode-go/<id>`。 |
 | `baseUrl` | string | 端点 URL,如 `https://api.kimi.com/coding`。 |
 | `baseUrlMode` | string | `"base"`（默认）由所选协议追加标准请求路径；`"exact"` 把 `baseUrl` 当作完整请求 URL，不追加任何后缀。适用于已经给出完整请求地址的模型网关。 |
-| `api` | string | 端点的线协议:`"anthropic"`(默认;anthropic messages 兼容,如 Kimi coding 端点)或 `"openai"`(OpenAI chat/completions 兼容,如 DeepSeek/OpenRouter/vLLM/OneAPI)。协议由该字段决定,不从模型名推断。 |
+| `api` | string | 端点适配器：`"anthropic"`（默认）、`"openai"`（chat/completions 兼容）或 `"opencode-go"`。OpenCode Go 模式按内置模型目录自动选择 messages、chat/completions 或 responses，无需填写 `baseUrl`，并自动发送每个 Agent 会话稳定的 `x-opencode-session`。 |
 | `token` | string | 直接 token。建议用 `credentials`,别把明文 token 提交进仓库。 |
 | `credentials` | string | 凭证 JSON 文件路径(含 `access_token`;每次请求都重读,轮换自动生效)。 |
 | `budgets` | object | §9 十个预算键的任意子集(下表)。 |
@@ -110,7 +110,8 @@ CLI --model  >  ze-agentdev.json  >  ZE_* 环境变量  >  内置默认
 | `ZE_KIMI_CREDENTIALS` | 凭证文件路径(`credentials` 的回退)。 |
 | `ZE_BASE_URL` | 端点 URL(`baseUrl` 的回退)。 |
 | `ZE_BASE_URL_MODE` | URL 模式 `base`/`exact`；`exact` 时不追加协议请求路径。 |
-| `ZE_API` | 线协议 `openai`/`anthropic`(`api` 的回退;无法识别的值按 `anthropic` 处理)。 |
+| `ZE_API` | 端点适配器 `openai`/`anthropic`/`opencode-go`（`api` 的回退；无法识别的值按 `anthropic` 处理）。 |
+| `OPENCODE_API_KEY` | OpenCode Go API Key（选择 `opencode-go` 且配置未写 `token` 时使用）。 |
 | `ZE_MODEL` | 默认模型 id(`model` 的回退)。 |
 | `SPIKE_*` | 上述四个的旧别名,仍然生效。 |
 
@@ -344,7 +345,7 @@ ze-agent --serve
 
 **平台调度模式**：在设置页填写 `platform`（Benchmark Base URL、Benchmark Token、轮询间隔、并发题目数），重启 supervisor 后即可启动中心协调器。它通过 TSec Benchmark 固定 API 获取题目，监控题面、Flag 进度和容器状态，并统一启动/关闭容器和提交 Flag。每题先启动一个 `maxTrees: 1` 的聚焦 GoT run：主解题 Agent 先列出并排序多种方向，从最可能方向开始，只为边界明确的下游任务创建子 Agent。聚焦阶段未收齐全部 Flag 时，协调器自动切换到原有完整多 Agent 森林。题目 Agent 不持有 `BENCHMARK_TOKEN`，也不直接调用平台 API。平台 Hint 会扣分，因此不会自动轮询，只有操作员明确确认后才会获取并注入当前 run。
 
-平台专用模型网关是可选项。设置页不勾选“使用独立模型网关”时，不写入 `platformModel`，平台 run 直接继承默认模型配置；勾选后，平台 run 的 main/tree/verify 全部使用 `platformModel.model`，并通过其中的 `baseUrl`、`api`、凭证和 `baseUrlMode`（`base` 或 `exact`）访问。持久化状态只记录题目 ID、run ID、Flag 进度、候选哈希和提交结果，不保存 Benchmark Token、模型 API Key 或 Flag 明文。
+平台专用模型网关是可选项。设置页不勾选“使用独立模型网关”时，不写入 `platformModel`，平台 run 直接继承默认模型配置；勾选后，平台 run 的 main/tree/verify 全部使用 `platformModel.model`。通用适配器通过其中的 `baseUrl`、`api`、凭证和 `baseUrlMode`（`base` 或 `exact`）访问；选择 `opencode-go` 时端点由模型目录管理，只需模型与凭证。持久化状态只记录题目 ID、run ID、Flag 进度、候选哈希和提交结果，不保存 Benchmark Token、模型 API Key 或 Flag 明文。
 
 最小配置如下；`BENCHMARK_BASE_URL`、`BENCHMARK_TOKEN` 和 VPN 信息由 TSecBench 创建跑分任务后下发：
 

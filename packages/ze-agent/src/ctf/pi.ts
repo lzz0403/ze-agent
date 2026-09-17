@@ -121,6 +121,7 @@ export type {
 	Models,
 	MutableModels,
 	Provider,
+	ProviderHeaders,
 	ProviderStreams,
 	SimpleStreamOptions,
 	TextContent,
@@ -143,6 +144,11 @@ export { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messag
 // Wire protocol for OpenAI chat/completions-compatible endpoints (same lazy
 // pattern; DeepSeek/OpenRouter/vLLM/OneAPI-style third-party endpoints).
 export { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+// OpenCode Go is a mixed-protocol provider. Its generated catalog selects the
+// correct wire API per model, while ze-agent adds the Go-specific session
+// identity headers in run.ts.
+export { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+export { OPENCODE_GO_MODELS } from "@earendil-works/pi-ai/providers/opencode-go.models";
 
 // ---------------------------------------------------------------------------
 // TypeBox (output contract schemas, §14.12)

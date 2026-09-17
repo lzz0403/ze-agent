@@ -106,14 +106,34 @@ issued with the benchmark task):
 This form inherits the default model above. Add `platformModel` only when the
 coordinator's solver runs must use a separate gateway.
 
+OpenCode Go has a dedicated adapter. Select **OpenCode Go** in Settings (or set
+`"api": "opencode-go"`), provide an OpenCode API key, and use a model from the
+bundled OpenCode Go catalog, for example:
+
+```json
+{
+  "model": "deepseek-v4.1-flash",
+  "api": "opencode-go",
+  "token": "<OPENCODE_API_KEY>"
+}
+```
+
+Do not set `baseUrl` for the normal OpenCode Go service: the adapter chooses
+the model's messages, chat/completions, or responses endpoint automatically.
+It also sends ze-agent's own User-Agent and a stable `x-opencode-session` for
+each agent conversation. The same adapter is available inside the optional
+`platformModel` object.
+
 CLI `--budget key=value` overrides the file. Model/API precedence is CLI
 `--model` > config > `ZE_*` env > built-in defaults: `model` is the default
 for all roles while the three role settings override it per role; `baseUrl`
 picks the endpoint; `token` (direct) or `credentials` (a JSON file with an
 `access_token`) authenticates — prefer `credentials` over committing a raw
-token into a config file. The current live wiring is Kimi-compatible only;
-adapter supports the Kimi-compatible endpoint only; configure credentials with
-`ZE_KIMI_TOKEN` or `ZE_KIMI_CREDENTIALS` and optionally `ZE_BASE_URL`.
+token into a config file. Generic `anthropic` and `openai` adapters accept
+custom gateways; `opencode-go` uses the bundled OpenCode Go model catalog and
+its required session identity protocol. Credentials may also come from
+`ZE_KIMI_TOKEN` or `ZE_KIMI_CREDENTIALS`, with `ZE_BASE_URL` as an optional
+generic-endpoint override.
 
 For gateways whose URL is already the complete request endpoint, set
 `baseUrlMode` to `"exact"` (or `ZE_BASE_URL_MODE=exact`). The selected `api`

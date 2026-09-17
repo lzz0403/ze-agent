@@ -96,10 +96,10 @@ removed `platform.adapter` / `platform.skill` keys.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `model` | string | Default model id for all roles (e.g. `"k3"`). |
-| `mainModel` / `treeModel` / `verifyModel` | string | Per-role model overrides, `provider/model` form (currently `kimi/<id>` only). |
+| `mainModel` / `treeModel` / `verifyModel` | string | Per-role model overrides. Generic endpoints accept a bare id or `kimi/<id>`; OpenCode Go accepts a bare id or `opencode-go/<id>`. |
 | `baseUrl` | string | Endpoint URL, e.g. `https://api.kimi.com/coding`. |
 | `baseUrlMode` | string | `"base"` (default) lets the selected protocol append its standard request path; `"exact"` treats `baseUrl` as the complete request URL and appends nothing. |
-| `api` | string | Wire protocol of the endpoint: `"anthropic"` (default; Anthropic-messages-compatible, e.g. the Kimi coding endpoint) or `"openai"` (OpenAI chat/completions-compatible, e.g. DeepSeek/OpenRouter/vLLM/OneAPI). The protocol comes from this field, never from the model name. |
+| `api` | string | Endpoint adapter: `"anthropic"` (default), `"openai"` (chat/completions compatible), or `"opencode-go"`. OpenCode Go selects messages, chat/completions, or responses from the bundled model catalog, needs no `baseUrl`, and sends a stable per-Agent `x-opencode-session`. |
 | `token` | string | Direct access token. Prefer `credentials` over committing a raw token. |
 | `credentials` | string | Path to a JSON file with an `access_token` (checked on every request, so rotation is picked up). |
 | `budgets` | object | Any subset of the ten §9 budgets (table below). |
@@ -121,7 +121,8 @@ CLI --model  >  ze-agentdev.json  >  ZE_* environment  >  built-in defaults
 | `ZE_KIMI_CREDENTIALS` | Credentials file path (fallback for `credentials`). |
 | `ZE_BASE_URL` | Endpoint URL (fallback for `baseUrl`). |
 | `ZE_BASE_URL_MODE` | URL mode `base`/`exact`; `exact` disables protocol path suffixes. |
-| `ZE_API` | Wire protocol `openai`/`anthropic` (fallback for `api`; an unrecognized value falls back to `anthropic`). |
+| `ZE_API` | Endpoint adapter `openai`/`anthropic`/`opencode-go` (fallback for `api`; an unrecognized value falls back to `anthropic`). |
+| `OPENCODE_API_KEY` | OpenCode Go API key, used when `opencode-go` is selected and config has no `token`. |
 | `ZE_MODEL` | Default model id (fallback for `model`). |
 | `SPIKE_*` | Legacy aliases of the four above, still honored. |
 
@@ -423,7 +424,7 @@ Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode:
 
 Set `platform.maxConcurrentExercises` from 1 to 3 to choose how many exercise runs may be active or paused simultaneously; the default is 3, matching the benchmark's active-container limit. Per-exercise **Pause** stops new engine scheduling after current in-flight turns settle and **Resume** continues the same run. **Terminate** aborts the run permanently and closes the container. **Restart** returns it to the focused stage and creates a new run ID.
 
-The dedicated platform gateway is optional. If **Use dedicated model gateway** is unchecked, no `platformModel` is written and platform solver runs inherit the ordinary default model configuration. If checked, platform mode uses `platformModel.model` for main/tree/verify and routes those runs through its `baseUrl`, `api`, credentials, and `baseUrlMode` (`"base"` or `"exact"`). Persisted coordinator state contains challenge IDs, run IDs, stage history, flag progress, candidate hashes, and monitoring events, but no benchmark token, model API key, or plaintext flag.
+The dedicated platform gateway is optional. If **Use dedicated model gateway** is unchecked, no `platformModel` is written and platform solver runs inherit the ordinary default model configuration. If checked, platform mode uses `platformModel.model` for main/tree/verify. Generic adapters route through its `baseUrl`, `api`, credentials, and `baseUrlMode` (`"base"` or `"exact"`); `opencode-go` uses catalog-managed endpoints and only needs the model and credentials. Persisted coordinator state contains challenge IDs, run IDs, stage history, flag progress, candidate hashes, and monitoring events, but no benchmark token, model API key, or plaintext flag.
 
 | Page | What it does |
 | --- | --- |

@@ -354,9 +354,11 @@ export class PlatformCoordinator implements PlatformCoordinatorApi {
 				: await this.options.manager.launchPlatform(
 						payload,
 						{
-							baseUrl: this.options.model.baseUrl,
-							baseUrlMode: this.options.model.baseUrlMode,
 							api: this.options.model.api,
+							...(this.options.model.baseUrl !== undefined ? { baseUrl: this.options.model.baseUrl } : {}),
+							...(this.options.model.baseUrlMode !== undefined
+								? { baseUrlMode: this.options.model.baseUrlMode }
+								: {}),
 							...(this.options.model.token !== undefined ? { token: this.options.model.token } : {}),
 							...(this.options.model.credentials !== undefined
 								? { credentials: this.options.model.credentials }

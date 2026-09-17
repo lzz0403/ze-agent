@@ -148,6 +148,28 @@ describe("validation", () => {
 		expect(parsed.platformModel).toBeUndefined();
 	});
 
+	it("accepts the dedicated OpenCode Go adapter without a manually configured endpoint", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({
+				model: "deepseek-v4.1-flash",
+				api: "opencode-go",
+				token: "go-secret",
+				platformModel: {
+					model: "gpt-5.6-luna",
+					api: "opencode-go",
+					token: "platform-go-secret",
+				},
+			}),
+			"test",
+		);
+		expect(parsed.api).toBe("opencode-go");
+		expect(parsed.platformModel).toEqual({
+			model: "gpt-5.6-luna",
+			api: "opencode-go",
+			token: "platform-go-secret",
+		});
+	});
+
 	it("accepts and validates the coordinator concurrency limit", () => {
 		const parsed = parseZeAgentConfig(
 			JSON.stringify({
@@ -273,6 +295,7 @@ describe("validation", () => {
 		expect(config.token).toBe("tok-abc");
 		expect(config.credentials).toBe("C:/creds/kimi.json");
 		expect(parseZeAgentConfig(JSON.stringify({ api: "anthropic" }), "t").api).toBe("anthropic");
+		expect(parseZeAgentConfig(JSON.stringify({ api: "opencode-go" }), "t").api).toBe("opencode-go");
 		expect(() => parseZeAgentConfig(JSON.stringify({ model: "" }), "t")).toThrow(ConfigError);
 		expect(() => parseZeAgentConfig(JSON.stringify({ baseUrl: "ftp://x" }), "t")).toThrow(ConfigError);
 		expect(() => parseZeAgentConfig(JSON.stringify({ api: "gemini" }), "t")).toThrow(ConfigError);

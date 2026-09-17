@@ -10,6 +10,7 @@ import {
 	createLiveModelsFromEnv,
 	exactEndpointFetch,
 	InteractiveConsole,
+	openCodeGoHeaders,
 	parseFlagCommand,
 	parseKillCommand,
 	parseReviveCommand,
@@ -434,5 +435,52 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 		vi.stubEnv("ZE_KIMI_TOKEN", "tok");
 		vi.stubEnv("ZE_API", "gemini");
 		expect(createLiveModelsFromEnv({})?.mainModel.api).toBe("anthropic-messages");
+	});
+
+	it("opencode-go uses its model catalog to select each model's wire API", () => {
+		const deepseek = createLiveModelsFromEnv(
+			{ default: "deepseek-v4.1-flash" },
+			{
+				token: "go-token",
+				api: "opencode-go",
+				// Dedicated mode deliberately ignores stale generic-gateway fields.
+				baseUrl: "https://old-gateway.example/v1/chat/completions",
+				baseUrlMode: "exact",
+			},
+		);
+		expect(deepseek?.mainModel).toMatchObject({
+			id: "deepseek-v4.1-flash",
+			provider: "opencode-go",
+			api: "openai-completions",
+			baseUrl: "https://opencode.ai/zen/go/v1",
+		});
+
+		const luna = createLiveModelsFromEnv(
+			{ default: "opencode-go/gpt-5.6-luna" },
+			{ token: "go-token", api: "opencode-go" },
+		);
+		expect(luna?.mainModel.api).toBe("openai-responses");
+		expect(luna?.mainModel.provider).toBe("opencode-go");
+	});
+
+	it("opencode-go replaces static identity headers with the current agent session", () => {
+		const headers = openCodeGoHeaders(
+			{ "X-Custom": "kept", "User-Agent": "old", "X-OpenCode-Session": "stale" },
+			"agent-session-42",
+			"fallback-session",
+		);
+		expect(headers["X-Custom"]).toBe("kept");
+		expect(headers["user-agent"]).toMatch(/^ze-agent\//);
+		expect(headers["x-opencode-session"]).toBe("agent-session-42");
+		expect(Object.keys(headers).filter((name) => name.toLowerCase() === "x-opencode-session")).toHaveLength(1);
+		expect(openCodeGoHeaders(undefined, undefined, "fallback-session")["x-opencode-session"]).toBe(
+			"fallback-session",
+		);
+	});
+
+	it("opencode-go accepts the standard OPENCODE_API_KEY environment variable", () => {
+		vi.stubEnv("OPENCODE_API_KEY", "go-env-token");
+		const live = createLiveModelsFromEnv({ default: "deepseek-v4.1-flash" }, { api: "opencode-go" });
+		expect(live?.mainModel.provider).toBe("opencode-go");
 	});
 });

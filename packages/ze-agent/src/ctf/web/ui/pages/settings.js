@@ -195,9 +195,11 @@ export async function mount(el) {
 		[
 			["anthropic", "anthropic 兼容（messages）"],
 			["openai", "openai 兼容（chat/completions）"],
+			["opencode-go", "OpenCode Go（专用适配）"],
 		],
 		config.api ?? "anthropic",
 	);
+	const baseUrlInput = textInput("baseUrl", config.baseUrl);
 	const baseUrlModeSelect = selectInput(
 		"baseUrlMode",
 		[
@@ -206,6 +208,14 @@ export async function mount(el) {
 		],
 		config.baseUrlMode ?? "base",
 	);
+	const syncModelAdapterFields = () => {
+		const managed = apiSelect.value === "opencode-go";
+		baseUrlInput.disabled = managed;
+		baseUrlModeSelect.disabled = managed;
+		baseUrlInput.placeholder = managed ? "由 OpenCode Go 模型目录自动选择" : "";
+	};
+	apiSelect.addEventListener("change", syncModelAdapterFields);
+	syncModelAdapterFields();
 	const modelPanel = h(
 		"div",
 		{ class: "settings-panel" },
@@ -219,9 +229,9 @@ export async function mount(el) {
 			"div",
 			{ class: "settings-group" },
 			h("div", { class: "settings-group-title" }, "网关与凭据"),
-			row("Base URL", "", textInput("baseUrl", config.baseUrl)),
+			row("Base URL", "OpenCode Go 专用适配会按模型自动选择端点。", baseUrlInput),
 			row("URL 模式", "完整请求 URL 不追加协议后缀；基础 URL 由协议追加标准路径。", baseUrlModeSelect),
-			row("协议", "anthropic messages 或 openai chat/completions 兼容协议。", apiSelect),
+			row("API 适配器", "OpenCode Go 会自动选择 messages、chat/completions 或 responses，并为每个 Agent 会话发送稳定会话标识。", apiSelect),
 			row("Token", "token 优先于 credentials。", h("div", { class: "settings-token" }, tokenRadios, tokenInput)),
 			row("Credentials 文件", "JSON 文件，内含 access_token。", textInput("credentials", config.credentials)),
 		),
@@ -254,6 +264,7 @@ export async function mount(el) {
 		[
 			["anthropic", "Anthropic 类"],
 			["openai", "OpenAI 类"],
+			["opencode-go", "OpenCode Go（专用适配）"],
 		],
 		config.platformModel?.api || "anthropic",
 	);
@@ -265,6 +276,15 @@ export async function mount(el) {
 		],
 		config.platformModel?.baseUrlMode || "exact",
 	);
+	const platformBaseUrlInput = textInput("platformBaseUrl", config.platformModel?.baseUrl);
+	const syncPlatformAdapterFields = () => {
+		const managed = platformApiSelect.value === "opencode-go";
+		platformBaseUrlInput.disabled = managed;
+		platformBaseModeSelect.disabled = managed;
+		platformBaseUrlInput.placeholder = managed ? "由 OpenCode Go 模型目录自动选择" : "";
+	};
+	platformApiSelect.addEventListener("change", syncPlatformAdapterFields);
+	syncPlatformAdapterFields();
 	const platformGatewayEnabled = h("input", {
 		name: "platformGatewayEnabled",
 		type: "checkbox",
@@ -275,9 +295,9 @@ export async function mount(el) {
 		{ class: "settings-group" },
 		h("div", { class: "settings-group-title" }, "中心调度专用模型网关"),
 		row("模型", "仅启用独立网关时使用；否则继承上方默认模型。", textInput("platformModel", config.platformModel?.model)),
-		row("Gateway URL", "", textInput("platformBaseUrl", config.platformModel?.baseUrl)),
+		row("Gateway URL", "OpenCode Go 专用适配无需填写。", platformBaseUrlInput),
 		row("URL 模式", "", platformBaseModeSelect),
-		row("请求协议", "", platformApiSelect),
+		row("请求适配器", "", platformApiSelect),
 		row("模型 API Key", config.platformModel?.token ? "留空保持现有 API Key。" : "与 credentials 二选一。", textInput("platformToken", "", "password")),
 		row("Credentials 文件", "", textInput("platformCredentials", config.platformModel?.credentials)),
 	);
@@ -407,11 +427,18 @@ export async function mount(el) {
 		const doc = structuredClone(config);
 		doc.mode = enabled.checked ? "platform" : "normal";
 		for (const [key] of MODEL_FIELDS) if (values[key]?.trim()) doc[key] = values[key].trim();
-		if (values.baseUrl?.trim()) doc.baseUrl = values.baseUrl.trim();
-		if (values.baseUrlMode === "exact") doc.baseUrlMode = "exact";
+		if (values.api === "opencode-go") {
+			delete doc.baseUrl;
+			delete doc.baseUrlMode;
+		} else {
+			if (values.baseUrl?.trim()) doc.baseUrl = values.baseUrl.trim();
+			if (values.baseUrlMode === "exact") doc.baseUrlMode = "exact";
+			else delete doc.baseUrlMode;
+		}
 		// "anthropic" is the default — omit it to keep the config file clean
 		// (and to drop a previously saved "openai" when switching back).
-		if (values.api === "openai") doc.api = "openai";
+		if (values.api === "openai" || values.api === "opencode-go") doc.api = values.api;
+		else delete doc.api;
 		if (values.credentials?.trim()) doc.credentials = values.credentials.trim();
 		if (tokenMode.current === "set" && tokenInput.value.trim()) doc.token = tokenInput.value.trim();
 		// tokenMode "remove": key absent → dropped; "keep": carry the old value back.
@@ -436,11 +463,18 @@ export async function mount(el) {
 				maxConcurrentExercises: Number(values.platformMaxConcurrentExercises || 3),
 			};
 			if (values.platformGatewayEnabled === "on") {
+				const platformApi = ["openai", "opencode-go"].includes(values.platformApi)
+					? values.platformApi
+					: "anthropic";
 				doc.platformModel = {
 					model: String(values.platformModel || "").trim(),
-					baseUrl: String(values.platformBaseUrl || "").trim(),
-					baseUrlMode: values.platformBaseUrlMode === "base" ? "base" : "exact",
-					api: values.platformApi === "openai" ? "openai" : "anthropic",
+					...(platformApi === "opencode-go"
+						? {}
+						: {
+								baseUrl: String(values.platformBaseUrl || "").trim(),
+								baseUrlMode: values.platformBaseUrlMode === "base" ? "base" : "exact",
+							}),
+					api: platformApi,
 					...(String(values.platformToken || "").trim() || config.platformModel?.token
 						? { token: String(values.platformToken || "").trim() || config.platformModel?.token }
 						: {}),

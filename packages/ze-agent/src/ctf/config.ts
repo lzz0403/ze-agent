@@ -13,7 +13,8 @@
  *     "verifyModel": "...",
  *     "baseUrl": "https://api.kimi.com/coding",  // endpoint (§14.18)
  *     "api": "anthropic",                 // wire protocol: "anthropic" (default)
- *                                         // or "openai" (chat/completions-compatible)
+ *                                         // "openai" (chat/completions-compatible),
+ *                                         // or "opencode-go" (dedicated mixed-protocol adapter)
  *     "token": "…",                         // direct token (prefer "credentials")
  *     "credentials": "<path-to-json>",      // credentials file with access_token
  *     "webPort": 4317,
@@ -38,6 +39,8 @@ import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME, CONFIG_FILE_NAME } from "../config.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
 
+export type ModelApiAdapter = "openai" | "anthropic" | "opencode-go";
+
 export interface ZeAgentConfig {
 	readonly mode?: "normal" | "platform";
 	readonly budgets?: Partial<Budgets>;
@@ -47,7 +50,7 @@ export interface ZeAgentConfig {
 	readonly verifyModel?: string;
 	readonly baseUrl?: string;
 	readonly baseUrlMode?: "base" | "exact";
-	readonly api?: "openai" | "anthropic";
+	readonly api?: ModelApiAdapter;
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;
@@ -75,9 +78,10 @@ export interface PlatformSettings {
 
 export interface PlatformModelSettings {
 	readonly model: string;
-	readonly baseUrl: string;
-	readonly baseUrlMode: "base" | "exact";
-	readonly api: "openai" | "anthropic";
+	/** Optional for OpenCode Go, whose per-model endpoints come from its catalog. */
+	readonly baseUrl?: string;
+	readonly baseUrlMode?: "base" | "exact";
+	readonly api: ModelApiAdapter;
 	readonly token?: string;
 	readonly credentials?: string;
 }
@@ -131,7 +135,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		verifyModel?: string;
 		baseUrl?: string;
 		baseUrlMode?: "base" | "exact";
-		api?: "openai" | "anthropic";
+		api?: ModelApiAdapter;
 		token?: string;
 		credentials?: string;
 		webPort?: number;
@@ -194,8 +198,8 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		problems.push(`${origin}: "baseUrlMode" "exact" requires "baseUrl"`);
 	}
 	if (doc.api !== undefined) {
-		if (doc.api !== "openai" && doc.api !== "anthropic") {
-			problems.push(`${origin}: "api" must be "openai" or "anthropic"`);
+		if (doc.api !== "openai" && doc.api !== "anthropic" && doc.api !== "opencode-go") {
+			problems.push(`${origin}: "api" must be "openai", "anthropic", or "opencode-go"`);
 		} else {
 			config.api = doc.api;
 		}
@@ -325,12 +329,20 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			const model = doc.platformModel as Record<string, unknown>;
 			if (typeof model.model !== "string" || model.model.trim() === "")
 				problems.push(`${origin}: "platformModel.model" must be a non-empty string`);
-			if (typeof model.baseUrl !== "string" || !/^https?:\/\/\S+$/.test(model.baseUrl))
+			const openCodeGo = model.api === "opencode-go";
+			if (
+				(!openCodeGo || model.baseUrl !== undefined) &&
+				(typeof model.baseUrl !== "string" || !/^https?:\/\/\S+$/.test(model.baseUrl))
+			)
 				problems.push(`${origin}: "platformModel.baseUrl" must be an http(s) URL`);
-			if (model.baseUrlMode !== "base" && model.baseUrlMode !== "exact")
+			if (
+				(!openCodeGo || model.baseUrlMode !== undefined) &&
+				model.baseUrlMode !== "base" &&
+				model.baseUrlMode !== "exact"
+			)
 				problems.push(`${origin}: "platformModel.baseUrlMode" must be "base" or "exact"`);
-			if (model.api !== "openai" && model.api !== "anthropic")
-				problems.push(`${origin}: "platformModel.api" must be "openai" or "anthropic"`);
+			if (model.api !== "openai" && model.api !== "anthropic" && model.api !== "opencode-go")
+				problems.push(`${origin}: "platformModel.api" must be "openai", "anthropic", or "opencode-go"`);
 			if (model.token !== undefined && (typeof model.token !== "string" || model.token.trim() === ""))
 				problems.push(`${origin}: "platformModel.token" must be a non-empty string`);
 			if (
@@ -343,18 +355,19 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			if (
 				typeof model.model === "string" &&
 				model.model.trim() !== "" &&
-				typeof model.baseUrl === "string" &&
-				/^https?:\/\/\S+$/.test(model.baseUrl) &&
-				(model.baseUrlMode === "base" || model.baseUrlMode === "exact") &&
-				(model.api === "openai" || model.api === "anthropic") &&
+				(openCodeGo || (typeof model.baseUrl === "string" && /^https?:\/\/\S+$/.test(model.baseUrl))) &&
+				(openCodeGo || model.baseUrlMode === "base" || model.baseUrlMode === "exact") &&
+				(model.api === "openai" || model.api === "anthropic" || model.api === "opencode-go") &&
 				((typeof model.token === "string" && model.token.trim() !== "") ||
 					(typeof model.credentials === "string" && model.credentials.trim() !== ""))
 			) {
 				config.platformModel = {
 					model: model.model,
-					baseUrl: model.baseUrl,
-					baseUrlMode: model.baseUrlMode,
 					api: model.api,
+					...(typeof model.baseUrl === "string" ? { baseUrl: model.baseUrl } : {}),
+					...(model.baseUrlMode === "base" || model.baseUrlMode === "exact"
+						? { baseUrlMode: model.baseUrlMode }
+						: {}),
 					...(typeof model.token === "string" ? { token: model.token } : {}),
 					...(typeof model.credentials === "string" ? { credentials: model.credentials } : {}),
 				};
@@ -450,7 +463,7 @@ export interface ResolvedConfig {
 	readonly verifyModel?: string;
 	readonly baseUrl?: string;
 	readonly baseUrlMode?: "base" | "exact";
-	readonly api?: "openai" | "anthropic";
+	readonly api?: ModelApiAdapter;
 	readonly token?: string;
 	readonly credentials?: string;
 	readonly webPort?: number;

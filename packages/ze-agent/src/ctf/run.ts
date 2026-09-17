@@ -25,11 +25,14 @@
  *   F5 configuration pass (§12.1, §14.18).
  */
 
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { VERSION } from "../config.ts";
 import { AgentRunner } from "./agent-runner.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
+import type { ModelApiAdapter } from "./config.ts";
 import { Engine, type EngineResult, type OrchestrationMode } from "./engine.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { MainAgent } from "./main-agent.ts";
@@ -42,7 +45,10 @@ import {
 	type FetchFunction,
 	type Model,
 	type Models,
+	OPENCODE_GO_MODELS,
 	openAICompletionsApi,
+	openAIResponsesApi,
+	type ProviderHeaders,
 	type ProviderStreams,
 	type Skill,
 } from "./pi.ts";
@@ -432,8 +438,8 @@ export interface LiveApiConfig {
 	readonly baseUrl?: string;
 	/** "exact" treats baseUrl as the complete request URL and appends no protocol path. */
 	readonly baseUrlMode?: "base" | "exact";
-	/** Wire protocol for the endpoint: "anthropic" (default) or "openai" (chat/completions-compatible). */
-	readonly api?: "openai" | "anthropic";
+	/** Endpoint adapter: generic Anthropic/OpenAI, or the dedicated mixed-protocol OpenCode Go adapter. */
+	readonly api?: ModelApiAdapter;
 	readonly token?: string;
 	readonly credentials?: string;
 }
@@ -451,9 +457,52 @@ function withExactEndpoint(api: ProviderStreams, endpoint: string): ProviderStre
 	};
 }
 
+const OPENCODE_GO_PROVIDER = "opencode-go";
+const OPENCODE_GO_USER_AGENT = `ze-agent/${VERSION}`;
+
+/**
+ * OpenCode Go rejects anonymous client traffic even when the bearer token is
+ * valid. The session id must be stable for one agent conversation, so use the
+ * AgentHarness session id supplied in StreamOptions. A registry-scoped id is
+ * only a fallback for direct Models callers that have no harness session.
+ */
+export function openCodeGoHeaders(
+	headers: ProviderHeaders | undefined,
+	sessionId: string | undefined,
+	fallbackSessionId: string,
+): ProviderHeaders {
+	const merged: ProviderHeaders = {};
+	for (const [name, value] of Object.entries(headers ?? {})) {
+		const lower = name.toLowerCase();
+		if (lower !== "user-agent" && lower !== "x-opencode-session") merged[name] = value;
+	}
+	merged["user-agent"] = OPENCODE_GO_USER_AGENT;
+	merged["x-opencode-session"] = sessionId ?? fallbackSessionId;
+	return merged;
+}
+
+export function withOpenCodeGoSession(api: ProviderStreams, fallbackSessionId: string): ProviderStreams {
+	return {
+		stream: (model, context, options) =>
+			api.stream(model, context, {
+				...options,
+				headers: openCodeGoHeaders(options?.headers, options?.sessionId, fallbackSessionId),
+			}),
+		streamSimple: (model, context, options) =>
+			api.streamSimple(model, context, {
+				...options,
+				headers: openCodeGoHeaders(options?.headers, options?.sessionId, fallbackSessionId),
+			}),
+	};
+}
+
 function loadAccessToken(api?: LiveApiConfig): string | undefined {
-	const direct = api?.token ?? process.env.ZE_KIMI_TOKEN ?? process.env.SPIKE_KIMI_TOKEN;
+	const openCodeGo = (api?.api ?? process.env.ZE_API) === "opencode-go";
+	const direct =
+		api?.token ??
+		(openCodeGo ? process.env.OPENCODE_API_KEY : (process.env.ZE_KIMI_TOKEN ?? process.env.SPIKE_KIMI_TOKEN));
 	if (direct) return direct;
+	if (openCodeGo && api?.credentials === undefined) return undefined;
 	const credPath =
 		api?.credentials ??
 		process.env.ZE_KIMI_CREDENTIALS ??
@@ -474,9 +523,10 @@ function loadAccessToken(api?: LiveApiConfig): string | undefined {
  * env > "anthropic". An unrecognized `ZE_API` value falls back to anthropic
  * (zero regression for an unset or misspelled env).
  */
-function resolveWireProtocol(api?: LiveApiConfig): "anthropic" | "openai" {
+function resolveWireProtocol(api?: LiveApiConfig): ModelApiAdapter {
 	const raw = api?.api ?? process.env.ZE_API;
-	return raw === "openai" ? "openai" : "anthropic";
+	if (raw === "openai" || raw === "opencode-go") return raw;
+	return "anthropic";
 }
 
 /**
@@ -511,12 +561,80 @@ function splitModelName(value: string | undefined, fallback: string): { provider
 		: { provider: selected.slice(0, slash), id: selected.slice(slash + 1) };
 }
 
+function splitOpenCodeGoModelName(value: string | undefined, fallback: string): { provider: string; id: string } {
+	const selected = value ?? fallback;
+	const slash = selected.indexOf("/");
+	return slash === -1
+		? { provider: OPENCODE_GO_PROVIDER, id: selected }
+		: { provider: selected.slice(0, slash), id: selected.slice(slash + 1) };
+}
+
+function createOpenCodeGoModels(
+	roleModels: RoleModelNames,
+	api: LiveApiConfig | undefined,
+	token: string,
+): LiveRoleModels | undefined {
+	const fallback = roleModels.default ?? process.env.ZE_MODEL ?? process.env.SPIKE_MODEL ?? "deepseek-v4.1-flash";
+	const selected = {
+		main: splitOpenCodeGoModelName(roleModels.main, fallback),
+		tree: splitOpenCodeGoModelName(roleModels.tree, fallback),
+		verify: splitOpenCodeGoModelName(roleModels.verify, fallback),
+	};
+	if (
+		Object.values(selected).some(
+			({ provider, id }) => (provider !== OPENCODE_GO_PROVIDER && provider !== "opencode") || id === "",
+		)
+	)
+		return undefined;
+
+	const catalog = OPENCODE_GO_MODELS as Record<string, Model<Api>>;
+	const modelById = new Map<string, Model<Api>>();
+	for (const { id } of Object.values(selected)) {
+		const model = catalog[id];
+		if (model === undefined) return undefined;
+		modelById.set(id, model);
+	}
+
+	const fallbackSessionId = `ze-agent-${randomUUID()}`;
+	const adapt = (wireApi: ProviderStreams): ProviderStreams => withOpenCodeGoSession(wireApi, fallbackSessionId);
+	const models = createModels();
+	models.setProvider(
+		createProvider({
+			id: OPENCODE_GO_PROVIDER,
+			name: "OpenCode Go (ze-agent adapter)",
+			auth: {
+				apiKey: {
+					name: "OpenCode Go API key",
+					resolve: async () => ({
+						auth: { apiKey: loadAccessToken(api) ?? token },
+						source: "ze-agent config",
+					}),
+				},
+			},
+			models: [...modelById.values()],
+			api: {
+				"anthropic-messages": adapt(anthropicMessagesApi()),
+				"openai-completions": adapt(openAICompletionsApi()),
+				"openai-responses": adapt(openAIResponsesApi()),
+			},
+		}),
+	);
+	return {
+		models,
+		mainModel: modelById.get(selected.main.id)!,
+		treeModel: modelById.get(selected.tree.id)!,
+		verifyModel: modelById.get(selected.verify.id)!,
+	};
+}
+
 export function createLiveModelsFromEnv(
 	roleModels: RoleModelNames = {},
 	api?: LiveApiConfig,
 ): LiveRoleModels | undefined {
 	const token = loadAccessToken(api);
 	if (token === undefined) return undefined;
+	const protocol = resolveWireProtocol(api);
+	if (protocol === "opencode-go") return createOpenCodeGoModels(roleModels, api, token);
 	const baseUrl =
 		api?.baseUrl ?? process.env.ZE_BASE_URL ?? process.env.SPIKE_BASE_URL ?? "https://api.kimi.com/coding";
 	const fallback = roleModels.default ?? process.env.ZE_MODEL ?? process.env.SPIKE_MODEL ?? "k3";
@@ -528,7 +646,6 @@ export function createLiveModelsFromEnv(
 	if (Object.values(selected).some(({ provider }) => provider !== "kimi")) return undefined;
 	// The protocol is chosen by config `api` (or ZE_API), never inferred from
 	// the model name: third-party endpoints carry their own bare model ids.
-	const protocol = resolveWireProtocol(api);
 	const baseUrlMode = api?.baseUrlMode ?? (process.env.ZE_BASE_URL_MODE === "exact" ? "exact" : "base");
 	const providerId = protocol === "openai" ? "openai-compatible" : "kimi";
 	const modelById = new Map<string, Model<Api>>();
