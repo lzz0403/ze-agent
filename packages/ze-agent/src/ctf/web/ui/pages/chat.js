@@ -162,7 +162,7 @@ export async function mount(el, params) {
 			return;
 		}
 		const count = Object.keys(state.exercises || {}).length;
-		campChip.set({ label: `${state.serverHost || "协调器"} · ${state.running ? "运行中" : "已停止"} · ${count} 题` });
+		campChip.set({ label: `${state.baseUrl || "协调器"} · ${state.running ? "运行中" : "已停止"} · ${count} 题` });
 		patch(
 			campaignSeat,
 			h(
@@ -205,7 +205,7 @@ export async function mount(el, params) {
 		const control = async (action) => {
 			if (action === "close" && !window.confirm(`确定终结题目 ${exercise.exerciseId}？当前 run 将不可恢复。`)) return;
 			try {
-				await post(`/api/platform/exercises/${exercise.exerciseId}/${action}`);
+				await post(`/api/platform/exercises/${encodeURIComponent(exercise.exerciseId)}/${action}`);
 				toast(
 					action === "pause"
 						? `题目 ${exercise.exerciseId} 已暂停`
@@ -220,14 +220,6 @@ export async function mount(el, params) {
 			}
 			await renderCampaign();
 		};
-		const submitReviewed = async () => {
-			try {
-				await post(`/api/platform/exercises/${exercise.exerciseId}/submit`);
-				toast(`题目 ${exercise.exerciseId} 的候选已提交平台`);
-			} catch (error) {
-				toast(error.message, { error: true });
-			}
-		};
 		return h(
 			"div",
 			{ class: "camp-card" },
@@ -241,17 +233,8 @@ export async function mount(el, params) {
 			h(
 				"div",
 				{ class: "small muted" },
-				`已提交候选：${exercise.submissions?.length ?? 0}`,
-				exercise.remainingAttempts !== undefined ? ` · 平台剩余次数：${exercise.remainingAttempts}` : "",
+				`Flag ${exercise.correctFlagCount}/${exercise.flagCount} · 容器 ${exercise.containerStatus} · 已提交候选 ${exercise.submissions?.length ?? 0}`,
 			),
-			exercise.status === "awaiting-review"
-				? h(
-						"div",
-						{ class: "stack" },
-						h("div", { class: "problem" }, "剩余次数已达到人工确认阈值，请核对证据后提交。"),
-						h("button", { class: "btn primary small", onclick: submitReviewed }, "确认并提交此候选"),
-					)
-				: null,
 			h(
 				"div",
 				{ class: "camp-card-acts" },
@@ -273,13 +256,15 @@ export async function mount(el, params) {
 			patch(campMenuEl, h("div", { class: "chip-empty muted small" }, "尚未启用平台协调器，请到设置页的「平台」分类开启。"));
 			return;
 		}
-		const exercises = Object.values(state.exercises || {}).sort((left, right) => left.exerciseId - right.exerciseId);
+		const exercises = Object.values(state.exercises || {}).sort((left, right) =>
+			left.exerciseId.localeCompare(right.exerciseId),
+		);
 		patch(
 			campMenuEl,
 			h(
 				"div",
 				{ class: "camp-meta small muted" },
-				`最近同步：${state.lastSyncedAt ? new Date(state.lastSyncedAt).toLocaleString() : "尚未同步"} · 公告 ${state.notices?.length ?? 0} 条`,
+				`最近同步：${state.lastSyncedAt ? new Date(state.lastSyncedAt).toLocaleString() : "尚未同步"} · 模型路由 ${state.modelRoute === "gateway" ? "独立网关" : "默认模型"}`,
 			),
 			(state.events || []).length
 				? h(

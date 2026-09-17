@@ -5,7 +5,7 @@
  * 分类：通用 / 模型与 API / 预算 / 平台（中心协调器连接与专用模型）/ 技能库。
  *
  * 保存仍是 ze-agentdev.json 整体替换（PUT /api/settings）：token 三态
- * （keep/replace/remove），平台 AccessKey/API Key 留空保持现值，
+ * （keep/replace/remove），Benchmark Token / 模型 API Key 留空保持现值，
  * 写入前经完整校验。
  */
 
@@ -265,31 +265,45 @@ export async function mount(el) {
 		],
 		config.platformModel?.baseUrlMode || "exact",
 	);
+	const platformGatewayEnabled = h("input", {
+		name: "platformGatewayEnabled",
+		type: "checkbox",
+		checked: !!config.platformModel,
+	});
+	const platformGatewayBody = h(
+		"div",
+		{ class: "settings-group" },
+		h("div", { class: "settings-group-title" }, "中心调度专用模型网关"),
+		row("模型", "仅启用独立网关时使用；否则继承上方默认模型。", textInput("platformModel", config.platformModel?.model)),
+		row("Gateway URL", "", textInput("platformBaseUrl", config.platformModel?.baseUrl)),
+		row("URL 模式", "", platformBaseModeSelect),
+		row("请求协议", "", platformApiSelect),
+		row("模型 API Key", config.platformModel?.token ? "留空保持现有 API Key。" : "与 credentials 二选一。", textInput("platformToken", "", "password")),
+		row("Credentials 文件", "", textInput("platformCredentials", config.platformModel?.credentials)),
+	);
+	platformGatewayBody.hidden = !platformGatewayEnabled.checked;
+	platformGatewayEnabled.addEventListener("change", () => {
+		platformGatewayBody.hidden = !platformGatewayEnabled.checked;
+	});
 	const platformBody = h(
 		"div",
 		{},
 		h(
 			"div",
 			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "固定平台 API"),
-			row("Server Host", "", textInput("platformServerHost", config.platform?.serverHost)),
-			row("AccessKey", config.platform?.accessKey ? "留空保持现有 AccessKey。" : "仅协调器持有。", textInput("platformAccessKey", "", "password")),
+			h("div", { class: "settings-group-title" }, "TSec Benchmark API"),
+			row("Benchmark Base URL", "TSecBench 创建跑分任务后下发。", textInput("platformBenchmarkBaseUrl", config.platform?.baseUrl)),
+			row("Benchmark Token", config.platform?.benchmarkToken ? "留空保持现有 BENCHMARK_TOKEN。" : "仅协调器持有。", textInput("platformBenchmarkToken", "", "password")),
 			row("轮询间隔（秒）", "", textInput("platformPollIntervalSec", config.platform?.pollIntervalSec ?? 30, "number")),
-			row("人工确认阈值", "剩余提交次数低于该值时转入人工确认。", textInput("platformManualReviewRemainingAttempts", config.platform?.manualReviewRemainingAttempts ?? 5, "number")),
-			row("最大并发题目数", "中心协调器同时分发和监控的题目上限；保存后重启 supervisor 生效。", textInput("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 2, "number")),
+			row("最大并发题目数", "平台硬限制最多同时启动 3 道题；保存后重启 supervisor 生效。", textInput("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 3, "number")),
 			row("自动启动环境", "", h("input", { name: "platformAutoStart", type: "checkbox", checked: config.platform?.autoStartEnvironments !== false })),
 		),
 		h(
 			"div",
 			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "平台专用模型网关"),
-			row("模型", "由用户选择，不限制具体模型。", textInput("platformModel", config.platformModel?.model)),
-			row("Gateway URL", "", textInput("platformBaseUrl", config.platformModel?.baseUrl)),
-			row("URL 模式", "", platformBaseModeSelect),
-			row("请求协议", "", platformApiSelect),
-			row("模型 API Key", config.platformModel?.token ? "留空保持现有 API Key。" : "与 credentials 二选一。", textInput("platformToken", "", "password")),
-			row("Credentials 文件", "", textInput("platformCredentials", config.platformModel?.credentials)),
+			row("使用独立模型网关", "不勾选时，中心调度和解题 run 直接继承默认模型与 API 配置。", platformGatewayEnabled),
 		),
+		platformGatewayBody,
 	);
 	platformBody.hidden = !enabled.checked;
 	enabled.addEventListener("change", () => {
@@ -301,7 +315,7 @@ export async function mount(el) {
 		h(
 			"div",
 			{ class: "settings-group" },
-			row("启用中心调度模式", "关闭后普通单题模式生效；开启后协调器轮询题目、公告和解题 run。", enabled),
+			row("启用中心调度模式", "关闭后普通单题模式生效；开启后协调器轮询题目、Flag 进度、容器状态和解题 run。", enabled),
 		),
 		platformBody,
 	);
@@ -414,25 +428,27 @@ export async function mount(el) {
 		else delete doc.toolWorker;
 		if (enabled.checked) {
 			doc.platform = {
-				serverHost: String(values.platformServerHost || "").trim(),
-				accessKey: String(values.platformAccessKey || "").trim() || config.platform?.accessKey || "",
+				baseUrl: String(values.platformBenchmarkBaseUrl || "").trim(),
+				benchmarkToken:
+					String(values.platformBenchmarkToken || "").trim() || config.platform?.benchmarkToken || "",
 				pollIntervalSec: Number(values.platformPollIntervalSec || 30),
 				autoStartEnvironments: values.platformAutoStart === "on",
-				manualReviewRemainingAttempts: Number(values.platformManualReviewRemainingAttempts || 0),
-				maxConcurrentExercises: Number(values.platformMaxConcurrentExercises || 2),
+				maxConcurrentExercises: Number(values.platformMaxConcurrentExercises || 3),
 			};
-			doc.platformModel = {
-				model: String(values.platformModel || "").trim(),
-				baseUrl: String(values.platformBaseUrl || "").trim(),
-				baseUrlMode: values.platformBaseUrlMode === "base" ? "base" : "exact",
-				api: values.platformApi === "openai" ? "openai" : "anthropic",
-				...(String(values.platformToken || "").trim() || config.platformModel?.token
-					? { token: String(values.platformToken || "").trim() || config.platformModel?.token }
-					: {}),
-				...(String(values.platformCredentials || "").trim() || config.platformModel?.credentials
-					? { credentials: String(values.platformCredentials || "").trim() || config.platformModel?.credentials }
-					: {}),
-			};
+			if (values.platformGatewayEnabled === "on") {
+				doc.platformModel = {
+					model: String(values.platformModel || "").trim(),
+					baseUrl: String(values.platformBaseUrl || "").trim(),
+					baseUrlMode: values.platformBaseUrlMode === "base" ? "base" : "exact",
+					api: values.platformApi === "openai" ? "openai" : "anthropic",
+					...(String(values.platformToken || "").trim() || config.platformModel?.token
+						? { token: String(values.platformToken || "").trim() || config.platformModel?.token }
+						: {}),
+					...(String(values.platformCredentials || "").trim() || config.platformModel?.credentials
+						? { credentials: String(values.platformCredentials || "").trim() || config.platformModel?.credentials }
+						: {}),
+				};
+			} else delete doc.platformModel;
 		}
 		patch(problems);
 		try {

@@ -20,13 +20,13 @@ Leave Target empty for a local/offline challenge; network access is then denied.
 
 ## Web control plane
 
-The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Platform mode exposes the fixed platform API connection, platform-model gateway, and central coordinator controls under **平台调度**.
+The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Platform mode exposes the TSec Benchmark API connection, an optional platform-model gateway, and central coordinator controls under **平台调度**.
 
-In platform mode, one deterministic coordinator owns the AccessKey, polls new challenges, notices, match rules, and challenge-detail changes, starts environments, downloads attachments, and submits evidence-gated candidates. A challenge begins with one focused GoT solver: it ranks several plausible directions, attacks the strongest one first, and may create children only for bounded downstream work. If that run ends unresolved, the coordinator automatically launches the original full multi-agent forest. Challenge agents never receive the AccessKey or call platform APIs.
+In platform mode, one deterministic coordinator owns the `BENCHMARK_TOKEN`, polls challenge discovery, progress, statement changes, and container state, starts environments, and submits candidates. A challenge begins with one focused GoT solver: it ranks several plausible directions, attacks the strongest one first, and may create children only for bounded downstream work. If that run ends unresolved, the coordinator automatically launches the original full multi-agent forest. Challenge agents never receive the benchmark token or call platform APIs. A score-bearing Hint is fetched only after explicit operator confirmation.
 
-Each exercise has independent lifecycle controls. **Pause** lets in-flight work settle, freezes new scheduling, and resumes the same run. **Terminate** aborts that run permanently and marks the exercise closed; only an explicit restart creates a new run. `platform.maxConcurrentExercises` (1–32, default 2) controls how many exercise runs may remain active or paused at once.
+Each exercise has independent lifecycle controls. **Pause** lets in-flight work settle, freezes new scheduling, and resumes the same run. **Terminate** aborts that run permanently and closes its container; only an explicit restart creates a new run. `platform.maxConcurrentExercises` (1–3, default 3) follows the benchmark's active-container limit.
 
-Platform model traffic uses the user-selected model and `baseUrlMode` (`base` or `exact`). Coordinator state stores challenge/run IDs, solver-stage history, candidate hashes, and monitoring events, not platform/model secrets or plaintext flags. The removed adapter/Platform-Skill configuration is intentionally unsupported; this version targets the fixed `/slab-match/api/v1/agent` API.
+The dedicated platform gateway is optional. When `platformModel` is absent, platform runs inherit the ordinary default model configuration; when it is present, every platform solver launch uses that gateway and model. Coordinator state stores challenge/run IDs, solver-stage history, candidate hashes, and monitoring events, not platform/model secrets or plaintext flags. The removed adapter/Platform-Skill configuration is intentionally unsupported; this version targets the TSec Benchmark `/openapi/v1/challenges` API.
 
 The embedded control plane is opt-in (`--web`, or implicitly via
 `--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
@@ -86,6 +86,25 @@ and role models:
   "webPort": 4317
 }
 ```
+
+Minimal TSec Benchmark coordinator configuration (the token and VPN details are
+issued with the benchmark task):
+
+```json
+{
+  "mode": "platform",
+  "platform": {
+    "baseUrl": "https://benchmark.example",
+    "benchmarkToken": "<BENCHMARK_TOKEN>",
+    "pollIntervalSec": 30,
+    "maxConcurrentExercises": 3,
+    "autoStartEnvironments": true
+  }
+}
+```
+
+This form inherits the default model above. Add `platformModel` only when the
+coordinator's solver runs must use a separate gateway.
 
 CLI `--budget key=value` overrides the file. Model/API precedence is CLI
 `--model` > config > `ZE_*` env > built-in defaults: `model` is the default

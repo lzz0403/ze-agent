@@ -422,86 +422,29 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const platform = context.getPlatform();
 		return platform === undefined ? error("platform coordinator is not configured", 409) : json(platform.view());
 	}
-	// ---- Fixed-platform coordinator reads (match-info / overview / notices) ----
-	if (request.method === "GET" && url.pathname === "/api/platform/match-info") {
-		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		try {
-			return json(await platform.matchInfo());
-		} catch (cause) {
-			return error((cause as Error).message, 409);
-		}
-	}
-	if (request.method === "GET" && url.pathname === "/api/platform/overview") {
-		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		try {
-			return json(await platform.overview());
-		} catch (cause) {
-			return error((cause as Error).message, 409);
-		}
-	}
-	const noticeDetail = /^\/api\/platform\/notices\/(\d+)$/.exec(url.pathname);
-	if (request.method === "GET" && noticeDetail !== null) {
-		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		try {
-			return json(await platform.noticeDetail(Number(noticeDetail[1])));
-		} catch (cause) {
-			return error((cause as Error).message, 409);
-		}
-	}
-	const attachmentFile = /^\/api\/platform\/exercises\/(\d+)\/attachments\/(.+)$/.exec(url.pathname);
-	if (request.method === "GET" && attachmentFile !== null) {
-		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		const path = await platform.attachmentPath(Number(attachmentFile[1]), decodeURIComponent(attachmentFile[2]!));
-		if (path === undefined) return error("attachment not found", 404);
-		return new Response(await readFile(path), {
-			headers: {
-				"content-type": "application/octet-stream",
-				"content-disposition": `attachment; filename="${basename(path)}"`,
-			},
-		});
-	}
-	const attachmentList = /^\/api\/platform\/exercises\/(\d+)\/attachments$/.exec(url.pathname);
-	if (attachmentList !== null) {
-		const platform = context.getPlatform();
-		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		const exerciseId = Number(attachmentList[1]);
-		try {
-			if (request.method === "GET") return json({ files: await platform.listAttachments(exerciseId) });
-			// POST …/attachments re-downloads the exercise's attachments from the platform.
-			if (request.method === "POST") return json({ files: await platform.downloadAttachments(exerciseId) });
-			return error("not found", 404);
-		} catch (cause) {
-			return error((cause as Error).message, 409);
-		}
-	}
-	const exerciseDetail = /^\/api\/platform\/exercises\/(\d+)$/.exec(url.pathname);
+	const exerciseDetail = /^\/api\/platform\/exercises\/([^/]+)$/.exec(url.pathname);
 	if (request.method === "GET" && exerciseDetail !== null) {
 		const platform = context.getPlatform();
 		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		try {
-			return json(await platform.exerciseDetail(Number(exerciseDetail[1])));
-		} catch (cause) {
-			return error((cause as Error).message, 409);
-		}
+		const exerciseId = decodeURIComponent(exerciseDetail[1]!);
+		const exercise = platform.view().exercises[exerciseId];
+		return exercise === undefined ? error("platform challenge not found", 404) : json(exercise);
 	}
-	const reviewedSubmit = /^\/api\/platform\/exercises\/(\d+)\/submit$/.exec(url.pathname);
-	if (request.method === "POST" && reviewedSubmit !== null) {
+	const hintRequest = /^\/api\/platform\/exercises\/([^/]+)\/hint$/.exec(url.pathname);
+	if (request.method === "POST" && hintRequest !== null) {
 		const platform = context.getPlatform();
 		if (platform === undefined) return error("platform coordinator is not configured", 409);
-		const exerciseId = Number(reviewedSubmit[1]);
-		const result = await platform.submitReviewed(exerciseId);
-		return result.ok ? json(result) : error(result.error ?? "reviewed flag submission failed", 409);
+		const result = await platform.requestHint(decodeURIComponent(hintRequest[1]!));
+		return result.ok ? json(result) : error(result.error ?? "platform hint request failed", 409);
 	}
-	const exerciseControl = /^\/api\/platform\/exercises\/(\d+)\/(start|pause|resume|close|restart)$/.exec(url.pathname);
+	const exerciseControl = /^\/api\/platform\/exercises\/([^/]+)\/(start|pause|resume|close|restart)$/.exec(
+		url.pathname,
+	);
 	if (request.method === "POST" && exerciseControl !== null) {
 		const platform = context.getPlatform();
 		if (platform === undefined) return error("platform coordinator is not configured", 409);
 		const result = await platform.controlExercise(
-			Number(exerciseControl[1]),
+			decodeURIComponent(exerciseControl[1]!),
 			exerciseControl[2] as "start" | "pause" | "resume" | "close" | "restart",
 		);
 		return result.ok ? json(result) : error(result.error ?? "exercise control failed", 409);

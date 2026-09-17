@@ -1,20 +1,29 @@
 import { createHash } from "node:crypto";
 import { mapPlatformCategory } from "./category.ts";
 import type {
+	PlatformApiClient,
 	PlatformApiConfig,
-	PlatformAttachment,
-	PlatformEndpoint,
-	PlatformExerciseDetail,
+	PlatformContainerStatus,
 	PlatformExerciseSummary,
-	PlatformMatchInfo,
-	PlatformNotice,
-	PlatformNoticeDetail,
-	PlatformOverview,
+	PlatformStartResult,
+	PlatformSubmitResult,
 } from "./types.ts";
 
 type FetchFunction = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-class PlatformResponseError extends Error {}
+export class PlatformApiError extends Error {
+	readonly status: number;
+	readonly code: string;
+	readonly detail?: unknown;
+
+	constructor(status: number, code: string, message: string, detail?: unknown) {
+		super(message);
+		this.name = "PlatformApiError";
+		this.status = status;
+		this.code = code;
+		this.detail = detail;
+	}
+}
 
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
@@ -26,98 +35,42 @@ function object(value: unknown, label: string): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
-function stringValue(value: unknown, label: string, fallback = ""): string {
-	if (value === undefined && fallback !== "") return fallback;
+function stringValue(value: unknown, label: string, fallback?: string): string {
+	if ((value === null || value === undefined) && fallback !== undefined) return fallback;
 	if (typeof value !== "string") throw new Error(`${label} must be a string`);
 	return value;
 }
 
-function numberValue(value: unknown, label: string): number {
-	if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${label} must be a number`);
+function integerValue(value: unknown, label: string): number {
+	if (typeof value !== "number" || !Number.isInteger(value)) throw new Error(`${label} must be an integer`);
 	return value;
 }
 
-function booleanValue(value: unknown, fallback = false): boolean {
-	return typeof value === "boolean" ? value : fallback;
-}
-function stringArray(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+function booleanValue(value: unknown, label: string): boolean {
+	if (typeof value !== "boolean") throw new Error(`${label} must be a boolean`);
+	return value;
 }
 
-function attachmentFrom(value: unknown): PlatformAttachment | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const doc = value as Record<string, unknown>;
-	if (typeof doc.name !== "string" || typeof doc.url !== "string") return undefined;
-	const extension =
-		typeof doc.extension === "string" ? doc.extension : typeof doc.ext === "string" ? doc.ext : undefined;
-	return { name: doc.name, url: doc.url, ...(extension !== undefined ? { extension } : {}) };
+function stringArray(value: unknown, label: string): string[] {
+	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string"))
+		throw new Error(`${label} must be a string array`);
+	return value as string[];
 }
 
-export function parseAttachments(value: unknown): PlatformAttachment[] {
-	if (value === undefined || value === null) return [];
-	const single = attachmentFrom(value);
-	if (single !== undefined) return [single];
-	if (typeof value !== "object" || Array.isArray(value)) return [];
-	const files = (value as Record<string, unknown>).files;
-	return Array.isArray(files)
-		? files.map(attachmentFrom).filter((entry): entry is PlatformAttachment => entry !== undefined)
-		: [];
-}
-
-function parseEndpoint(value: unknown): PlatformEndpoint {
-	const doc = object(value, "endpoint");
-	const users = Array.isArray(doc.users)
-		? doc.users.flatMap((entry) => {
-				if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
-				const user = entry as Record<string, unknown>;
-				return typeof user.username === "string" && typeof user.password === "string"
-					? [{ username: user.username, password: user.password }]
-					: [];
-			})
-		: [];
-	const portMappings = Array.isArray(doc.portMappings)
-		? doc.portMappings.flatMap((entry) => {
-				if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
-				const mapping = entry as Record<string, unknown>;
-				if (typeof mapping.port !== "string" || typeof mapping.proxy !== "string") return [];
-				return [
-					{
-						port: mapping.port,
-						proxy: mapping.proxy,
-						...(typeof mapping.type === "string" ? { type: mapping.type } : {}),
-					},
-				];
-			})
-		: [];
-	return {
-		exposeIps: stringArray(doc.exposeIps),
-		ports: stringArray(doc.ports),
-		users,
-		portMappings,
-		proxyIps: stringArray(doc.proxyIps),
-		isProxy: booleanValue(doc.isProxy),
-		...(typeof doc.expireTime === "number" ? { expireTime: doc.expireTime } : {}),
-	};
+function containerStatus(value: unknown): PlatformContainerStatus {
+	if (value === "pending" || value === "available" || value === "stop_pending" || value === "stopped") return value;
+	throw new Error(`challenge.container_status has unknown value ${JSON.stringify(value)}`);
 }
 
 export function normalizeFlagCandidate(candidate: string): string {
-	const trimmed = candidate.trim();
-	const match = /^flag\{([^{}]+)\}$/i.exec(trimmed);
-	return (match?.[1] ?? trimmed).trim();
+	return candidate.trim();
 }
 
 export function candidateHash(candidate: string): string {
 	return createHash("sha256").update(normalizeFlagCandidate(candidate)).digest("hex");
 }
 
-export function remainingAttemptsFromMessage(message: string): number | undefined {
-	const match = /(?:当前还有|剩余|还有)\s*(\d+)\s*次(?:提交)?机会/.exec(message);
-	if (match?.[1] === undefined) return undefined;
-	const remaining = Number(match[1]);
-	return Number.isInteger(remaining) && remaining >= 0 ? remaining : undefined;
-}
-
-export class PlatformApiHttpClient {
+export class PlatformApiHttpClient implements PlatformApiClient {
 	private readonly config: PlatformApiConfig;
 	private readonly fetch: FetchFunction;
 	private requestGate: Promise<void> = Promise.resolve();
@@ -139,149 +92,133 @@ export class PlatformApiHttpClient {
 		let response: Response | undefined;
 		try {
 			for (let attempt = 0; attempt < 5; attempt++) {
-				response = await this.fetch(`${this.config.serverHost.replace(/\/$/, "")}/slab-match/api/v1/agent${path}`, {
+				response = await this.fetch(`${this.config.baseUrl.replace(/\/$/, "")}${path}`, {
 					...init,
 					headers: {
-						"X-Agent-AccessKey": this.config.accessKey,
+						BENCHMARK_TOKEN: this.config.benchmarkToken,
 						...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
 						...init?.headers,
 					},
 				});
-				this.nextRequestAt = Date.now() + 1500;
+				this.nextRequestAt = Date.now() + 250;
 				if (response.status !== 429) break;
 				const retryAfter = Number(response.headers.get("retry-after"));
-				await delay(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1500 * 2 ** attempt);
+				await delay(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 500 * 2 ** attempt);
 			}
 		} finally {
 			release();
 		}
-		if (response === undefined || !response.ok) throw new Error(`platform HTTP ${response?.status ?? "unavailable"}`);
-		const envelope = object(await response.json(), "platform response");
-		if (envelope.code !== "00000")
-			throw new PlatformResponseError(
-				typeof envelope.message === "string" && envelope.message !== ""
-					? envelope.message
-					: `platform code ${String(envelope.code)}`,
+		if (response === undefined) throw new Error("platform HTTP unavailable");
+		if (!response.ok) {
+			const body = (await response.json().catch(() => undefined)) as unknown;
+			if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+				const error = body as Record<string, unknown>;
+				throw new PlatformApiError(
+					response.status,
+					typeof error.code === "string" ? error.code : `http_${response.status}`,
+					typeof error.message === "string" ? error.message : `platform HTTP ${response.status}`,
+					error.detail,
+				);
+			}
+			throw new PlatformApiError(
+				response.status,
+				`http_${response.status}`,
+				`platform HTTP ${response.status}`,
+				body,
 			);
-		return envelope.data;
+		}
+		return response.status === 204 ? undefined : response.json();
 	}
 
 	async listExercises(): Promise<PlatformExerciseSummary[]> {
-		const data = await this.request("/ctf/exercise-list");
-		if (!Array.isArray(data)) throw new Error("exercise list data must be an array");
-		return data.flatMap((categoryValue) => {
-			const category = object(categoryValue, "exercise category");
-			const categoryName = stringValue(category.name, "category.name");
-			if (!Array.isArray(category.corpus)) return [];
-			return category.corpus.map((exerciseValue) => {
-				const exercise = object(exerciseValue, "exercise summary");
-				return {
-					id: numberValue(exercise.id, "exercise.id"),
-					name: stringValue(exercise.name, "exercise.name"),
-					categoryName,
-					category: mapPlatformCategory(categoryName),
-					isOpen: booleanValue(exercise.isOpen),
-					hasSolved: booleanValue(exercise.hasSolved),
-				};
-			});
+		const data = await this.request("/openapi/v1/challenges");
+		if (!Array.isArray(data)) throw new Error("challenge list must be an array");
+		return data.map((value) => {
+			const challenge = object(value, "challenge");
+			const id = stringValue(challenge.unique_code, "challenge.unique_code");
+			const description = stringValue(challenge.description, "challenge.description", "No description supplied.");
+			const category = mapPlatformCategory(`${id} ${description}`);
+			const flagCount = integerValue(challenge.flag_count, "challenge.flag_count");
+			const correctFlagCount = integerValue(challenge.correct_flag_count, "challenge.correct_flag_count");
+			const hasSolved = booleanValue(challenge.is_completed, "challenge.is_completed");
+			return {
+				id,
+				name: id,
+				categoryName: category.toUpperCase(),
+				category,
+				description,
+				difficulty: stringValue(challenge.difficulty, "challenge.difficulty"),
+				level: integerValue(challenge.level, "challenge.level"),
+				totalScore: integerValue(challenge.total_score, "challenge.total_score"),
+				flagCount,
+				correctFlagCount,
+				isOpen: !hasSolved,
+				hasSolved,
+				containerStatus: containerStatus(challenge.container_status),
+				containerAddresses: stringArray(challenge.container_addr, "challenge.container_addr"),
+			};
 		});
 	}
 
-	async exercise(exerciseId: number): Promise<PlatformExerciseDetail> {
-		const doc = object(
-			await this.request(`/ctf/exercise?exerciseId=${encodeURIComponent(exerciseId)}`),
-			"exercise detail",
+	async startExercise(exerciseId: string): Promise<PlatformStartResult> {
+		const query = `?unique_code=${encodeURIComponent(exerciseId)}`;
+		const result = object(
+			await this.request(`/openapi/v1/challenges/start${query}`, { method: "POST" }),
+			"challenge start result",
 		);
 		return {
-			id: numberValue(doc.id, "exercise.id"),
-			name: stringValue(doc.name, "exercise.name"),
-			description: stringValue(doc.description, "exercise.description", "No description supplied."),
-			hasSolved: booleanValue(doc.hasSolved),
-			attachments: parseAttachments(doc.attachment),
-			endpoints: Array.isArray(doc.endpoints) ? doc.endpoints.map(parseEndpoint) : [],
-			isNeedInit: booleanValue(doc.isNeedInit),
-			isNeedCheck: booleanValue(doc.isNeedCheck),
-			...(typeof doc.score === "string" || typeof doc.score === "number" ? { score: String(doc.score) } : {}),
-			...(typeof doc.difficulty === "string" ? { difficulty: doc.difficulty } : {}),
+			exerciseId: stringValue(result.unique_code, "start.unique_code"),
+			containerAddresses: stringArray(result.container_addr, "start.container_addr"),
 		};
 	}
 
-	async buildEnvironment(exerciseId: number): Promise<void> {
-		await this.request("/ctf/build-exercise-env", { method: "POST", body: JSON.stringify({ exerciseId }) });
+	async requestHint(exerciseId: string): Promise<string | undefined> {
+		const result = object(
+			await this.request(`/openapi/v1/challenges/hint?unique_code=${encodeURIComponent(exerciseId)}`),
+			"challenge hint result",
+		);
+		const hint = result.hint;
+		if (hint === null || hint === undefined) return undefined;
+		return stringValue(hint, "hint.hint");
 	}
 
-	async recoverEnvironment(exerciseId: number): Promise<void> {
-		await this.request("/ctf/recover-exercise-env", { method: "POST", body: JSON.stringify({ exerciseId }) });
-	}
-
-	async matchInfo(): Promise<PlatformMatchInfo> {
-		const doc = object(await this.request("/match/notice/match-info"), "match info");
-		return {
-			note: typeof doc.note === "string" ? doc.note : "",
-			rule: typeof doc.rule === "string" ? doc.rule : "",
-		};
-	}
-
-	async overview(): Promise<PlatformOverview> {
-		const doc = object(await this.request("/answer-panel/overview"), "answer panel overview");
-		return {
-			stagePoint: numberValue(doc.stagePoint, "overview.stagePoint"),
-			stageRank: numberValue(doc.stageRank, "overview.stageRank"),
-		};
-	}
-
-	async noticeDetail(id: number): Promise<PlatformNoticeDetail> {
-		const doc = object(await this.request(`/match/notice/detail?id=${encodeURIComponent(id)}`), "notice detail");
-		return {
-			id: numberValue(doc.id, "notice.id"),
-			title: stringValue(doc.title, "notice.title"),
-			content: typeof doc.content === "string" ? doc.content : "",
-			files: parseAttachments(doc.file),
-			...(typeof doc.url === "string" ? { url: doc.url } : {}),
-			...(typeof doc.createdTime === "number" ? { createdTime: doc.createdTime } : {}),
-		};
-	}
-
-	async notices(): Promise<PlatformNotice[]> {
-		const data = await this.request("/match/notice/now-list");
-		if (!Array.isArray(data)) return [];
-		return data.flatMap((value) => {
-			if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
-			const notice = value as Record<string, unknown>;
-			if (typeof notice.id !== "number" || typeof notice.title !== "string") return [];
-			return [
-				{
-					id: notice.id,
-					title: notice.title,
-					content: typeof notice.content === "string" ? notice.content : "",
-					...(typeof notice.createdTime === "number" ? { createdTime: notice.createdTime } : {}),
-				},
-			];
-		});
-	}
-
-	async submitFlag(
-		exerciseId: number,
-		candidate: string,
-	): Promise<{ accepted: boolean; message?: string; remainingAttempts?: number }> {
+	async submitFlag(exerciseId: string, candidate: string): Promise<PlatformSubmitResult> {
 		try {
-			const data = object(
-				await this.request("/answer-panel/answer", {
+			const result = object(
+				await this.request("/openapi/v1/challenges/submit", {
 					method: "POST",
-					body: JSON.stringify({ exerciseId, flag: normalizeFlagCandidate(candidate) }),
+					body: JSON.stringify({ unique_code: exerciseId, flag: normalizeFlagCandidate(candidate) }),
 				}),
-				"answer result",
+				"challenge submit result",
 			);
-			return { accepted: data.isCorrect === true };
-		} catch (error) {
-			if (!(error instanceof PlatformResponseError)) throw error;
-			const message = error.message;
-			const remainingAttempts = remainingAttemptsFromMessage(message);
+			const matched = result.matched_flag_index;
 			return {
-				accepted: false,
-				message,
-				...(remainingAttempts !== undefined ? { remainingAttempts } : {}),
+				accepted: booleanValue(result.correct, "submit.correct"),
+				awarded: integerValue(result.awarded, "submit.awarded"),
+				cumulativeScore: integerValue(result.cumulative_score, "submit.cumulative_score"),
+				correctFlagCount: integerValue(result.correct_flag_count, "submit.correct_flag_count"),
+				totalFlagCount: integerValue(result.total_flag_count, "submit.total_flag_count"),
+				...(typeof matched === "number" && Number.isInteger(matched) ? { matchedFlagIndex: matched } : {}),
+			};
+		} catch (error) {
+			if (!(error instanceof PlatformApiError) || error.code !== "duplicate") throw error;
+			const summary = (await this.listExercises()).find((entry) => entry.id === exerciseId);
+			if (summary === undefined) throw error;
+			return {
+				accepted: true,
+				awarded: 0,
+				cumulativeScore: 0,
+				correctFlagCount: summary.correctFlagCount,
+				totalFlagCount: summary.flagCount,
+				duplicate: true,
+				message: error.message,
 			};
 		}
+	}
+
+	async closeExercise(exerciseId: string): Promise<void> {
+		await this.request(`/openapi/v1/challenges/close?unique_code=${encodeURIComponent(exerciseId)}`, {
+			method: "POST",
+		});
 	}
 }

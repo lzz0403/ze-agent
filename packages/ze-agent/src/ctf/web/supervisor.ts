@@ -341,10 +341,12 @@ export class RunManager implements SupervisorApi {
 
 	async launchPlatform(
 		payload: unknown,
-		liveApi: LiveApiConfig,
-		roleModels: RoleModelNames,
+		liveApi?: LiveApiConfig,
+		roleModels?: RoleModelNames,
 	): Promise<SupervisorLaunchOutcome> {
-		return this.launchConfigured(payload, { liveApi, roleModels });
+		return liveApi === undefined || roleModels === undefined
+			? this.launchConfigured(payload)
+			: this.launchConfigured(payload, { liveApi, roleModels });
 	}
 
 	private async launchConfigured(

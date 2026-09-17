@@ -342,30 +342,44 @@ ze-agent --serve
 - **解题**：选后出现方向 chip（web/pwn/re/crypto/misc/pentest，弹层底部可填可选 target）；消息正文即题目描述，发送 = `POST /api/runs` 启动一次完整运行，消息流里插入 run 卡片（方向、run ID、「打开控制台」链接）。预算与角色模型用设置页默认值；更细的覆盖（flagTemplate/flagCount/预算/角色模型）仍走 CLI 启动。
 - **平台调度**：输入卡上方出现**中心协调器状态胶囊**（平台 host、运行/停止、题目数、同步/启动/停止按钮）；弹层展示题目当前解题阶段和最近调度事件，每 5 秒刷新。此模式下发送消息仍是自由对话。
 
-**平台调度模式**：在设置页填写 `platform`（Server Host、AccessKey、轮询间隔、并发题目数、人工确认阈值）和 `platformModel`，重启 supervisor 后即可启动中心协调器。它通过固定平台 API 获取题目、比赛规则、公告和题面变化，按需启动环境并下载附件。每题先启动一个 `maxTrees: 1` 的聚焦 GoT run：主解题 Agent 先列出并排序多种方向，从最可能方向开始，只为边界明确的下游任务创建子 Agent。聚焦阶段未解出时，协调器自动切换到原有完整多 Agent 森林。题目 Agent 不持有 AccessKey，Flag 只由协调器提交。
+**平台调度模式**：在设置页填写 `platform`（Benchmark Base URL、Benchmark Token、轮询间隔、并发题目数），重启 supervisor 后即可启动中心协调器。它通过 TSec Benchmark 固定 API 获取题目，监控题面、Flag 进度和容器状态，并统一启动/关闭容器和提交 Flag。每题先启动一个 `maxTrees: 1` 的聚焦 GoT run：主解题 Agent 先列出并排序多种方向，从最可能方向开始，只为边界明确的下游任务创建子 Agent。聚焦阶段未收齐全部 Flag 时，协调器自动切换到原有完整多 Agent 森林。题目 Agent 不持有 `BENCHMARK_TOKEN`，也不直接调用平台 API。平台 Hint 会扣分，因此不会自动轮询，只有操作员明确确认后才会获取并注入当前 run。
 
-平台模式的 main/tree/verify 使用设置中的 `platformModel.model`，不再限制具体模型；`baseUrlMode` 可选择 `base` 或 `exact`。持久化状态只记录题目 ID、run ID、候选哈希和提交结果，不保存 AccessKey、模型 API Key 或 Flag 明文。
+平台专用模型网关是可选项。设置页不勾选“使用独立模型网关”时，不写入 `platformModel`，平台 run 直接继承默认模型配置；勾选后，平台 run 的 main/tree/verify 全部使用 `platformModel.model`，并通过其中的 `baseUrl`、`api`、凭证和 `baseUrlMode`（`base` 或 `exact`）访问。持久化状态只记录题目 ID、run ID、Flag 进度、候选哈希和提交结果，不保存 Benchmark Token、模型 API Key 或 Flag 明文。
+
+最小配置如下；`BENCHMARK_BASE_URL`、`BENCHMARK_TOKEN` 和 VPN 信息由 TSecBench 创建跑分任务后下发：
+
+```json
+{
+  "mode": "platform",
+  "platform": {
+    "baseUrl": "<BENCHMARK_BASE_URL>",
+    "benchmarkToken": "<BENCHMARK_TOKEN>",
+    "pollIntervalSec": 30,
+    "maxConcurrentExercises": 3,
+    "autoStartEnvironments": true
+  }
+}
+```
+
+这个配置不含 `platformModel`，因此使用默认模型。只有需要独立网关时才在设置页勾选，或手工添加完整的 `platformModel` 对象。
 
 ### 8.1 平台 API 是怎样接入的
 
-平台接入不是把 AccessKey 塞给 Agent 后让模型自己写 `curl`，而是在 supervisor 内运行确定性的 `PlatformCoordinator`。协调器独占平台 AccessKey，题目 Agent 只看到题面、授权范围、靶机端点、账号、公告约束和已下载附件路径。平台侧上新、公告与题面/hint 变化由协调器轮询，并通过运行控制入口投递到统一黑板。
+平台接入不是把 Benchmark Token 塞给 Agent 后让模型自己写 `curl`，而是在 supervisor 内运行确定性的 `PlatformCoordinator`。协调器独占 Token，题目 Agent 只看到题面、授权范围、VPN 下可直连的容器地址和已由操作员确认获取的 Hint。平台侧上新、题面变化、Flag 进度和容器状态由协调器轮询，并通过运行控制入口投递到统一黑板。
 
 | 平台接口 | ze-agent 中的用途 |
 | --- | --- |
-| `GET /ctf/exercise-list` | 拉取分类和题目，映射为 `web/pwn/re/crypto/misc/pentest`，并用 `hasSolved` 同步真实状态。 |
-| `GET /ctf/exercise?exerciseId=...` | 读取题面、附件、环境状态、靶机 IP/端口、代理映射和账号。 |
-| `POST /ctf/build-exercise-env` | 需要初始化时启动环境，并继续轮询详情直到端点可用。 |
-| `GET /match/notice/now-list` / `detail` | 获取公告；新增公告会推送给所有活跃题目 run。 |
-| `GET /match/notice/match-info` | 获取比赛注意事项与规则，作为解题约束。 |
-| `GET /answer-panel/overview` | 获取阶段得分与排名供控制台展示。 |
-| `POST /answer-panel/answer` | 统一提交实时和终局 Flag；提交前仅剥离标准 `flag{}` 外壳。 |
-| `POST /ctf/recover-exercise-env` | 解出、关闭或重启题目时回收平台环境。 |
+| `GET /openapi/v1/challenges` | 拉取全部题目及题面、难度、分值、Flag 进度、完成状态和容器地址。 |
+| `POST /openapi/v1/challenges/start?unique_code=...` | 启动指定题目的容器；平台最多允许 3 个活跃容器。 |
+| `GET /openapi/v1/challenges/hint?unique_code=...` | 获取会扣分的 Hint；ze-agent 仅在操作员显式确认后调用。 |
+| `POST /openapi/v1/challenges/submit` | 提交 `{ unique_code, flag }`；保留完整 Flag 文本并跟踪多 Flag 进度。 |
+| `POST /openapi/v1/challenges/close?unique_code=...` | 解出、关闭或重启题目时关闭平台容器。 |
 
-客户端固定使用 `/slab-match/api/v1/agent` 和 `X-Agent-AccessKey`，不再保留通用适配器、对比适配器或平台 Skill 生成流程。附件字段同时兼容 `attachment.files[]` 与单附件对象。平台请求串行限速，HTTP 429 按 `Retry-After` 或指数退避重试，网络失败不会误记为 Flag 错误。
+客户端固定使用 `/openapi/v1/challenges` 路由族和 `BENCHMARK_TOKEN` 请求头，不再保留通用适配器、DASCTF 适配、对比适配器或平台 Skill 生成流程。平台请求串行限速，HTTP 429 按 `Retry-After` 或指数退避重试，网络失败不会误记为 Flag 错误；`404/409/503/422` 的错误体按平台的 `{ code, message, detail }` 保留。
 
 每道开放且未解的题启动独立 run。聚焦阶段固定为一棵主树，Scout 的多个方向折叠进同一个主解题提示；失败后回退阶段恢复完整森林预算与原有多 Agent 逻辑。每个 run 使用统一黑板投影：其他树的 observation、受支持结论、note 与 flag 记录对所有 Agent 可见，而记录作者、lineage 和 refill 归属保持不可变。
 
-拿到候选 Flag 后默认立即自动提交。协调器同时监听运行中的候选和终局阶段写入 `forest.json` 的最终 Flag，以归一化内容的 SHA-256 去重；只有已知剩余次数小于等于 `platform.manualReviewRemainingAttempts`（默认 `5`）时才进入 `awaiting-review`。平台返回的 `hasSolved` 是最终真值，本地 Agent 产出 Flag 本身不会把题目标成已解。
+拿到候选 Flag 后由协调器立即通过固定 API 提交。协调器同时监听运行中的候选和终局阶段写入 `forest.json` 的最终 Flag，以完整 Flag 文本（仅去除首尾空白）的 SHA-256 去重。单题可以有多个 Flag：一次正确提交只更新 `correct_flag_count`，必须达到 `flag_count` 才把题目标成已解并关闭容器。平台列表中的 `is_completed` 是最终真值，本地 Agent 产出 Flag 本身不会把题目标成已解；重复正确提交返回的 `409 duplicate` 会通过重新读取进度安全对齐。
 
 ### 8.2 长任务的上下文治理方案
 
@@ -379,7 +393,7 @@ ze-agent --serve
 
 ### 8.3 统一黑板与调度状态
 
-协调器状态持久化到 `.ze-agent/platform/coordinator.json`，记录题目、阶段、run 历史、候选哈希和调度事件，但不保存 AccessKey、模型密钥或 Flag 明文。旧的 `campaign.json` 不再导入，`platform.adapter` 和 `platform.skill` 配置会直接报错，避免静默回到已删除的旧流程。
+协调器状态持久化到 `.ze-agent/platform/coordinator.json`，记录题目、阶段、run 历史、候选哈希和调度事件，但不保存 Benchmark Token、模型密钥或 Flag 明文。旧的 `campaign.json` 不再导入，旧 `platform.adapter`、`platform.skill`、`serverHost`、`accessKey` 等配置会直接报错，避免静默回到已删除的旧流程。
 
 运行内仍以每棵树的不可变记录集保存审计来源，但提示投影会把其他树的有效证据汇入统一黑板视图。Agent 可以读取和使用共享结果，并通过自己的 `submit_turn_result` 继续追加记录；若要把其他树的结果作为最终证明，必须独立复现。资产图仍由 `asset`、`service`、`finding`、`access`、`route`、`credential`、`session` 七类结构化事实生成，执行森林图保留 Agent 父子关系和死亡回溯。
 
@@ -387,7 +401,7 @@ ze-agent --serve
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
 | **对话** | 自由对话 + 输入卡上的模式 chip：对话 / 解题 / 平台调度（中心协调器状态、题目阶段与事件）。 |
-| **设置** | 分类布局编辑 `ze-agentdev.json`，包括模型、预算、固定平台连接和平台专用模型网关；保存时整页校验并留 `.bak`。 |
+| **设置** | 分类布局编辑 `ze-agentdev.json`，包括模型、预算、TSec Benchmark 连接和可选的平台专用模型网关；保存时整页校验并留 `.bak`。 |
 | **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:自由文本用于全局引导，`steer tN/a0 <方向>` 定向一棵树，另支持 `revive`、`wake`、`kill`、`flag accept/reject`、`quit`。若有待答问题，下一行始终优先作为回答，不会被 steer 命令截走。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
@@ -431,17 +445,19 @@ ze-agent --serve
 | `POST /api/chat/sessions/:id/messages` | 发送消息（`{ text }`）→ SSE 流式回帧（`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`）。 |
 | `POST /api/chat/sessions/:id/stop` | 中断该会话当前轮次。 |
 | `DELETE /api/chat/sessions/:id` | 删除会话及其 JSONL 文件。 |
-| `GET /api/platform` | 当前协调器、公告、题目阶段、run 历史、事件和待人工确认候选。 |
+| `GET /api/platform` | 当前协调器、模型路由、题目/Flag/容器状态、run 历史和事件。 |
 | `POST /api/platform/start` | 启动平台同步、环境准备、题目 run 调度和自动交 Flag。 |
 | `POST /api/platform/stop` | 停止后续平台轮询与调度，不删除已有 run。 |
-| `POST /api/platform/sync` | 立即同步题目、公告和平台 `hasSolved` 状态。 |
-| `POST /api/platform/exercises/:id/submit` | 人工确认并提交 `awaiting-review` 候选。 |
+| `POST /api/platform/sync` | 立即同步题目、Flag 进度、题面和容器状态。 |
+| `GET /api/platform/exercises/:id` | 读取一道题的当前协调状态。 |
+| `POST /api/platform/exercises/:id/hint` | 显式购买/获取扣分 Hint，并投递给当前 run。 |
+| `POST /api/platform/exercises/:id/start\|pause\|resume\|close\|restart` | 控制一道题的解题流程。 |
 
-配置文件支持 `mode: "normal" | "platform"`。平台模式只接受固定 API 连接、中央协调策略与平台模型设置，不再从外部清单导入接口，也不再选择适配器。旧文件只要含有 `platform` 仍会推断为平台模式，但旧 `platform.adapter` / `platform.skill` 键会报错，必须删除。
+配置文件支持 `mode: "normal" | "platform"`。平台模式只接受 TSec Benchmark 固定 API 连接和中央协调策略；`platformModel` 完全可选。旧文件只要含有 `platform` 仍会推断为平台模式，但旧平台键会报错，必须迁移到 `baseUrl` 和 `benchmarkToken`。
 
-`platform.maxConcurrentExercises` 可设置为 1–32，默认 2，决定同时处于运行或暂停状态的题目 run 数量。每道题可独立“暂停/恢复/终结/重新启动”：暂停会等待当前正在执行的回合收尾，然后禁止新调度，恢复仍使用原 run；终结会 abort 原 run 并保持“已关闭”，平台轮询不会自动拉起；重新启动才会创建新的 run ID。
+`platform.maxConcurrentExercises` 可设置为 1–3，默认 3，决定同时处于运行或暂停状态的题目 run 数量。每道题可独立“暂停/恢复/终结/重新启动”：暂停会等待当前正在执行的回合收尾，然后禁止新调度，恢复仍使用原 run；终结会 abort 原 run 并关闭容器；重新启动从 focused 阶段创建新的 run ID。
 
-题目生命周期 API 为 `POST /api/platform/exercises/:id/start|pause|resume|close`。`close` 不等同于暂停，终结后的 run 不可恢复。
+题目生命周期 API 为 `POST /api/platform/exercises/:id/start|pause|resume|close|restart`。`close` 不等同于暂停，终结后的 run 不可恢复。
 
 ---
 

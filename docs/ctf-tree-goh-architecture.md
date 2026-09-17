@@ -3329,8 +3329,8 @@ exploitation -> verification transition.
 Retrieval starts from the current host, service, file, function, credential/
 session, or vulnerability-class node and expands only to direct dependencies.
 Every handoff preserves authorization scope, flag format and proof policy,
-remaining platform attempts and review threshold, rejected/submitted candidate
-hashes, confirmed endpoint and credential/session references, current execution
+multi-flag progress, rejected/submitted candidate hashes, confirmed endpoint
+and credential/session references, current execution
 node, hard-wall state, operator directions, and dangerous-operation constraints.
 
 The rule is: **do not replace a long conversation with another long prose
@@ -3339,25 +3339,25 @@ artifact references, and disposable epochs.
 
 ## 23. Fixed-API Central Platform Coordinator
 
-**Status:** implemented. Platform mode deliberately supports one fixed API
-contract. The removed generic adapters and platform-skill execution path are
-not compatibility layers.
+**Status:** implemented. Platform mode deliberately supports the TSec Benchmark
+API contract supplied in `CHALLENGES_API.md`. The removed generic adapters,
+DASCTF paths, and platform-skill execution path are not compatibility layers.
 
 ### 23.1 Trust boundary and monitoring loop
 
-`PlatformCoordinator` is the only component that owns the AccessKey. It polls
-challenge discovery, challenge details, match rules, announcements, and solved
-state; prepares environments; downloads attachments; starts and monitors runs;
-submits candidates; and recovers environments. Challenge agents receive only
-authorized challenge data and local attachment paths. New announcements and
-detail/hint changes are steered into every affected active run.
+`PlatformCoordinator` is the only component that owns the `BENCHMARK_TOKEN`.
+It polls challenge discovery, statements, flag progress, completion, and
+container state; starts and closes environments; starts and monitors runs; and
+submits candidates. Challenge agents receive only authorized challenge data
+and VPN-reachable target addresses. Statement/progress changes are steered into
+the affected active run. Hints are not part of the polling loop because reading
+one costs score; the operator must request each hint explicitly.
 
-The typed client prefixes requests with `/slab-match/api/v1/agent` and sends
-`X-Agent-AccessKey`. It implements exercise discovery/detail, environment
-build/recovery, current announcements and announcement detail, match info,
-score overview, and answer submission. Calls are serialized and HTTP 429
-retries honor `Retry-After` or exponential backoff. Transport failures are
-never recorded as wrong flags.
+The typed client uses `/openapi/v1/challenges` and the `BENCHMARK_TOKEN` header.
+It implements challenge listing, start, explicit hint, submit, and close.
+Calls are serialized and HTTP 429 retries honor `Retry-After` or exponential
+backoff. Structured platform errors (`404`, `409`, `503`, `422`) are preserved,
+and transport failures are never recorded as wrong flags.
 
 ### 23.2 Two-stage solver policy
 
@@ -3367,10 +3367,10 @@ root trees. The root attacks the highest-ranked direction first, reassesses
 after decisive evidence, and may create children only for bounded downstream
 tasks with a concrete deliverable.
 
-If that run ends without an accepted platform flag, the coordinator records
-the attempt and immediately launches `forest` mode with the ordinary full
-multi-agent Tree-GoT budgets. A failed forest run becomes exhausted; operator
-start/restart explicitly returns the challenge to the focused stage.
+If that run ends before every platform flag is accepted, the coordinator
+records the attempt and immediately launches `forest` mode with the ordinary
+full multi-agent Tree-GoT budgets. A failed forest run becomes exhausted;
+operator start/restart explicitly returns the challenge to the focused stage.
 
 ### 23.3 Unified blackboard
 
@@ -3384,25 +3384,32 @@ terminal proof.
 ### 23.4 Submission, persistence, and controls
 
 Live pending candidates and terminal flags use one deduplicated submission
-path. `hasSolved` remains the platform source of truth. Known remaining
-attempts at or below `platform.manualReviewRemainingAttempts` enter
-`awaiting-review`; transport failure defers submission without consuming the
-candidate.
+path. The complete flag text is preserved (only surrounding whitespace is
+trimmed). One challenge may contain multiple flags, so an accepted submission
+updates progress and the solver continues until `correct_flag_count` reaches
+`flag_count`. `is_completed` remains the platform source of truth. A duplicate
+submission is reconciled by reading fresh progress; transport failure defers
+submission without consuming the candidate.
 
 State is stored in `.ze-agent/platform/coordinator.json` and contains challenge
-and run IDs, solver-stage history, candidate hashes, attempt counts, notices,
-and coordinator events. It excludes the AccessKey, model API key, and plaintext
-flags. The control plane exposes coordinator start/stop/sync, per-exercise
-start/pause/resume/close/restart, reviewed submission, match/score/notice/detail
-reads, and attachment caching. `platform.maxConcurrentExercises` limits active
-or paused challenge workflows.
+and run IDs, solver-stage history, multi-flag progress, candidate hashes, and
+coordinator events. It excludes the Benchmark Token, model API key, and
+plaintext flags. The control plane exposes coordinator start/stop/sync,
+per-exercise start/pause/resume/close/restart, state reads, and explicit hint
+requests. `platform.maxConcurrentExercises` is limited to 1–3, matching the
+platform's active-container cap.
+
+`platformModel` is optional. When absent, coordinator launches go through the
+ordinary supervisor path and inherit the default model configuration. When
+present, the coordinator passes its dedicated transport and model to every
+platform solver launch, so those runs must pass through the selected gateway.
 
 ## 24. Removed Platform Adapter Surface
 
-The former portable manifest, generic HTTP client, shadow comparison mode,
-API-document generator, bundled platform instructions, and adapter selection
-settings were deleted. Platform configuration now contains only the
-fixed API connection, coordinator policy, and platform model transport. Adding
-another platform is future source-level work with an explicit typed client and
-test suite; untrusted Markdown is never an executable authenticated API
-contract.
+The former portable manifest, generic HTTP client, DASCTF integration, shadow
+comparison mode, API-document generator, bundled platform instructions, and
+adapter selection settings were deleted. Platform configuration now contains
+only the fixed API connection, coordinator policy, and optional platform model
+transport. Adding another platform is future source-level work with an explicit
+typed client and test suite; untrusted Markdown is never an executable
+authenticated API contract.

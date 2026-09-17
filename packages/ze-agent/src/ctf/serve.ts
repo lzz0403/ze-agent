@@ -81,7 +81,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 
 	const maxConcurrentRuns =
 		resolved.mode === "platform"
-			? (resolved.platform?.maxConcurrentExercises ?? resolved.maxConcurrentRuns ?? 2)
+			? (resolved.platform?.maxConcurrentExercises ?? resolved.maxConcurrentRuns ?? 3)
 			: (resolved.maxConcurrentRuns ?? 2);
 	// The tool-worker layer (docker-worker-plan): bash execution goes through a
 	// local or docker worker; mode/image come from toolWorker.* in ze-agentdev.json.
@@ -125,11 +125,11 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 	});
 	manager.attachControlPlane(controlPlane);
 	let platform: PlatformCoordinator | undefined;
-	if (resolved.mode === "platform" && resolved.platform !== undefined && resolved.platformModel !== undefined) {
+	if (resolved.mode === "platform" && resolved.platform !== undefined) {
 		platform = new PlatformCoordinator({
 			worktree,
 			settings: resolved.platform,
-			model: resolved.platformModel,
+			...(resolved.platformModel !== undefined ? { model: resolved.platformModel } : {}),
 			manager,
 			controlPlane,
 		});

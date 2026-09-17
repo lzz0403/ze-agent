@@ -1,111 +1,138 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-	candidateHash,
-	normalizeFlagCandidate,
-	PlatformApiHttpClient,
-	parseAttachments,
-	remainingAttemptsFromMessage,
-} from "../../../src/ctf/platform/client.ts";
+import { candidateHash, normalizeFlagCandidate, PlatformApiHttpClient } from "../../../src/ctf/platform/client.ts";
 
 const config = {
-	serverHost: "https://ctf.example",
-	accessKey: "secret",
+	baseUrl: "https://benchmark.example",
+	benchmarkToken: "benchmark-secret",
 };
-const response = (data: unknown): Response =>
-	new Response(JSON.stringify({ code: "00000", message: "", data }), { status: 200 });
+const response = (data: unknown, status = 200): Response =>
+	new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 
-describe("platform client", () => {
-	it("supports documented and real attachment shapes", () => {
-		expect(parseAttachments({ files: [{ name: "a.zip", url: "https://files/a", ext: "zip" }] })).toEqual([
-			{ name: "a.zip", url: "https://files/a", extension: "zip" },
-		]);
-		expect(parseAttachments({ name: "b.zip", url: "https://files/b", extension: "zip" })).toEqual([
-			{ name: "b.zip", url: "https://files/b", extension: "zip" },
-		]);
+const challenge = (overrides: Record<string, unknown> = {}) => ({
+	unique_code: "web_sql_injection_01",
+	description: "SQL injection",
+	difficulty: "easy",
+	level: 1,
+	total_score: 100,
+	flag_count: 2,
+	correct_flag_count: 1,
+	is_completed: false,
+	container_status: "available",
+	container_addr: ["10.0.1.5:8080"],
+	...overrides,
+});
+
+describe("TSec Benchmark platform client", () => {
+	it("preserves the complete flag value for the benchmark submit API", () => {
+		expect(normalizeFlagCandidate("  flag{answer}  ")).toBe("flag{answer}");
+		expect(candidateHash("flag{answer}")).not.toBe(candidateHash("answer"));
 	});
 
-	it("normalizes exactly one supported flag wrapper", () => {
-		expect(normalizeFlagCandidate("flag{answer}")).toBe("answer");
-		expect(normalizeFlagCandidate("prefix flag{answer}")).toBe("prefix flag{answer}");
-		expect(candidateHash("flag{answer}")).toBe(candidateHash("answer"));
-	});
-
-	it("extracts the remaining submission count from rejection messages", () => {
-		expect(remainingAttemptsFromMessage("提交flag错误，请重新提交（当前还有43次提交机会）")).toBe(43);
-		expect(remainingAttemptsFromMessage("剩余 5 次机会")).toBe(5);
-		expect(remainingAttemptsFromMessage("wrong flag")).toBeUndefined();
-	});
-
-	it("maps categories and sends the access key only from the coordinator", async () => {
+	it("maps challenge progress and sends BENCHMARK_TOKEN", async () => {
 		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async () =>
-			response([{ name: "Web", corpus: [{ id: 7, name: "demo", isOpen: true, hasSolved: false }] }]),
+			response([challenge()]),
 		);
 		const client = new PlatformApiHttpClient(config, fetch);
+
 		await expect(client.listExercises()).resolves.toEqual([
-			{ id: 7, name: "demo", categoryName: "Web", category: "web", isOpen: true, hasSolved: false },
+			{
+				id: "web_sql_injection_01",
+				name: "web_sql_injection_01",
+				categoryName: "WEB",
+				category: "web",
+				description: "SQL injection",
+				difficulty: "easy",
+				level: 1,
+				totalScore: 100,
+				flagCount: 2,
+				correctFlagCount: 1,
+				isOpen: true,
+				hasSolved: false,
+				containerStatus: "available",
+				containerAddresses: ["10.0.1.5:8080"],
+			},
 		]);
-		expect(fetch.mock.calls[0]?.[1]?.headers).toMatchObject({ "X-Agent-AccessKey": "secret" });
+		expect(String(fetch.mock.calls[0]?.[0])).toBe("https://benchmark.example/openapi/v1/challenges");
+		expect(fetch.mock.calls[0]?.[1]?.headers).toMatchObject({ BENCHMARK_TOKEN: "benchmark-secret" });
+	});
+
+	it("starts, requests a hint, submits, and closes by unique_code", async () => {
+		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async (input) => {
+			const url = String(input);
+			if (url.includes("/start?")) return response({ unique_code: "web/a", container_addr: ["10.0.1.5:8080"] });
+			if (url.includes("/hint?")) return response({ unique_code: "web/a", hint: "try quotes" });
+			if (url.endsWith("/submit"))
+				return response({
+					correct: true,
+					awarded: 50,
+					cumulative_score: 50,
+					correct_flag_count: 1,
+					total_flag_count: 2,
+					matched_flag_index: 0,
+				});
+			if (url.includes("/close?")) return response({ unique_code: "web/a", closed: true });
+			throw new Error(`unexpected request ${url}`);
+		});
+		const client = new PlatformApiHttpClient(config, fetch);
+
+		await expect(client.startExercise("web/a")).resolves.toEqual({
+			exerciseId: "web/a",
+			containerAddresses: ["10.0.1.5:8080"],
+		});
+		await expect(client.requestHint("web/a")).resolves.toBe("try quotes");
+		await expect(client.submitFlag("web/a", " flag{answer} ")).resolves.toMatchObject({
+			accepted: true,
+			correctFlagCount: 1,
+			totalFlagCount: 2,
+			matchedFlagIndex: 0,
+		});
+		await expect(client.closeExercise("web/a")).resolves.toBeUndefined();
+		expect(String(fetch.mock.calls[0]?.[0])).toContain("unique_code=web%2Fa");
+		expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body))).toEqual({
+			unique_code: "web/a",
+			flag: "flag{answer}",
+		});
 	});
 
 	it("retries HTTP 429 without converting it into a flag rejection", async () => {
 		const fetch = vi
 			.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>()
 			.mockResolvedValueOnce(new Response("", { status: 429, headers: { "retry-after": "0.001" } }))
-			.mockResolvedValueOnce(response({ isCorrect: true }));
+			.mockResolvedValueOnce(
+				response({
+					correct: false,
+					awarded: 0,
+					cumulative_score: 0,
+					correct_flag_count: 0,
+					total_flag_count: 1,
+					matched_flag_index: null,
+				}),
+			);
 		const client = new PlatformApiHttpClient(config, fetch);
-		await expect(client.submitFlag(7, "flag{answer}")).resolves.toEqual({ accepted: true });
+		await expect(client.submitFlag("misc_01", "flag{x}")).resolves.toMatchObject({ accepted: false });
 		expect(fetch).toHaveBeenCalledTimes(2);
-		expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toEqual({ exerciseId: 7, flag: "answer" });
 	});
 
-	it("covers the console extras: match-info, overview, notice detail, recover env", async () => {
-		const calls: { url: string; method?: string }[] = [];
-		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(
-			async (input, init) => {
-				const url = String(input);
-				calls.push({ url, ...(init?.method !== undefined ? { method: init.method } : {}) });
-				if (url.endsWith("/match/notice/match-info")) return response({ note: "注意", rule: "规则" });
-				if (url.endsWith("/answer-panel/overview")) return response({ stagePoint: 88.5, stageRank: 7 });
-				if (url.includes("/match/notice/detail?id=501"))
-					return response({
-						id: 501,
-						title: "公告标题",
-						content: "公告内容",
-						isFile: true,
-						file: { files: [{ name: "notice.pdf", url: "https://ctf.example/notice.pdf", ext: "pdf" }] },
-						createdTime: 1780000000000,
-						url: "https://ctf.example/notice.pdf",
-					});
-				if (url.endsWith("/ctf/recover-exercise-env")) return response({});
-				if (url.includes("/ctf/exercise?"))
-					return response({
-						id: 7,
-						name: "demo",
-						description: "d",
-						hasSolved: false,
-						attachment: null,
-						endpoints: [],
-						isNeedInit: false,
-						isNeedCheck: false,
-						score: "100",
-						difficulty: "EASY",
-					});
-				throw new Error(`unexpected request ${url}`);
-			},
+	it("surfaces documented business errors and resolves duplicate submissions from fresh progress", async () => {
+		const invalid = new PlatformApiHttpClient(
+			config,
+			vi.fn(async () => response({ code: "task_not_found", message: "task missing", detail: {} }, 404)),
 		);
-		const client = new PlatformApiHttpClient(config, fetch);
-		await expect(client.matchInfo()).resolves.toEqual({ note: "注意", rule: "规则" });
-		await expect(client.overview()).resolves.toEqual({ stagePoint: 88.5, stageRank: 7 });
-		await expect(client.noticeDetail(501)).resolves.toEqual({
-			id: 501,
-			title: "公告标题",
-			content: "公告内容",
-			files: [{ name: "notice.pdf", url: "https://ctf.example/notice.pdf", extension: "pdf" }],
-			createdTime: 1780000000000,
-			url: "https://ctf.example/notice.pdf",
+		await expect(invalid.listExercises()).rejects.toMatchObject({
+			status: 404,
+			code: "task_not_found",
 		});
-		await expect(client.recoverEnvironment(7)).resolves.toBeUndefined();
-		await expect(client.exercise(7)).resolves.toMatchObject({ id: 7, score: "100", difficulty: "EASY" });
-		expect(calls.find((call) => call.url.endsWith("/ctf/recover-exercise-env"))?.method).toBe("POST");
-	}, 10_000);
+
+		const fetch = vi
+			.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>()
+			.mockResolvedValueOnce(response({ code: "duplicate", message: "already accepted", detail: {} }, 409))
+			.mockResolvedValueOnce(response([challenge({ correct_flag_count: 2, is_completed: true })]));
+		const client = new PlatformApiHttpClient(config, fetch);
+		await expect(client.submitFlag("web_sql_injection_01", "flag{x}")).resolves.toMatchObject({
+			accepted: true,
+			duplicate: true,
+			correctFlagCount: 2,
+			totalFlagCount: 2,
+		});
+	});
 });

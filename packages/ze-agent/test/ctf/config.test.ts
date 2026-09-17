@@ -90,34 +90,40 @@ describe("validation", () => {
 		expect(() => parseZeAgentConfig(JSON.stringify({ mode: "hybrid" }), "test")).toThrow(ConfigError);
 	});
 
-	it("infers platform mode for legacy platform configs", () => {
+	it("infers platform mode for TSec Benchmark configs", () => {
 		const parsed = parseZeAgentConfig(
-			JSON.stringify({ platform: { serverHost: "https://ctf.example", accessKey: "secret" } }),
+			JSON.stringify({ platform: { baseUrl: "https://benchmark.example", benchmarkToken: "secret" } }),
 			"test",
 		);
 		expect(parsed.mode).toBe("platform");
 	});
 
-	it("rejects removed platform adapter and skill settings", () => {
-		for (const removed of [{ adapter: "compare" }, { skill: "platform-old" }]) {
+	it("rejects every removed platform integration key", () => {
+		for (const removed of [
+			{ adapter: "compare" },
+			{ skill: "platform-old" },
+			{ serverHost: "https://old.example" },
+			{ accessKey: "old-secret" },
+		]) {
 			expect(() =>
 				parseZeAgentConfig(
-					JSON.stringify({ platform: { serverHost: "https://ctf.example", accessKey: "secret", ...removed } }),
+					JSON.stringify({
+						platform: { baseUrl: "https://benchmark.example", benchmarkToken: "secret", ...removed },
+					}),
 					"test",
 				),
-			).toThrow(/fixed platform API/);
+			).toThrow(/TSec Benchmark API/);
 		}
 	});
 
-	it("accepts a forced exact k3-256k platform model", () => {
+	it("accepts an optional dedicated platform gateway", () => {
 		const parsed = parseZeAgentConfig(
 			JSON.stringify({
 				platform: {
-					serverHost: "https://ctf.example",
-					accessKey: "secret",
+					baseUrl: "https://benchmark.example",
+					benchmarkToken: "secret",
 					pollIntervalSec: 30,
 					autoStartEnvironments: true,
-					manualReviewRemainingAttempts: 5,
 				},
 				platformModel: {
 					model: "k3-256k",
@@ -129,45 +135,38 @@ describe("validation", () => {
 			}),
 			"test",
 		);
-		expect(parsed.platform?.serverHost).toBe("https://ctf.example");
-		expect(parsed.platform?.manualReviewRemainingAttempts).toBe(5);
+		expect(parsed.platform?.baseUrl).toBe("https://benchmark.example");
 		expect(parsed.platformModel?.model).toBe("k3-256k");
 	});
 
-	it("rejects an out-of-range platform review threshold", () => {
-		expect(() =>
-			parseZeAgentConfig(
-				JSON.stringify({
-					platform: {
-						serverHost: "https://ctf.example",
-						accessKey: "secret",
-						manualReviewRemainingAttempts: 50,
-					},
-				}),
-				"test",
-			),
-		).toThrow(ConfigError);
+	it("uses the default model when platformModel is omitted", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({ platform: { baseUrl: "https://benchmark.example", benchmarkToken: "secret" } }),
+			"test",
+		);
+		expect(parsed.platform).toBeDefined();
+		expect(parsed.platformModel).toBeUndefined();
 	});
 
 	it("accepts and validates the coordinator concurrency limit", () => {
 		const parsed = parseZeAgentConfig(
 			JSON.stringify({
 				platform: {
-					serverHost: "https://ctf.example",
-					accessKey: "secret",
-					maxConcurrentExercises: 4,
+					baseUrl: "https://benchmark.example",
+					benchmarkToken: "secret",
+					maxConcurrentExercises: 3,
 				},
 			}),
 			"test",
 		);
-		expect(parsed.platform?.maxConcurrentExercises).toBe(4);
+		expect(parsed.platform?.maxConcurrentExercises).toBe(3);
 		expect(() =>
 			parseZeAgentConfig(
 				JSON.stringify({
 					platform: {
-						serverHost: "https://ctf.example",
-						accessKey: "secret",
-						maxConcurrentExercises: 0,
+						baseUrl: "https://benchmark.example",
+						benchmarkToken: "secret",
+						maxConcurrentExercises: 4,
 					},
 				}),
 				"test",

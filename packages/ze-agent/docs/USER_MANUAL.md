@@ -417,19 +417,19 @@ The composer carries a dsh-style **mode chip** at its lower left (a pill that op
 - **Solve**: reveals a category chip (`web`/`pwn`/`re`/`crypto`/`misc`/`pentest`; its popup footer takes an optional target). The message body is the challenge description — sending it POSTs `/api/runs` and inserts a run card into the flow (category, run ID, "open console" link). Budgets and role models come from the Settings defaults; finer overrides (`flagTemplate`/`flagCount`/budgets/role models) remain a CLI affair.
 - **Platform Coordinator**: a coordinator status capsule appears above the composer (platform host, running/stopped, exercise count, sync/start/stop buttons); clicking it opens a popup with exercise cards, solver stages, and recent coordinator events. Sending messages in this mode is still free-form chat.
 
-**Platform mode**: enable it and fill in `platform` (Server Host, AccessKey, poll interval, concurrency and review threshold) plus `platformModel` under Settings. The coordinator uses the fixed `/slab-match/api/v1/agent` contract to poll challenges, announcements, match rules, and detail changes. Each challenge first launches one focused GoT solver (`maxTrees: 1`) that ranks multiple directions and may delegate only bounded child tasks. If it ends without an accepted flag, the coordinator automatically launches the original full multi-agent forest. Updates are steered into the run's unified blackboard. Challenge agents never receive the AccessKey; only the coordinator submits flags.
+**Platform mode**: enable it and fill in `platform` (Benchmark Base URL, Benchmark Token, poll interval, and concurrency) under Settings. The coordinator uses the TSec Benchmark `/openapi/v1/challenges` contract to poll challenges, progress, statement changes, and container state. Each challenge first launches one focused GoT solver (`maxTrees: 1`) that ranks multiple directions and may delegate only bounded child tasks. If it ends before every flag is accepted, the coordinator automatically launches the original full multi-agent forest. Updates are steered into the run's unified blackboard. Challenge agents never receive the `BENCHMARK_TOKEN`; only the coordinator starts/closes containers and submits flags. Because the platform charges score for hints, hints are fetched only after explicit operator confirmation.
 
 Choose `mode: "normal"` for ordinary single-challenge or pentest work and `mode: "platform"` for central platform coordination. Files that contain `platform` but no `mode` are read as platform mode. The removed `platform.adapter` and `platform.skill` keys are rejected instead of silently selecting legacy behavior.
 
-Set `platform.maxConcurrentExercises` from 1 to 32 to choose how many exercise runs may be active or paused simultaneously; the default is 2. Per-exercise **Pause** stops new engine scheduling after current in-flight turns settle and **Resume** continues the same run. **Terminate** aborts the run permanently and leaves the exercise closed so polling cannot relaunch it. **Restart** clears that closed state and creates a new run ID.
+Set `platform.maxConcurrentExercises` from 1 to 3 to choose how many exercise runs may be active or paused simultaneously; the default is 3, matching the benchmark's active-container limit. Per-exercise **Pause** stops new engine scheduling after current in-flight turns settle and **Resume** continues the same run. **Terminate** aborts the run permanently and closes the container. **Restart** returns it to the focused stage and creates a new run ID.
 
-Platform mode uses the configured `platformModel.model` for main/tree/verify and accepts `baseUrlMode: "base"` or `"exact"`. Persisted coordinator state contains challenge IDs, run IDs, stage history, candidate hashes, and monitoring events, but no AccessKey, model API key, or plaintext flag.
+The dedicated platform gateway is optional. If **Use dedicated model gateway** is unchecked, no `platformModel` is written and platform solver runs inherit the ordinary default model configuration. If checked, platform mode uses `platformModel.model` for main/tree/verify and routes those runs through its `baseUrl`, `api`, credentials, and `baseUrlMode` (`"base"` or `"exact"`). Persisted coordinator state contains challenge IDs, run IDs, stage history, flag progress, candidate hashes, and monitoring events, but no benchmark token, model API key, or plaintext flag.
 
 | Page | What it does |
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
 | **Chat** | Free-form conversation plus a mode chip on the composer: Chat / Solve / Platform Coordinator (coordinator capsule + exercise stages and events). |
-| **Settings** | Categorized layout editing `ze-agentdev.json`, including the fixed platform connection and platform model gateway. Empty = key not written. Save validates the whole document and keeps `.bak`. Changes apply to the **next launch**. |
+| **Settings** | Categorized layout editing `ze-agentdev.json`, including the TSec Benchmark connection and optional platform model gateway. Empty = key not written. Save validates the whole document and keeps `.bak`. Changes apply to the **next launch**. |
 | **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: free text steers globally, `steer tN/a0 <direction>` targets a tree, and `revive`, `wake`, `kill`, `flag accept/reject`, and `quit` remain commands. A pending engine question always consumes the next line before command or steering dispatch. The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept always offers the slot choice — the tree's open slots listed, defaulting to the declared one when still open), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
@@ -477,18 +477,13 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/chat/sessions/:id/messages` | Send `{ text }` → SSE frames (`text`/`thinking`/`tool_start`/`tool_end`/`done`/`error`). |
 | `POST /api/chat/sessions/:id/stop` | Abort the session's current turn. |
 | `DELETE /api/chat/sessions/:id` | Delete the session and its JSONL file. |
-| `GET /api/platform` | Coordinator state: notices, solver stages, run history, events, and reviewed candidates. |
+| `GET /api/platform` | Coordinator state: model route, challenge progress, container state, solver stages, run history, and events. |
 | `POST /api/platform/start` | Start platform synchronization, environment preparation, solver dispatch, and flag submission. |
 | `POST /api/platform/stop` | Stop future polling and dispatch without deleting existing runs. |
-| `POST /api/platform/sync` | Immediately synchronize challenges, notices, hints, and solved status. |
-| `GET /api/platform/match-info` | Read current match metadata and rules from the fixed platform API. |
-| `GET /api/platform/overview` | Read the current platform scoreboard overview. |
-| `GET /api/platform/notices/:id` | Read one platform notice. |
-| `GET /api/platform/exercises/:id` | Read one challenge's current details and hints. |
+| `POST /api/platform/sync` | Immediately synchronize challenge progress, statements, and container state. |
+| `GET /api/platform/exercises/:id` | Read one challenge's current coordinator state. |
+| `POST /api/platform/exercises/:id/hint` | Explicitly buy/fetch a score-bearing hint and steer it into the active run. |
 | `POST /api/platform/exercises/:id/start\|pause\|resume\|close\|restart` | Control one challenge workflow. |
-| `GET\|POST /api/platform/exercises/:id/attachments` | List cached attachments or refresh them from the platform. |
-| `GET /api/platform/exercises/:id/attachments/:file` | Download one cached challenge attachment. |
-| `POST /api/platform/exercises/:id/submit` | Confirm and submit an `awaiting-review` flag candidate. |
 
 ---
 

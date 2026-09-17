@@ -66,11 +66,10 @@ export interface ToolWorkerSettings {
 }
 
 export interface PlatformSettings {
-	readonly serverHost: string;
-	readonly accessKey: string;
+	readonly baseUrl: string;
+	readonly benchmarkToken: string;
 	readonly pollIntervalSec?: number;
 	readonly autoStartEnvironments?: boolean;
-	readonly manualReviewRemainingAttempts?: number;
 	readonly maxConcurrentExercises?: number;
 }
 
@@ -261,19 +260,24 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			problems.push(`${origin}: "platform" must be an object`);
 		} else {
 			const platform = doc.platform as Record<string, unknown>;
-			const serverHost = platform.serverHost;
-			const accessKey = platform.accessKey;
+			const baseUrl = platform.baseUrl;
+			const benchmarkToken = platform.benchmarkToken;
 			const pollIntervalSec = platform.pollIntervalSec;
 			const autoStartEnvironments = platform.autoStartEnvironments;
-			const manualReviewRemainingAttempts = platform.manualReviewRemainingAttempts;
 			const maxConcurrentExercises = platform.maxConcurrentExercises;
-			if (typeof serverHost !== "string" || !/^https?:\/\/\S+$/.test(serverHost))
-				problems.push(`${origin}: "platform.serverHost" must be an http(s) URL`);
-			if (typeof accessKey !== "string" || accessKey.trim() === "")
-				problems.push(`${origin}: "platform.accessKey" must be a non-empty string`);
-			if (platform.adapter !== undefined || platform.skill !== undefined)
+			if (typeof baseUrl !== "string" || !/^https?:\/\/\S+$/.test(baseUrl))
+				problems.push(`${origin}: "platform.baseUrl" must be an http(s) URL`);
+			if (typeof benchmarkToken !== "string" || benchmarkToken.trim() === "")
+				problems.push(`${origin}: "platform.benchmarkToken" must be a non-empty string`);
+			if (
+				platform.adapter !== undefined ||
+				platform.skill !== undefined ||
+				platform.serverHost !== undefined ||
+				platform.accessKey !== undefined ||
+				platform.manualReviewRemainingAttempts !== undefined
+			)
 				problems.push(
-					`${origin}: "platform.adapter" and "platform.skill" were removed; this build uses the fixed platform API`,
+					`${origin}: legacy platform keys were removed; use baseUrl and benchmarkToken for the TSec Benchmark API`,
 				);
 			if (
 				pollIntervalSec !== undefined &&
@@ -283,46 +287,32 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			if (autoStartEnvironments !== undefined && typeof autoStartEnvironments !== "boolean")
 				problems.push(`${origin}: "platform.autoStartEnvironments" must be boolean`);
 			if (
-				manualReviewRemainingAttempts !== undefined &&
-				(typeof manualReviewRemainingAttempts !== "number" ||
-					!Number.isInteger(manualReviewRemainingAttempts) ||
-					manualReviewRemainingAttempts < 0 ||
-					manualReviewRemainingAttempts > 49)
-			)
-				problems.push(`${origin}: "platform.manualReviewRemainingAttempts" must be an integer from 0 to 49`);
-			if (
 				maxConcurrentExercises !== undefined &&
 				(typeof maxConcurrentExercises !== "number" ||
 					!Number.isInteger(maxConcurrentExercises) ||
 					maxConcurrentExercises < 1 ||
-					maxConcurrentExercises > 32)
+					maxConcurrentExercises > 3)
 			)
-				problems.push(`${origin}: "platform.maxConcurrentExercises" must be an integer from 1 to 32`);
+				problems.push(`${origin}: "platform.maxConcurrentExercises" must be an integer from 1 to 3`);
 			if (
-				typeof serverHost === "string" &&
-				/^https?:\/\/\S+$/.test(serverHost) &&
-				typeof accessKey === "string" &&
-				accessKey.trim() !== "" &&
+				typeof baseUrl === "string" &&
+				/^https?:\/\/\S+$/.test(baseUrl) &&
+				typeof benchmarkToken === "string" &&
+				benchmarkToken.trim() !== "" &&
 				(pollIntervalSec === undefined ||
 					(typeof pollIntervalSec === "number" && Number.isInteger(pollIntervalSec) && pollIntervalSec >= 5)) &&
 				(autoStartEnvironments === undefined || typeof autoStartEnvironments === "boolean") &&
-				(manualReviewRemainingAttempts === undefined ||
-					(typeof manualReviewRemainingAttempts === "number" &&
-						Number.isInteger(manualReviewRemainingAttempts) &&
-						manualReviewRemainingAttempts >= 0 &&
-						manualReviewRemainingAttempts <= 49)) &&
 				(maxConcurrentExercises === undefined ||
 					(typeof maxConcurrentExercises === "number" &&
 						Number.isInteger(maxConcurrentExercises) &&
 						maxConcurrentExercises >= 1 &&
-						maxConcurrentExercises <= 32))
+						maxConcurrentExercises <= 3))
 			) {
 				config.platform = {
-					serverHost,
-					accessKey,
+					baseUrl,
+					benchmarkToken,
 					...(typeof pollIntervalSec === "number" ? { pollIntervalSec } : {}),
 					...(typeof autoStartEnvironments === "boolean" ? { autoStartEnvironments } : {}),
-					...(typeof manualReviewRemainingAttempts === "number" ? { manualReviewRemainingAttempts } : {}),
 					...(typeof maxConcurrentExercises === "number" ? { maxConcurrentExercises } : {}),
 				};
 			}

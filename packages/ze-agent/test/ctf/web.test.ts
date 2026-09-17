@@ -30,50 +30,49 @@ async function fixtureRun(): Promise<{ runID: string; forest: Forest; store: Bla
 	return { runID, forest: await store.loadForest(), store };
 }
 
-/** Full coordinator stub for the fixed-platform console routes (web/api.ts). */
+/** Full coordinator stub for the TSec Benchmark console routes (web/api.ts). */
 function platformStub({
 	controlExercise,
-	attachmentPath,
+	requestHint,
 }: {
 	controlExercise?: PlatformCoordinatorApi["controlExercise"];
-	attachmentPath?: PlatformCoordinatorApi["attachmentPath"];
+	requestHint?: PlatformCoordinatorApi["requestHint"];
 }): PlatformCoordinatorApi {
 	return {
 		view: () => ({
-			version: 2,
-			serverHost: "https://ctf.example",
+			version: 3,
+			baseUrl: "https://benchmark.example",
+			modelRoute: "default",
 			running: true,
-			notices: [],
-			exercises: {},
+			exercises: {
+				web_sql_01: {
+					exerciseId: "web_sql_01",
+					category: "web",
+					categoryName: "WEB",
+					name: "SQL challenge",
+					description: "find both flags",
+					difficulty: "easy",
+					level: 1,
+					totalScore: 100,
+					flagCount: 2,
+					correctFlagCount: 0,
+					containerStatus: "available",
+					containerAddresses: ["10.0.1.5:8080"],
+					status: "running",
+					runID: "run-focused",
+					submissions: [],
+					acceptedFlagHashes: [],
+					solverStage: "focused",
+					runHistory: [],
+				},
+			},
 			events: [],
 		}),
 		start: async () => ({ ok: true }),
 		stop: async () => ({ ok: true }),
 		sync: async () => ({ ok: true }),
 		controlExercise: controlExercise ?? (async () => ({ ok: true })),
-		submitReviewed: async () => ({ ok: true }),
-		matchInfo: async () => ({ note: "注意", rule: "规则" }),
-		overview: async () => ({ stagePoint: 88.5, stageRank: 7 }),
-		noticeDetail: async (id: number) => ({
-			id,
-			title: "公告",
-			content: "",
-			files: [{ name: "notice.pdf", url: "https://ctf.example/notice.pdf" }],
-		}),
-		exerciseDetail: async (id: number) => ({
-			id,
-			name: "ex",
-			description: "",
-			hasSolved: false,
-			attachments: [],
-			endpoints: [],
-			isNeedInit: false,
-			isNeedCheck: false,
-			score: "100",
-		}),
-		listAttachments: async () => [{ name: "handout.zip", size: 3, updatedAt: 1 }],
-		downloadAttachments: async () => [{ name: "handout.zip", size: 3, updatedAt: 1 }],
-		attachmentPath: attachmentPath ?? (async () => undefined),
+		requestHint: requestHint ?? (async () => ({ ok: true, hint: "look at the alternate route" })),
 	};
 }
 
@@ -356,59 +355,46 @@ describe("F6 web control plane", () => {
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
 		controlPlane.registerPlatform(platformStub({ controlExercise }));
 		for (const action of ["start", "pause", "resume", "close", "restart"] as const) {
-			const response = await fetch(`${controlPlane.url}/api/platform/exercises/7/${action}`, {
+			const response = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01/${action}`, {
 				method: "POST",
 			});
 			expect(response.status).toBe(200);
 		}
 		expect(controlExercise.mock.calls).toEqual([
-			[7, "start"],
-			[7, "pause"],
-			[7, "resume"],
-			[7, "close"],
-			[7, "restart"],
+			["web_sql_01", "start"],
+			["web_sql_01", "pause"],
+			["web_sql_01", "resume"],
+			["web_sql_01", "close"],
+			["web_sql_01", "restart"],
 		]);
 	});
 
-	it("serves fixed-platform coordinator reads (match-info / overview / notice + exercise detail)", async () => {
+	it("serves coordinator state and challenge detail", async () => {
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
 		controlPlane.registerPlatform(platformStub({}));
-		const matchInfo = await fetch(`${controlPlane.url}/api/platform/match-info`);
-		expect(matchInfo.status).toBe(200);
-		expect(await matchInfo.json()).toEqual({ note: "注意", rule: "规则" });
-		const overview = await fetch(`${controlPlane.url}/api/platform/overview`);
-		expect(overview.status).toBe(200);
-		expect(await overview.json()).toEqual({ stagePoint: 88.5, stageRank: 7 });
-		const notice = await fetch(`${controlPlane.url}/api/platform/notices/501`);
-		expect(notice.status).toBe(200);
-		expect(await notice.json()).toMatchObject({ id: 501, title: "公告", files: [{ name: "notice.pdf" }] });
-		const detail = await fetch(`${controlPlane.url}/api/platform/exercises/7`);
+		const state = await fetch(`${controlPlane.url}/api/platform`);
+		expect(state.status).toBe(200);
+		expect(await state.json()).toMatchObject({ version: 3, modelRoute: "default" });
+		const detail = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01`);
 		expect(detail.status).toBe(200);
-		expect(await detail.json()).toMatchObject({ id: 7, name: "ex", score: "100" });
+		expect(await detail.json()).toMatchObject({
+			exerciseId: "web_sql_01",
+			name: "SQL challenge",
+			flagCount: 2,
+		});
 	});
 
-	it("serves cached exercise attachments and re-downloads them", async () => {
-		const cached = join(worktree, "handout.zip");
-		await writeFile(cached, "zip");
+	it("requests score-bearing hints through an explicit platform action", async () => {
+		const requestHint = vi.fn(async () => ({ ok: true, hint: "look at the alternate route" }));
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
-		controlPlane.registerPlatform(
-			platformStub({
-				attachmentPath: async (_exerciseId, name) => (name === "handout.zip" ? cached : undefined),
-			}),
-		);
-		const download = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments`, { method: "POST" });
-		expect(download.status).toBe(200);
-		expect(await download.json()).toEqual({ files: [{ name: "handout.zip", size: 3, updatedAt: 1 }] });
-		const list = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments`);
-		expect(list.status).toBe(200);
-		const file = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments/handout.zip`);
-		expect(file.status).toBe(200);
-		expect(file.headers.get("content-disposition")).toContain("handout.zip");
-		expect(await file.text()).toBe("zip");
-		const missing = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments/missing.bin`);
-		expect(missing.status).toBe(404);
-		const traversal = await fetch(`${controlPlane.url}/api/platform/exercises/7/attachments/..%2Fsecret`);
-		expect(traversal.status).toBe(404);
+		controlPlane.registerPlatform(platformStub({ requestHint }));
+
+		const response = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01/hint`, {
+			method: "POST",
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ ok: true, hint: "look at the alternate route" });
+		expect(requestHint).toHaveBeenCalledWith("web_sql_01");
 	});
 
 	it("rejects non-localhost binding without explicit remote mode and token", async () => {
