@@ -514,10 +514,10 @@ describe("/api/worker/control", () => {
 			},
 		};
 		const settings = {
-			get: async () => ({ path: "ze-agent.json", exists: true, config: { model: "m" }, problems: [] }),
+			get: async () => ({ path: "ze-agentdev.json", exists: true, config: { model: "m" }, problems: [] }),
 			put: async (doc: unknown) => {
 				puts.push(doc);
-				return { ok: true as const, path: "ze-agent.json" };
+				return { ok: true as const, path: "ze-agentdev.json" };
 			},
 		};
 		return { calls, puts, workers, settings, status };

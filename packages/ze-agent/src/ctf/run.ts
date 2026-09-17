@@ -427,7 +427,7 @@ export class InteractiveConsole {
 // Live model wiring
 // ---------------------------------------------------------------------------
 
-/** Endpoint/credential overrides from ze-agent.json (§14.18). */
+/** Endpoint/credential overrides from ze-agentdev.json (§14.18). */
 export interface LiveApiConfig {
 	readonly baseUrl?: string;
 	/** "exact" treats baseUrl as the complete request URL and appends no protocol path. */
@@ -481,7 +481,7 @@ function resolveWireProtocol(api?: LiveApiConfig): "anthropic" | "openai" {
 
 /**
  * Build the live Models registry from the endpoint configured through
- * ze-agent.json (`model`, `baseUrl`, `api`, `token`, `credentials`, and the
+ * ze-agentdev.json (`model`, `baseUrl`, `api`, `token`, `credentials`, and the
  * role overrides) with ZE_* env as the next fallback (§14.18). The endpoint
  * speaks either the Anthropic messages protocol (default, e.g. the shipped
  * Kimi endpoint) or the OpenAI chat/completions protocol (`api: "openai"`,

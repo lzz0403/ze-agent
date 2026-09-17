@@ -25,8 +25,8 @@ await cp(resolve(source, "app.css"), resolve(output, "app.css"));
 // filesystem), so serveUi and config.ts fall back to these generated modules.
 // They are committed so type-checks pass on a fresh checkout; regenerated on
 // every `npm run build`.
-const version =
-	(JSON.parse(await readFile(resolve(root, "package.json"), "utf8")).version ?? "0.0.0");
+const packageMetadata = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
+const version = packageMetadata.piConfig?.displayVersion ?? packageMetadata.version ?? "0.0.0";
 const files = {
 	"index.html": await readFile(resolve(output, "index.html"), "utf8"),
 	"app.js": await readFile(resolve(output, "app.js"), "utf8"),

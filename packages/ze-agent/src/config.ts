@@ -8,7 +8,12 @@ const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
 interface PackageMetadata {
 	readonly version?: string;
-	readonly piConfig?: { readonly name?: string; readonly configDir?: string };
+	readonly piConfig?: {
+		readonly name?: string;
+		readonly configDir?: string;
+		readonly configFile?: string;
+		readonly displayVersion?: string;
+	};
 }
 
 let metadata: PackageMetadata = {};
@@ -21,7 +26,8 @@ try {
 export const APP_NAME = metadata.piConfig?.name ?? "ze-agent";
 export const APP_TITLE = "澤agent";
 export const CONFIG_DIR_NAME = metadata.piConfig?.configDir ?? ".ze-agent";
-export const VERSION = metadata.version ?? EMBEDDED_VERSION;
+export const CONFIG_FILE_NAME = metadata.piConfig?.configFile ?? "ze-agentdev.json";
+export const VERSION = metadata.piConfig?.displayVersion ?? metadata.version ?? EMBEDDED_VERSION;
 export const ENV_AGENT_DIR = "ZE_AGENT_DIR";
 
 export function getAgentDir(): string {

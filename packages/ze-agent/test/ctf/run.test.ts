@@ -365,7 +365,7 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 		vi.unstubAllEnvs();
 	});
 
-	it("ze-agent.json token/baseUrl win over env and defaults", () => {
+	it("ze-agentdev.json token/baseUrl win over env and defaults", () => {
 		vi.stubEnv("ZE_KIMI_TOKEN", undefined);
 		vi.stubEnv("SPIKE_KIMI_TOKEN", undefined);
 		vi.stubEnv("ZE_KIMI_CREDENTIALS", "C:/nonexistent/creds.json");

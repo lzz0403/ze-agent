@@ -73,11 +73,13 @@ npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运�
 
 ## 3. 首次启动与配置
 
-### 3.1 配置文件 `ze-agent.json`
+### 3.1 配置文件 `ze-agentdev.json`
 
-首次启动时,如果任何地方都没有配置(没有 `--config`、没有 `<cwd>/ze-agent.json`、没有用户级文件),ze-agent 会**自动播种 `~/.ze-agent/ze-agent.json`**。生成的文件**刻意不含凭证**——请自行添加。可以直接编辑该文件,也可以用 web **设置页**(带校验,保存自动留 `.bak`)。
+首次启动时,如果任何地方都没有配置(没有 `--config`、没有 `<cwd>/ze-agentdev.json`、没有用户级文件),ze-agent 会**自动播种 `~/.ze-agent/ze-agentdev.json`**。生成的文件**刻意不含凭证**——请自行添加。可以直接编辑该文件,也可以用 web **设置页**(带校验,保存自动留 `.bak`)。
 
-发现顺序:`--config <路径>` → `<cwd>/ze-agent.json` → `~/.ze-agent/ze-agent.json`。可直接复制 `packages/ze-agent/ze-agent.example.json`。
+发现顺序:`--config <路径>` → `<cwd>/ze-agentdev.json` → `~/.ze-agent/ze-agentdev.json`。可直接复制 `packages/ze-agent/ze-agentdev.example.json`。
+
+开发版不会自动读取旧的 `ze-agent.json`；如需沿用其中仍然有效的字段，请手动迁移到 `ze-agentdev.json`，并删除已经下线的 `platform.adapter` / `platform.skill`。
 
 ### 3.2 全部字段
 
@@ -99,7 +101,7 @@ npm run build:binary        # → dist/ze-agent(.exe)——单文件,内嵌运�
 ### 3.3 优先级与环境变量
 
 ```
-CLI --model  >  ze-agent.json  >  ZE_* 环境变量  >  内置默认
+CLI --model  >  ze-agentdev.json  >  ZE_* 环境变量  >  内置默认
 ```
 
 | 环境变量 | 含义 |
@@ -263,14 +265,14 @@ WebSocket target — tunneling via wsrx: wss://ctf.xidian.edu.cn/api/traffic/<to
 ### 5.6 Worktree——在项目文件夹里运行
 
 ze-agent 把**启动时所在的工作目录**当作 worktree，它决定三件事:`.ctf/` 建在哪、
-`ze-agent.json` 从哪发现(worktree 里的文件优先于用户级)、以及所有 agent 工具
+`ze-agentdev.json` 从哪发现(worktree 里的文件优先于用户级)、以及所有 agent 工具
 (`bash`、`read`、`write`、`edit`)的工作目录。
 
 ```bash
 cd /path/to/your-project
 ze-agent --serve                 # 或:ze-agent --target <url>
 # run 产物落在 /path/to/your-project/.ctf/<runID>/
-# /path/to/your-project/ze-agent.json(可选)覆盖 ~/.ze-agent 的设置
+# /path/to/your-project/ze-agentdev.json(可选)覆盖 ~/.ze-agent 的设置
 # 树 agent 以你的项目文件夹为 cwd 工作
 ```
 
@@ -332,7 +334,7 @@ ze-agent --serve
 
 ## 8. Web 界面逐页说明
 
-**“对话”页**（`#/chat`）是整个控制面的主入口：左侧会话列表（服务端多会话，JSONL 持久化在 `<worktree>/.ze-agent/chat-sessions/`），右侧 748px 消息列 + 吸底输入卡。助手默认挂载 `bash / read / write / edit` 工具直接操作当前工作目录，思考过程与工具调用默认折叠成单行，点击展开 IN/OUT 详情。模型按 ze-agent.json 的 `model`/`baseUrl`/`token` 解析，每次发送重新读取——设置页改模型立即生效。bash 有危险命令拦截（`rm -rf /`、fork bomb 等），`.ze-agent/chat-sessions/` 对工具封闭。
+**“对话”页**（`#/chat`）是整个控制面的主入口：左侧会话列表（服务端多会话，JSONL 持久化在 `<worktree>/.ze-agent/chat-sessions/`），右侧 748px 消息列 + 吸底输入卡。助手默认挂载 `bash / read / write / edit` 工具直接操作当前工作目录，思考过程与工具调用默认折叠成单行，点击展开 IN/OUT 详情。模型按 ze-agentdev.json 的 `model`/`baseUrl`/`token` 解析，每次发送重新读取——设置页改模型立即生效。bash 有危险命令拦截（`rm -rf /`、fork bomb 等），`.ze-agent/chat-sessions/` 对工具封闭。
 
 输入卡左下角是**模式 chip**（dsh 风格胶囊，点开上开弹层选择）：
 
@@ -385,7 +387,7 @@ ze-agent --serve
 | --- | --- |
 | **运行(首页)** | 全部 run,带状态徽章(active / alive / dead / completed)和 flag;每张卡片还显示开始时间和总耗时(进行中的实时跳动)。活跃 run 点进控制台;已结束的点进森林页。有待答问题会在顶部出卡片。 |
 | **对话** | 自由对话 + 输入卡上的模式 chip：对话 / 解题 / 平台调度（中心协调器状态、题目阶段与事件）。 |
-| **设置** | 分类布局编辑 `ze-agent.json`，包括模型、预算、固定平台连接和平台专用模型网关；保存时整页校验并留 `.bak`。 |
+| **设置** | 分类布局编辑 `ze-agentdev.json`，包括模型、预算、固定平台连接和平台专用模型网关；保存时整页校验并留 `.bak`。 |
 | **控制台 → 控制台 tab** | 实时事件流(SSE)+ 进度快照 + 输入行:自由文本用于全局引导，`steer tN/a0 <方向>` 定向一棵树，另支持 `revive`、`wake`、`kill`、`flag accept/reject`、`quit`。若有待答问题，下一行始终优先作为回答，不会被 steer 命令截走。页头显示开始时间、结束时间和总耗时(进行中每秒跳动)。flag 确认面板列出待确认候选,带「确认」「拒绝」按钮(拒绝会弹出理由输入),实时刷新;多 flag run 在面板上方按树分组显示 `flag1..flagN` 槽位网格(每棵树 N/M 进度,已确认槽带 host:port/服务/漏洞上下文;确认时总是提供槽位选择——列出该树空槽,声明槽仍空时默认沿用),待确认候选带树归属与软上下文。快捷按钮:改预算、Abort。引擎待答问题以表单呈现。 |
 | **控制台 → 森林 tab** | agent 树形图(每个节点带 state 和 idea 状态)+ 黑板记录流(最新在前);死 idea 卡片上有 **Revive** 按钮。 |
 | **控制台 → 产物 tab** | `writeup.md` 和 `exploit/ mirror/ source/ local-lab/` 下的所有文件,可查看可下载。 |
@@ -419,8 +421,8 @@ ze-agent --serve
 | `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → 作废候选(默认理由 `no reason given`)并唤醒提交者。 |
 | `POST /api/runs/:id/budgets` | 预算覆盖 → 重新解析,下一次准入生效。 |
 | `POST /api/runs/:id/abort` | 根 `AbortController`,run 以 aborted 结束。 |
-| `GET /api/settings` | 当前生效的 `ze-agent.json`(含路径、问题)。 |
-| `PUT /api/settings` | 校验并原子重写 `ze-agent.json`(留 `.bak`)。 |
+| `GET /api/settings` | 当前生效的 `ze-agentdev.json`(含路径、问题)。 |
+| `PUT /api/settings` | 校验并原子重写 `ze-agentdev.json`(留 `.bak`)。 |
 | `GET /api/skills` | 用户技能索引(含诊断)。 |
 | `GET /api/skills/:name` | 单个技能正文。 |
 | `GET /api/chat/sessions` | 对话页会话列表（标题 + 更新时间）。 |
@@ -465,7 +467,7 @@ exploit/  mirror/  source/  local-lab/   # agent 的产物分类目录
 `ze-agent-attack:latest` = Kali Rolling 工具链(nmap、ffuf、sqlmap、nikto、hydra、john/hashcat、pwntools、impacket、gdb、binwalk、msfconsole、openvpn……)+ Node 24 + ze-agent。### Compose 一键起(攻击端 + 靶机同网)
 
 工作区根目录自带 `docker-compose.yml`(agent + 靶机 + `ze-net` 网络)和
-`workspace/ze-agent.json`(已预填,凭证留给你自己加):
+`workspace/ze-agentdev.json`(已预填,凭证留给你自己加):
 
 ```bash
 docker compose up -d                    # 攻击端 + 可赢靶机
@@ -497,7 +499,7 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 
 - **VPN 靶场(HTB/THM)**:openvpn 在**容器内**起——加 `--device /dev/net/tun`(上面的 caps 本来就是 nmap 需要的)。
 - **reverse shell**:映射监听端口 `-p 9000:9000`,回连地址填**宿主机** IP。
-- **凭证**:随挂载的 `ze-agent.json` 传入,或 `-e ZE_KIMI_TOKEN`;**绝不**把 token 打进镜像。
+- **凭证**:随挂载的 `ze-agentdev.json` 传入,或 `-e ZE_KIMI_TOKEN`;**绝不**把 token 打进镜像。
 
 ---
 
@@ -505,7 +507,7 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 
 | 方式 | 你提供 | 对方需要 |
 | --- | --- | --- |
-| 二进制 | `ze-agent(.exe)` + `ze-agent.example.json` | 把示例改名为 `ze-agent.json`,填**自己的**凭证;可选 `~/.ze-agent/skills/`。然后 `ze-agent --serve`。 |
+| 二进制 | `ze-agent(.exe)` + `ze-agentdev.example.json` | 把示例改名为 `ze-agentdev.json`,填**自己的**凭证;可选 `~/.ze-agent/skills/`。然后 `ze-agent --serve`。 |
 | Docker 镜像 | `docker save ze-agent-attack \| gzip > ze-agent-attack.tar.gz` | `docker load` 后 `docker run … ze-agent-attack --serve`。含完整工具链。 |
 
 给对方的三条须知:凭证**各用各的**(绝不分享 token);只在授权目标上使用,且在容器或专用一次性机器里跑(ze-agent 无沙盒——scope 钩子是合规闸,不是沙箱);同机多实例记得改 `webPort`。
@@ -524,7 +526,7 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 
 ## 14. 故障排查与常见问题
 
-**`no live model configured`** —— 没找到 token。在 `ze-agent.json` 配置 `credentials`/`token`(或 `ZE_KIMI_TOKEN`),检查 `baseUrl`,确认凭证文件未过期。
+**`no live model configured`** —— 没找到 token。在 `ze-agentdev.json` 配置 `credentials`/`token`(或 `ZE_KIMI_TOKEN`),检查 `baseUrl`,确认凭证文件未过期。
 
 **run 闲着没有新记录** —— 停滞的链会被巡逻自动唤醒(最多等一个 `patrolIntervalSec`)。也可以手动唤醒指定 agent:控制台输入 `wake t1/a2`,或用唤醒表单。
 
@@ -542,4 +544,4 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 
 **冤枉死了一条好链** —— 这正是 `revive` 的用途:CLI、控制台输入行或死卡片按钮,`revive <recordID> <理由>`。复活不级联,且会写进最终 writeup。
 
-**token 存在哪?** 只在你的 `ze-agent.json`(`token`)或它指向的凭证文件里——绝不进运行产物、黑板或二进制。
+**token 存在哪?** 只在你的 `ze-agentdev.json`(`token`)或它指向的凭证文件里——绝不进运行产物、黑板或二进制。

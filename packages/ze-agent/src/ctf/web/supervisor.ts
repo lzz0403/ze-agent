@@ -268,7 +268,7 @@ export class RunManager implements SupervisorApi {
 	}
 
 	/**
-	 * Re-resolve the settings file (ze-agent.json) before every launch. The
+	 * Re-resolve the settings file (ze-agentdev.json) before every launch. The
 	 * original config path and CLI budget flags are retained so hot reload uses
 	 * the same source and precedence as supervisor boot. When the file is absent
 	 * or invalid, the boot-time options remain the fallback.

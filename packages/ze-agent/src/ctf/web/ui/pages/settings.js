@@ -4,7 +4,7 @@
  *
  * 分类：通用 / 模型与 API / 预算 / 平台（中心协调器连接与专用模型）/ 技能库。
  *
- * 保存仍是 ze-agent.json 整体替换（PUT /api/settings）：token 三态
+ * 保存仍是 ze-agentdev.json 整体替换（PUT /api/settings）：token 三态
  * （keep/replace/remove），平台 AccessKey/API Key 留空保持现值，
  * 写入前经完整校验。
  */
@@ -139,7 +139,7 @@ export async function mount(el) {
 			try {
 				workerData = await post("/api/worker/control", { action });
 				renderWorkerStatus(workerData);
-				// 开关已即时写入 ze-agent.json；同步本地快照，避免「保存设置」回写旧 mode。
+				// 开关已即时写入 ze-agentdev.json；同步本地快照，避免「保存设置」回写旧 mode。
 				config.toolWorker = { ...(config.toolWorker ?? {}), mode: workerData.mode };
 				toast(done);
 			} catch (error) {
@@ -456,7 +456,7 @@ export async function mount(el) {
 				{},
 				h("div", { class: "eyebrow" }, "Settings"),
 				h("h2", {}, "设置"),
-				h("p", { class: "subtitle" }, "分类管理 ze-agent.json；保存为整体替换（敏感字段留空保持现值），写入前经完整校验。"),
+				h("p", { class: "subtitle" }, "分类管理 ze-agentdev.json；保存为整体替换（敏感字段留空保持现值），写入前经完整校验。"),
 			),
 		),
 		form,

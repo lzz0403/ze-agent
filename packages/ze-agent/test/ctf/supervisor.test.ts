@@ -186,7 +186,7 @@ async function makeRig(
 		maxConcurrentRuns,
 		skills: [],
 		live: { models, model },
-		configPath: join(worktree, "ze-agent.json"),
+		configPath: join(worktree, "ze-agentdev.json"),
 	});
 	const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
 	manager.attachControlPlane(plane);
@@ -260,7 +260,7 @@ describe("supervisor launches (§13.9)", () => {
 		const { manager, plane } = await makeRig({}, 1);
 		try {
 			await writeFile(
-				join(worktree, "ze-agent.json"),
+				join(worktree, "ze-agentdev.json"),
 				JSON.stringify({ budgets: { maxTrees: 3, maxTotalNodes: 30 }, maxConcurrentRuns: 2 }),
 			);
 
@@ -283,7 +283,7 @@ describe("supervisor launches (§13.9)", () => {
 	}, 30_000);
 
 	it("reloads an explicit config path while preserving CLI budget precedence", async () => {
-		const configPath = join(worktree, "config", "custom-ze-agent.json");
+		const configPath = join(worktree, "config", "custom-ze-agentdev.json");
 		await mkdir(join(worktree, "config"), { recursive: true });
 		await writeFile(
 			configPath,
@@ -351,7 +351,7 @@ describe("supervisor launches (§13.9)", () => {
 			budgets: TEST_BUDGETS,
 			maxConcurrentRuns: 1,
 			skills: [],
-			configPath: join(worktree, "ze-agent.json"),
+			configPath: join(worktree, "ze-agentdev.json"),
 		});
 		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
 		manager.attachControlPlane(plane);
@@ -362,7 +362,7 @@ describe("supervisor launches (§13.9)", () => {
 
 			// The user then writes credentials through the settings surface…
 			await writeFile(
-				join(worktree, "ze-agent.json"),
+				join(worktree, "ze-agentdev.json"),
 				JSON.stringify({ model: "k3", baseUrl: "http://127.0.0.1:1", token: "tok" }),
 			);
 			// …and the very next launch resolves them — no restart needed.
@@ -546,16 +546,16 @@ describe("supervisor launches (§13.9)", () => {
 // ---------------------------------------------------------------------------
 
 describe("settings store (§13.9)", () => {
-	it("round-trips ze-agent.json and keeps a .bak of the previous generation", async () => {
-		await writeFile(join(worktree, "ze-agent.json"), JSON.stringify({ budgets: { maxTrees: 3 }, webPort: 4444 }));
+	it("round-trips ze-agentdev.json and keeps a .bak of the previous generation", async () => {
+		await writeFile(join(worktree, "ze-agentdev.json"), JSON.stringify({ budgets: { maxTrees: 3 }, webPort: 4444 }));
 		const store = createSettingsStore({
 			cwd: worktree,
-			userConfigPath: join(worktree, "user-home", "ze-agent.json"),
+			userConfigPath: join(worktree, "user-home", "ze-agentdev.json"),
 		});
 
 		const before = (await store.get()) as { path: string; exists: boolean; config: { budgets?: object } };
 		expect(before.exists).toBe(true);
-		expect(before.path).toBe(join(worktree, "ze-agent.json"));
+		expect(before.path).toBe(join(worktree, "ze-agentdev.json"));
 		expect(before.config.budgets).toEqual({ maxTrees: 3 });
 
 		const put = await store.put({ budgets: { maxTrees: 5 }, model: "k3" });
@@ -564,15 +564,15 @@ describe("settings store (§13.9)", () => {
 		expect(after.config.budgets).toEqual({ maxTrees: 5 });
 		expect(after.config.model).toBe("k3");
 
-		const bak = JSON.parse(await readFile(`${join(worktree, "ze-agent.json")}.bak`, "utf8")) as {
+		const bak = JSON.parse(await readFile(`${join(worktree, "ze-agentdev.json")}.bak`, "utf8")) as {
 			budgets: object;
 		};
 		expect(bak.budgets).toEqual({ maxTrees: 3 });
 	});
 
 	it("rejects an invalid document with the full problem list and leaves the file untouched", async () => {
-		await writeFile(join(worktree, "ze-agent.json"), JSON.stringify({ budgets: { maxTrees: 5 } }));
-		const store = createSettingsStore({ cwd: worktree, userConfigPath: join(worktree, "u", "ze-agent.json") });
+		await writeFile(join(worktree, "ze-agentdev.json"), JSON.stringify({ budgets: { maxTrees: 5 } }));
+		const store = createSettingsStore({ cwd: worktree, userConfigPath: join(worktree, "u", "ze-agentdev.json") });
 
 		const result = await store.put({ budgets: { maxTrees: -1, bogus: 1 }, webPort: 99999 });
 		expect(result.ok).toBe(false);
@@ -585,7 +585,7 @@ describe("settings store (§13.9)", () => {
 	});
 
 	it("reports problems for an unreadable existing file and creates the user-level file when none exists", async () => {
-		const userPath = join(worktree, "user-home", "ze-agent.json");
+		const userPath = join(worktree, "user-home", "ze-agentdev.json");
 		const cwd = join(worktree, "empty-cwd");
 		await mkdir(cwd, { recursive: true });
 		const store = createSettingsStore({ cwd, userConfigPath: userPath });

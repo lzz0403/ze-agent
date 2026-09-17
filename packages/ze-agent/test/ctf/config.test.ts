@@ -6,9 +6,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CONFIG_FILE_NAME, VERSION } from "../../src/config.ts";
 import {
 	ConfigError,
 	ensureUserConfig,
+	getUserConfigPath,
 	parseBudgetFlag,
 	parseBudgetOverrides,
 	parseZeAgentConfig,
@@ -26,25 +28,38 @@ afterEach(async () => {
 	await rm(cwd, { recursive: true, force: true });
 });
 
-async function writeConfig(text: string, name = "ze-agent.json"): Promise<string> {
+async function writeConfig(text: string, name = "ze-agentdev.json"): Promise<string> {
 	const path = join(cwd, name);
 	await writeFile(path, text, "utf8");
 	return path;
 }
 
-describe("resolveBudgets precedence (§9: CLI > ze-agent.json > defaults)", () => {
+describe("resolveBudgets precedence (§9: CLI > ze-agentdev.json > defaults)", () => {
+	it("uses the dev config filename and display version", () => {
+		expect(CONFIG_FILE_NAME).toBe("ze-agentdev.json");
+		expect(VERSION).toBe("dev0.2.1");
+		expect(getUserConfigPath().replace(/\\/g, "/")).toMatch(/\.ze-agent\/ze-agentdev\.json$/);
+	});
+
 	it("returns the §9 defaults when nothing overrides them", async () => {
 		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
 		expect(resolved.budgets).toEqual(DEFAULT_BUDGETS);
 		expect(resolved.file).toBeUndefined();
 	});
 
-	it("ze-agent.json budgets override the defaults, partially", async () => {
+	it("ze-agentdev.json budgets override the defaults, partially", async () => {
 		await writeConfig(JSON.stringify({ budgets: { maxTrees: 8, patrolIntervalSec: 30 } }));
 		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
 		expect(resolved.budgets.maxTrees).toBe(8);
 		expect(resolved.budgets.patrolIntervalSec).toBe(30);
 		expect(resolved.budgets.maxDepth).toBe(DEFAULT_BUDGETS.maxDepth);
+	});
+
+	it("does not discover the retired ze-agent.json filename", async () => {
+		await writeConfig(JSON.stringify({ budgets: { maxTrees: 99 } }), "ze-agent.json");
+		const resolved = await resolveBudgets({ cwd, includeUserConfig: false });
+		expect(resolved.file).toBeUndefined();
+		expect(resolved.budgets).toEqual(DEFAULT_BUDGETS);
 	});
 
 	it("CLI --budget flags override the file", async () => {
@@ -291,10 +306,10 @@ describe("validation", () => {
 		expect(resolved.credentials).toBe("c.json");
 	});
 
-	it("the shipped ze-agent.example.json parses clean", async () => {
+	it("the shipped ze-agentdev.example.json parses clean", async () => {
 		const { readFile } = await import("node:fs/promises");
-		const text = await readFile(new URL("../../ze-agent.example.json", import.meta.url), "utf8");
-		const config = parseZeAgentConfig(text, "ze-agent.example.json");
+		const text = await readFile(new URL("../../ze-agentdev.example.json", import.meta.url), "utf8");
+		const config = parseZeAgentConfig(text, "ze-agentdev.example.json");
 		expect(config.model).toBe("k3");
 		expect(config.maxConcurrentRuns).toBe(2);
 		expect(config.budgets?.maxTrees).toBe(6);
@@ -302,7 +317,7 @@ describe("validation", () => {
 });
 
 describe("ensureUserConfig (first-boot self-check)", () => {
-	const userConfig = () => join(cwd, "user", "ze-agent.json");
+	const userConfig = () => join(cwd, "user", "ze-agentdev.json");
 
 	it("seeds the user-level config when none exists anywhere", async () => {
 		const result = await ensureUserConfig({ cwd, userConfigPath: userConfig() });

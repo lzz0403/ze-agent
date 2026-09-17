@@ -1,12 +1,12 @@
 /**
  * settings.ts — the F7 settings and skills surfaces (§13.9).
  *
- * `GET/PUT /api/settings` reads and rewrites `ze-agent.json` through
+ * `GET/PUT /api/settings` reads and rewrites `ze-agentdev.json` through
  * `parseZeAgentConfig` — invalid documents are rejected with the full problem
  * list, writes are atomic (temp + rename) with a `.bak` of the previous
  * generation kept alongside. Discovery mirrors `resolveBudgets`: an explicit
- * `--config` path wins, then `<cwd>/ze-agent.json`, then
- * `~/.ze-agent/ze-agent.json`; a PUT with no existing file creates the
+ * `--config` path wins, then `<cwd>/ze-agentdev.json`, then
+ * `~/.ze-agent/ze-agentdev.json`; a PUT with no existing file creates the
  * user-level config (the resident product's home).
  *
  * `GET /api/skills[/:name]` exposes the user's skill library (§13.7): the
@@ -16,16 +16,17 @@
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse } from "yaml";
+import { CONFIG_FILE_NAME } from "../../config.ts";
 import { ConfigError, getUserConfigPath, parseZeAgentConfig, type ZeAgentConfig } from "../config.ts";
 import { discoverSkills, getUserSkillsDir } from "../skills.ts";
 import type { SettingsApi, SkillsApi } from "./api.ts";
 
 export interface SettingsStoreOptions {
-	/** Discovery directory for `<cwd>/ze-agent.json` (the supervisor worktree). */
+	/** Discovery directory for `<cwd>/ze-agentdev.json` (the supervisor worktree). */
 	readonly cwd: string;
 	/** Explicit --config path; wins over discovery when set. */
 	readonly configPath?: string;
-	/** User-level fallback (tests); defaults to ~/.ze-agent/ze-agent.json. */
+	/** User-level fallback (tests); defaults to ~/.ze-agent/ze-agentdev.json. */
 	readonly userConfigPath?: string;
 }
 
@@ -51,7 +52,7 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsApi 
 		if (options.configPath !== undefined) {
 			return { path: options.configPath, text: await readTextIfExists(options.configPath) };
 		}
-		const cwdPath = join(options.cwd, "ze-agent.json");
+		const cwdPath = join(options.cwd, CONFIG_FILE_NAME);
 		const cwdText = await readTextIfExists(cwdPath);
 		if (cwdText !== undefined) return { path: cwdPath, text: cwdText };
 		const userText = await readTextIfExists(userPath);

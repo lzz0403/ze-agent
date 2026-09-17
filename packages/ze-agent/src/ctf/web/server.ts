@@ -31,7 +31,7 @@ export interface WebServerOptions {
 	readonly token?: string;
 	/** §13.9 supervisor routes (POST /api/runs, per-run console); absent in F6 posture. */
 	readonly supervisor?: SupervisorApi;
-	/** ze-agent.json CRUD (§13.9); absent in F6 posture. */
+	/** ze-agentdev.json CRUD (§13.9); absent in F6 posture. */
 	readonly settings?: SettingsApi;
 	/** User skill library reads (§13.9); absent in F6 posture. */
 	readonly skills?: SkillsApi;

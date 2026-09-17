@@ -2,9 +2,9 @@
  * config.ts — budget/config plumbing (§9, §13.2, §14.18).
  *
  * Resolution order (§16/F2): CLI `--budget key=value` flags override
- * `ze-agent.json`, which overrides the §9 `DEFAULT_BUDGETS`.
+ * `ze-agentdev.json`, which overrides the §9 `DEFAULT_BUDGETS`.
  *
- * `ze-agent.json` shape:
+ * `ze-agentdev.json` shape:
  *   {
  *     "budgets": { "maxTrees": 4, ... },   // all keys optional, §9 names only
  *     "model": "k3",                        // default model id for all roles
@@ -27,15 +27,15 @@
  * Model/API precedence (§14.18): CLI `--model` > config > ZE_* env > built-in
  * defaults. A direct `token` beats the credentials file.
  *
- * Discovery: explicit `--config <path>` wins; otherwise `<cwd>/ze-agent.json`,
- * then `~/.ze-agent/ze-agent.json`. Invalid keys or values are hard errors —
+ * Discovery: explicit `--config <path>` wins; otherwise `<cwd>/ze-agentdev.json`,
+ * then `~/.ze-agent/ze-agentdev.json`. Invalid keys or values are hard errors —
  * a silently ignored budget is a safety problem (§17).
  */
 
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { CONFIG_DIR_NAME } from "../config.ts";
+import { CONFIG_DIR_NAME, CONFIG_FILE_NAME } from "../config.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "./tree/types.ts";
 
 export interface ZeAgentConfig {
@@ -110,7 +110,7 @@ function budgetValueProblem(key: string, value: unknown): string | undefined {
 	return undefined;
 }
 
-/** Parse and validate a ze-agent.json document. Throws ConfigError. */
+/** Parse and validate a ze-agentdev.json document. Throws ConfigError. */
 export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig {
 	const problems: string[] = [];
 	let raw: unknown;
@@ -377,7 +377,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 	return config;
 }
 
-/** Load a ze-agent.json file. Throws ConfigError on any problem. */
+/** Load a ze-agentdev.json file. Throws ConfigError on any problem. */
 export async function loadZeAgentConfig(path: string): Promise<ZeAgentConfig> {
 	let text: string;
 	try {
@@ -388,9 +388,9 @@ export async function loadZeAgentConfig(path: string): Promise<ZeAgentConfig> {
 	return parseZeAgentConfig(text, path);
 }
 
-/** The user-level config location: ~/.ze-agent/ze-agent.json (§1 naming). */
+/** The user-level config location: ~/.ze-agent/ze-agentdev.json (§1 naming). */
 export function getUserConfigPath(): string {
-	return join(homedir(), CONFIG_DIR_NAME, "ze-agent.json");
+	return join(homedir(), CONFIG_DIR_NAME, CONFIG_FILE_NAME);
 }
 
 /** The document seeded on first boot: safe defaults only — never
@@ -409,15 +409,15 @@ export function defaultUserConfigDocument(): Record<string, unknown> {
 export interface EnsureUserConfigOptions {
 	/** Explicit --config path: never generate (missing file is a hard error there). */
 	readonly configPath?: string;
-	/** Discovery directory for `<cwd>/ze-agent.json` (defaults to process.cwd()). */
+	/** Discovery directory for `<cwd>/ze-agentdev.json` (defaults to process.cwd()). */
 	readonly cwd?: string;
-	/** User-level fallback (tests); defaults to ~/.ze-agent/ze-agent.json. */
+	/** User-level fallback (tests); defaults to ~/.ze-agent/ze-agentdev.json. */
 	readonly userConfigPath?: string;
 }
 
 /**
  * First-boot self-check: when no config exists anywhere (no --config, no
- * `<cwd>/ze-agent.json`, no `~/.ze-agent/ze-agent.json`), seed the user-level
+ * `<cwd>/ze-agentdev.json`, no `~/.ze-agent/ze-agentdev.json`), seed the user-level
  * file with `defaultUserConfigDocument()` so there is something concrete to
  * edit — directly or via the web settings page. Never clobbers.
  */
@@ -426,7 +426,7 @@ export async function ensureUserConfig(options: EnsureUserConfigOptions = {}): P
 	readonly path?: string;
 }> {
 	if (options.configPath !== undefined) return { created: false };
-	const cwdPath = join(options.cwd ?? process.cwd(), "ze-agent.json");
+	const cwdPath = join(options.cwd ?? process.cwd(), CONFIG_FILE_NAME);
 	if (await fileExists(cwdPath)) return { created: false };
 	const userPath = options.userConfigPath ?? getUserConfigPath();
 	if (await fileExists(userPath)) return { created: false };
@@ -445,9 +445,9 @@ export interface ResolveBudgetsOptions {
 	readonly cliBudgets?: readonly string[];
 	/** Explicit --config path; skips discovery when set. */
 	readonly configPath?: string;
-	/** Discovery directory for ze-agent.json (defaults to process.cwd()). */
+	/** Discovery directory for ze-agentdev.json (defaults to process.cwd()). */
 	readonly cwd?: string;
-	/** Set false to skip the ~/.ze-agent/ze-agent.json fallback (tests). */
+	/** Set false to skip the ~/.ze-agent/ze-agentdev.json fallback (tests). */
 	readonly includeUserConfig?: boolean;
 }
 
@@ -514,7 +514,7 @@ async function fileExists(path: string): Promise<boolean> {
 }
 
 /**
- * Resolve the effective §9 budgets: DEFAULT_BUDGETS ← ze-agent.json ← CLI.
+ * Resolve the effective §9 budgets: DEFAULT_BUDGETS ← ze-agentdev.json ← CLI.
  * Throws ConfigError listing every problem found.
  */
 export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promise<ResolvedConfig> {
@@ -525,7 +525,7 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 	if (options.configPath !== undefined) {
 		filePath = options.configPath;
 	} else {
-		const cwdPath = join(options.cwd ?? process.cwd(), "ze-agent.json");
+		const cwdPath = join(options.cwd ?? process.cwd(), CONFIG_FILE_NAME);
 		if (await fileExists(cwdPath)) {
 			filePath = cwdPath;
 		} else if (options.includeUserConfig !== false) {

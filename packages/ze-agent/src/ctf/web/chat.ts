@@ -12,7 +12,7 @@
  *
  * Streamed to the browser as SSE frames by the api.ts route layer; every
  * ChatStreamEvent becomes one `data: {json}` frame. Models are re-resolved
- * from ze-agent.json on every prompt (via the injected resolveLive), so model
+ * from ze-agentdev.json on every prompt (via the injected resolveLive), so model
  * edits in the settings view apply without a restart — same posture as the
  * launch path (§13.9).
  */
@@ -215,7 +215,7 @@ interface HarnessEntry {
 
 export interface ChatServiceOptions {
 	readonly worktree: string;
-	/** Re-resolves ze-agent.json per prompt; undefined → prompts are refused. */
+	/** Re-resolves ze-agentdev.json per prompt; undefined → prompts are refused. */
 	readonly resolveLive: () => Promise<LiveRoleModels | undefined>;
 	/** Defaults to <worktree>/.ze-agent/chat-sessions. */
 	readonly sessionsRoot?: string;

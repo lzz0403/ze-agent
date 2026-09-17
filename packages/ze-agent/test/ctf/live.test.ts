@@ -543,7 +543,7 @@ describe("live wiring (supervisor → harness taps)", () => {
 			maxConcurrentRuns: 1,
 			skills: [],
 			live: { models, model },
-			configPath: join(worktree, "ze-agent.json"),
+			configPath: join(worktree, "ze-agentdev.json"),
 			liveHub: hub,
 		});
 		controlPlane = await startWebControlPlane({ worktree, port: 0, supervisor: manager, live: hub });

@@ -1,11 +1,13 @@
 {
 	"name": "ze-agent",
-	"version": "0.83.0",
+	"version": "0.2.1-dev.0",
 	"description": "澤agent — dedicated CTF recursive Tree-GoT agent",
 	"type": "module",
 	"piConfig": {
 		"name": "ze-agent",
-		"configDir": ".ze-agent"
+		"configDir": ".ze-agent",
+		"configFile": "ze-agentdev.json",
+		"displayVersion": "dev0.2.1"
 	},
 	"bin": {
 		"ze-agent": "dist/cli.js"

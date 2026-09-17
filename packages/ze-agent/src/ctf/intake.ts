@@ -12,7 +12,7 @@
  *   chat.
  * - confirm: render the full scope and budgets; only an explicit "yes"
  *   starts the run (§17: only user-authorized targets).
- * - run: resolve budgets (CLI > ze-agent.json > §9 defaults), create
+ * - run: resolve budgets (CLI > ze-agentdev.json > §9 defaults), create
  *   `<worktree>/.ctf/<runID>/` with a zero-tree `forest.json`, discover the
  *   user's skill library (§13.7), and hand control to the engine's
  *   interactive run session (run.ts: the main-agent loop plus the §14.19
@@ -47,7 +47,7 @@ import { startWebControlPlane, type WebControlPlane } from "./web/server.ts";
 export const ZE_BANNER = [
 	"┌──────────────────────────────────────────────┐",
 	"│  澤agent — CTF recursive Tree-GoT engine     │",
-	`${`│  ze-agent v${VERSION} · dedicated CTF agent`.padEnd(47)}│`,
+	`${`│  ze-agent ${VERSION} · dedicated CTF agent`.padEnd(47)}│`,
 	"└──────────────────────────────────────────────┘",
 ].join("\n");
 
@@ -122,7 +122,7 @@ export interface IntakeOptions {
 	readonly flagCount?: number;
 	readonly budgetFlags?: readonly string[];
 	readonly configPath?: string;
-	/** Skip the ~/.ze-agent/ze-agent.json fallback (tests). */
+	/** Skip the ~/.ze-agent/ze-agentdev.json fallback (tests). */
 	readonly includeUserConfig?: boolean;
 	/** Override the skill library location (default ~/.ze-agent/skills/). */
 	readonly skillsDir?: string;

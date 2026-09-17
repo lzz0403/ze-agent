@@ -1,4 +1,4 @@
-import { APP_NAME } from "../config.ts";
+import { APP_NAME, CONFIG_FILE_NAME } from "../config.ts";
 import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../ctf/challenge.ts";
 
 export interface Args {
@@ -161,7 +161,7 @@ Options:
   --flag-template <regex>   Optional flag format; non-matching candidates are auto-rejected
   --flag-count <n>          Number of operator-confirmed flag slots (1-32, default 1)
   --budget <key=value>      Override an engine budget; repeatable
-  --config <path>           Path to ze-agent.json
+  --config <path>           Path to ${CONFIG_FILE_NAME}
   --model <provider/model>  Default model for all roles
   --serve                   Resident supervisor: web UI + N in-process runs (§13.9)
   --web                     Start the web control plane (default 127.0.0.1:4317)

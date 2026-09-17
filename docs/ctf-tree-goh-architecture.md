@@ -25,7 +25,7 @@
 >
 > Naming: the product is **澤agent** (display name and banner). ASCII
 > identifiers: npm package and binary `ze-agent`, user dir `~/.ze-agent`,
-> project config dir `.ze-agent`, config file `ze-agent.json`. The engine
+> project config dir `.ze-agent`, config file `ze-agentdev.json`. The engine
 > module stays `src/ctf/` and run artifacts stay under `.ctf/<runID>/`.
 
 ## 1. Executive Summary
@@ -504,7 +504,7 @@ admission).
 ## 9. Budgets and Configuration
 
 All budgets are constants with defaults in the first implementation and must
-become user-configurable (CLI flags + `ze-agent.json`) before the milestone
+become user-configurable (CLI flags + `ze-agentdev.json`) before the milestone
 is called done.
 
 | Budget                | Default | Meaning                                          |
@@ -754,7 +754,7 @@ Engine (imports pi):
   record collections (field-by-field; rejects malformed entries without
   dropping valid ones).
 - `progress.ts` — console progress renderer (§14.22).
-- `config.ts` — budget/config plumbing (CLI flags + `ze-agent.json`); the
+- `config.ts` — budget/config plumbing (CLI flags + `ze-agentdev.json`); the
   first-boot self-check seeds the user-level config when none exists.
 - `web/` — the embedded control-plane server and SPA (F6, §13.8).
 
@@ -1041,7 +1041,7 @@ posture (`--target`, `--web`) keeps working unchanged.
   budgets are per-run; without a supervisor-level gate, N runs would each
   claim `maxConcurrentAgents` LLM turns and overrun the provider quota.
   Launches beyond the cap are refused with the reason.
-- **Settings**: `GET/PUT /api/settings` reads and rewrites `ze-agent.json`
+- **Settings**: `GET/PUT /api/settings` reads and rewrites `ze-agentdev.json`
   through `parseZeAgentConfig` (invalid documents rejected with the full
   problem list; writes are atomic temp+rename with a `.bak` kept).
   `GET /api/skills[/:name]` lists the user library and returns bodies.
@@ -1077,7 +1077,7 @@ posture (`--target`, `--web`) keeps working unchanged.
   source module tree otherwise (extension allowlist + containment check).
 - **New API surface** (F6 endpoints unchanged):
   ```text
-  GET  /api/settings            effective ze-agent.json
+  GET  /api/settings            effective ze-agentdev.json
   PUT  /api/settings            validate + atomic rewrite
   GET  /api/skills[/:name]      user skill library
   POST /api/runs                launch a run from the wizard → { runID }
@@ -1483,8 +1483,8 @@ engineering, fuzzing, compilation, and other long tree work remain possible.
     replies to the user asking for direction instead of starting an empty
     run.
 18. **Model selection.** All harnesses inherit the engine's configured
-    model by default; precedence is CLI `--model` > `ze-agent.json` > `ZE_*`
-    env > built-in defaults. `ze-agent.json` carries the endpoint settings —
+    model by default; precedence is CLI `--model` > `ze-agentdev.json` > `ZE_*`
+    env > built-in defaults. `ze-agentdev.json` carries the endpoint settings —
     `model` (default for all roles), per-role overrides (`mainModel`,
     `treeModel`, `verifyModel`), `baseUrl`, and credentials (`token` direct
     or `credentials` file path, with `ZE_KIMI_TOKEN` /
@@ -2548,7 +2548,7 @@ skill dropped into `~/.ze-agent/skills/` is discovered and listed.
    `loadForest` / `saveForest`, and `mutate(fn)` — a promise-chain merge
    queue: every call enqueues, one drain at a time (§14.13).
 2. `src/ctf/config.ts` — `Budgets` resolution: CLI flags override
-   `ze-agent.json`, which overrides the §9 defaults.
+   `ze-agentdev.json`, which overrides the §9 defaults.
 3. `src/ctf/intake.ts` — the intake state machine driving the interactive
    session: `collect` (gather target / scope / constraints in chat) →
    `confirm` (render the scope, require explicit yes) → `run` (create the
@@ -2656,7 +2656,7 @@ Regression after the fixes: ze-agent suite 230/230, `tsgo --noEmit` clean.
 1. Verify and writeup harnesses (read-only tools for verify); the flag
    gate; the unresolved report covering blocked ideas, refused ideas, and
    revivals.
-2. Budgets fully plumbed: CLI flags + `ze-agent.json` + per-role model
+2. Budgets fully plumbed: CLI flags + `ze-agentdev.json` + per-role model
    overrides (`mainModel`, `treeModel`, `verifyModel`).
 3. `src/ctf/progress.ts` — the §14.22 console renderer.
 4. Full regression: `npm test`, `tsgo --noEmit`, biome — then the **live
@@ -2684,7 +2684,7 @@ archived). Regression green after the F5 fixes (ze-agent 230/230, `tsgo
 1. `src/ctf/web/server.ts` — the embedded HTTP+SSE server (§13.8): REST
    reads served from engine state and the run directory; the SSE feed
    bridged from the §14.22 event bus; bind `127.0.0.1`, port from
-   `ze-agent.json` (`webPort`).
+   `ze-agentdev.json` (`webPort`).
 2. `src/ctf/web/api.ts` — the read endpoints plus the five control
    actions, each routed to its existing engine entry (§13.8): revive →
    `reviveIdea`, abort → root `AbortController`, intake confirm → the

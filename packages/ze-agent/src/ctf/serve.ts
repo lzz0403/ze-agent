@@ -2,7 +2,7 @@
  * serve.ts — the F7 resident supervisor boot path (§13.9): `ze-agent --serve`.
  *
  * One process hosts the web UI plus N in-process engines. All runs share the
- * single Models registry built here at boot (from ze-agent.json + the ZE_*
+ * single Models registry built here at boot (from ze-agentdev.json + the ZE_*
  * environment, §14.18); the F6 single-run posture (`--target`, `--web`) is
  * untouched. Ctrl+C aborts every run (the manager's abort-all) and closes
  * the control plane.
@@ -84,7 +84,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 			? (resolved.platform?.maxConcurrentExercises ?? resolved.maxConcurrentRuns ?? 2)
 			: (resolved.maxConcurrentRuns ?? 2);
 	// The tool-worker layer (docker-worker-plan): bash execution goes through a
-	// local or docker worker; mode/image come from toolWorker.* in ze-agent.json.
+	// local or docker worker; mode/image come from toolWorker.* in ze-agentdev.json.
 	// Runs (tree agents, scout, terminal) and free chat all route through it.
 	const toolWorkers = new ToolWorkerManager({
 		...(resolved.file?.toolWorker?.mode !== undefined ? { mode: resolved.file.toolWorker.mode } : {}),

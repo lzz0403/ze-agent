@@ -75,17 +75,21 @@ recommended way to work on live targets — see [§11](#11-docker--the-attack-im
 
 ## 3. First Boot & Configuration
 
-### 3.1 The config file `ze-agent.json`
+### 3.1 The config file `ze-agentdev.json`
 
-On first boot, ze-agent **seeds `~/.ze-agent/ze-agent.json`** with safe
+On first boot, ze-agent **seeds `~/.ze-agent/ze-agentdev.json`** with safe
 defaults when no config exists anywhere (no `--config`, no
-`<cwd>/ze-agent.json`, no user file). The seeded file deliberately contains
+`<cwd>/ze-agentdev.json`, no user file). The seeded file deliberately contains
 **no credentials** — add those yourself. Edit the file directly, or use the
 web **Settings** page (which validates and keeps a `.bak`).
 
-Discovery order: `--config <path>` → `<cwd>/ze-agent.json` →
-`~/.ze-agent/ze-agent.json`. A ready-to-copy sample ships as
-`packages/ze-agent/ze-agent.example.json`.
+Discovery order: `--config <path>` → `<cwd>/ze-agentdev.json` →
+`~/.ze-agent/ze-agentdev.json`. A ready-to-copy sample ships as
+`packages/ze-agent/ze-agentdev.example.json`.
+
+This development build does not auto-discover the retired `ze-agent.json`.
+Copy any still-valid settings into `ze-agentdev.json` manually and omit the
+removed `platform.adapter` / `platform.skill` keys.
 
 ### 3.2 Every field
 
@@ -108,7 +112,7 @@ safety problem, so startup refuses to continue with the full problem list.
 ### 3.3 Precedence & environment variables
 
 ```
-CLI --model  >  ze-agent.json  >  ZE_* environment  >  built-in defaults
+CLI --model  >  ze-agentdev.json  >  ZE_* environment  >  built-in defaults
 ```
 
 | Env var | Meaning |
@@ -322,7 +326,7 @@ fixed types `asset`, `service`, `finding`, `access`, `route`, `credential`, and
 ### 5.6 The worktree — running inside a project folder
 
 ze-agent treats the **working directory it starts in** as the worktree. It
-decides three things: where `.ctf/` is created, where `ze-agent.json` is
+decides three things: where `.ctf/` is created, where `ze-agentdev.json` is
 discovered (a worktree file beats the user-level one), and the working
 directory of every agent tool (`bash`, `read`, `write`, `edit`).
 
@@ -330,7 +334,7 @@ directory of every agent tool (`bash`, `read`, `write`, `edit`).
 cd /path/to/your-project
 ze-agent --serve                 # or: ze-agent --target <url>
 # runs land in /path/to/your-project/.ctf/<runID>/
-# /path/to/your-project/ze-agent.json (optional) overrides ~/.ze-agent settings
+# /path/to/your-project/ze-agentdev.json (optional) overrides ~/.ze-agent settings
 # tree agents operate with cwd = your project folder
 ```
 
@@ -405,7 +409,7 @@ same rule: `--web-host <host> --web-token <token of ≥16 chars>`.
 
 ## 8. The Web UI, Page by Page
 
-The **Chat** page (`#/chat`) is the main entrance of the control plane: a server-side multi-session list on the left (JSONL sessions persisted under `<worktree>/.ze-agent/chat-sessions/`), a centered 748px message column and a sticky composer on the right. The assistant carries `bash / read / write / edit` tools against the current worktree; thinking and tool calls collapse to single rows that expand into IN/OUT detail cards. The model resolves from `ze-agent.json` (`model`/`baseUrl`/`token`) and is re-read on every send — settings edits take effect immediately. Dangerous bash commands (`rm -rf /`, fork bombs, …) are blocked by a policy hook, and `.ze-agent/chat-sessions/` is off-limits to tools.
+The **Chat** page (`#/chat`) is the main entrance of the control plane: a server-side multi-session list on the left (JSONL sessions persisted under `<worktree>/.ze-agent/chat-sessions/`), a centered 748px message column and a sticky composer on the right. The assistant carries `bash / read / write / edit` tools against the current worktree; thinking and tool calls collapse to single rows that expand into IN/OUT detail cards. The model resolves from `ze-agentdev.json` (`model`/`baseUrl`/`token`) and is re-read on every send — settings edits take effect immediately. Dangerous bash commands (`rm -rf /`, fork bombs, …) are blocked by a policy hook, and `.ze-agent/chat-sessions/` is off-limits to tools.
 
 The composer carries a dsh-style **mode chip** at its lower left (a pill that opens an upward popup):
 
@@ -425,7 +429,7 @@ Platform mode uses the configured `platformModel.model` for main/tree/verify and
 | --- | --- |
 | **Runs (home)** | Every run with status badges (active / alive / dead / completed) and flags — each card also shows the run's start time and its total elapsed time (live runs tick). Active runs open their Console; finished runs open their Forest page. A waiting intake/question shows a card on top. |
 | **Chat** | Free-form conversation plus a mode chip on the composer: Chat / Solve / Platform Coordinator (coordinator capsule + exercise stages and events). |
-| **Settings** | Categorized layout editing `ze-agent.json`, including the fixed platform connection and platform model gateway. Empty = key not written. Save validates the whole document and keeps `.bak`. Changes apply to the **next launch**. |
+| **Settings** | Categorized layout editing `ze-agentdev.json`, including the fixed platform connection and platform model gateway. Empty = key not written. Save validates the whole document and keeps `.bak`. Changes apply to the **next launch**. |
 | **Console → Console tab** | Live event stream (SSE) + progress snapshot + an input line: free text steers globally, `steer tN/a0 <direction>` targets a tree, and `revive`, `wake`, `kill`, `flag accept/reject`, and `quit` remain commands. A pending engine question always consumes the next line before command or steering dispatch. The header shows the run's start time, end time, and total elapsed (ticking while live). The flag confirmation panel lists pending candidates with accept/reject buttons (reject asks for a reason) and refreshes live; multi-flag runs lead with the per-tree `flag1..flagN` slot grid (each tree's N/M progress, confirmed slots with their host:port/service/vuln context; accept always offers the slot choice — the tree's open slots listed, defaulting to the declared one when still open), and pending candidates carry a tree pill plus their soft context. Quick buttons: budget edit, Abort. Pending engine questions render as a form. |
 | **Console → Forest tab** | The agent tree graph (state + idea status per node) and the blackboard record feed, newest first; dead-idea cards carry the **Revive** button. |
 | **Console → Artifacts tab** | `writeup.md` and everything under `exploit/ mirror/ source/ local-lab/`, viewable and downloadable. |
@@ -463,8 +467,8 @@ every `/api/*` call (`Authorization: Bearer <token>`; SSE also accepts
 | `POST /api/runs/:id/flags/reject` | `{ recordId, reason? }` → void the candidate (default reason `no reason given`) and wake its author. |
 | `POST /api/runs/:id/budgets` | Budget overrides → re-resolved, effective next admission. |
 | `POST /api/runs/:id/abort` | Root `AbortController` — the run ends aborted. |
-| `GET /api/settings` | Effective `ze-agent.json` (+ path, problems). |
-| `PUT /api/settings` | Validate + atomically rewrite `ze-agent.json` (keeps `.bak`). |
+| `GET /api/settings` | Effective `ze-agentdev.json` (+ path, problems). |
+| `PUT /api/settings` | Validate + atomically rewrite `ze-agentdev.json` (keeps `.bak`). |
 | `GET /api/skills` | The user skill index (+ diagnostics). |
 | `GET /api/skills/:name` | One skill body. |
 | `GET /api/chat/sessions` | Chat session list (title + last activity). |
@@ -515,7 +519,7 @@ hydra, john/hashcat, pwntools, impacket, gdb, binwalk, msfconsole, openvpn…)
 + Node 24 + ze-agent. ### Compose quickstart (attack + labs, one network)
 
 The workspace root ships `docker-compose.yml` (agent + labs + `ze-net`) and
-`workspace/ze-agent.json` (prefilled, credentials left to you):
+`workspace/ze-agentdev.json` (prefilled, credentials left to you):
 
 ```bash
 docker compose up -d                    # agent + winnable lab
@@ -550,7 +554,7 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
   add `--device /dev/net/tun` (the caps above are already required by nmap).
 - **Reverse shells:** publish the listener port, `-p 9000:9000`, and give
   targets the **host** IP as the callback address.
-- **Credentials:** pass via the mounted `ze-agent.json` or `-e ZE_KIMI_TOKEN`;
+- **Credentials:** pass via the mounted `ze-agentdev.json` or `-e ZE_KIMI_TOKEN`;
   never bake tokens into the image.
 
 ---
@@ -559,7 +563,7 @@ docker run --rm -it --cap-add NET_RAW --cap-add NET_ADMIN \
 
 | Way | You send | Recipient needs |
 | --- | --- | --- |
-| Binary | `ze-agent(.exe)` + `ze-agent.example.json` | Rename the example to `ze-agent.json`, fill **their own** credentials; optional `~/.ze-agent/skills/`. Then `ze-agent --serve`. |
+| Binary | `ze-agent(.exe)` + `ze-agentdev.example.json` | Rename the example to `ze-agentdev.json`, fill **their own** credentials; optional `~/.ze-agent/skills/`. Then `ze-agent --serve`. |
 | Docker image | `docker save ze-agent-attack \| gzip > ze-agent-attack.tar.gz` | `docker load`, then `docker run … ze-agent-attack --serve`. Full toolchain included. |
 
 Three rules for recipients: use **your own** credentials (never share tokens);
@@ -591,7 +595,7 @@ sandbox); change `webPort` when running several instances on one host.
 ## 14. Troubleshooting & FAQ
 
 **`no live model configured`** — no token found. Set `credentials`/`token` in
-`ze-agent.json` (or `ZE_KIMI_TOKEN`), check `baseUrl`, and confirm the
+`ze-agentdev.json` (or `ZE_KIMI_TOKEN`), check `baseUrl`, and confirm the
 credentials file is not expired.
 
 **A run sits idle with no new records** — a stalled chain is woken by the
@@ -619,7 +623,7 @@ collection/index reasons and resubmit in the same turn. The third submit ends
 the turn and keeps any valid entries from the last payload.
 
 **Port already in use on 4317** — another ze-agent holds the web port; set a
-different `webPort` (config or `ze-agent.json`).
+different `webPort` (config or `ze-agentdev.json`).
 
 **Windows notes** — Git Bash works fine; `sleep`-style commands are
 PowerShell-compatible; 9p-mounted workspaces use direct-write blackboard
@@ -629,6 +633,6 @@ saves by design.
 <reason>` from the CLI, the Console input line, or the dead card's button.
 Revival never cascades and is listed in the final writeup.
 
-**Where are tokens stored?** Only in your `ze-agent.json` (`token`) or the
+**Where are tokens stored?** Only in your `ze-agentdev.json` (`token`) or the
 credentials file it points to — never in run artifacts, blackboards, or the
 binary.

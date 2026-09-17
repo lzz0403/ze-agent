@@ -87,7 +87,7 @@ export interface SupervisorApi {
 	consoleInput(runID: string, line: string): Promise<{ ok: boolean; error?: string }>;
 }
 
-/** §13.9 settings surface (F7): ze-agent.json CRUD. */
+/** §13.9 settings surface (F7): ze-agentdev.json CRUD. */
 export interface SettingsApi {
 	get(): Promise<unknown>;
 	put(document: unknown): Promise<{ ok: true; path: string } | { ok: false; problems: readonly string[] }>;
@@ -581,7 +581,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		return json(await context.workers.reprobe());
 	}
 	// The settings card's 启动/关闭/重启: start/stop also persist
-	// toolWorker.mode ("docker"/"local") into ze-agent.json so the switch
+	// toolWorker.mode ("docker"/"local") into ze-agentdev.json so the switch
 	// survives restarts; restart only cycles the runtime containers.
 	if (url.pathname === "/api/worker/control" && request.method === "POST") {
 		if (context.workers === undefined) return error("tool worker is not configured", 409);

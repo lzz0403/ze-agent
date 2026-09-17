@@ -75,7 +75,7 @@ flowchart LR
 要求：Node.js ≥ 20（推荐 [tsx](https://github.com/privatenumber/tsx)），渗透/工具隔离场景另需 Docker。
 
 ```bash
-# 1. 配置模型（首次启动会生成 ~/.ze-agent/ze-agent.json）
+# 1. 配置模型（首次启动会生成 ~/.ze-agent/ze-agentdev.json）
 #    关键字段：model / baseUrl / credentials（或 ZE_KIMI_TOKEN 环境变量）
 
 # 2. 启动常驻控制台
@@ -155,7 +155,7 @@ Give ze-agent a challenge description (and optionally a target), and it reconnoi
 Requires Node.js ≥ 20 (plus Docker for pentest isolation).
 
 ```bash
-# 1. Configure the model — first boot seeds ~/.ze-agent/ze-agent.json
+# 1. Configure the model — first boot seeds ~/.ze-agent/ze-agentdev.json
 #    (model / baseUrl / credentials, or ZE_KIMI_TOKEN)
 
 # 2. Start the resident control plane
