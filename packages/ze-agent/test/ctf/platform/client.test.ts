@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { mapPlatformCategory } from "../../../src/ctf/platform/category.ts";
 import { candidateHash, normalizeFlagCandidate, PlatformApiHttpClient } from "../../../src/ctf/platform/client.ts";
 
 const config = {
@@ -38,8 +39,8 @@ describe("TSec Benchmark platform client", () => {
 			{
 				id: "web_sql_injection_01",
 				name: "web_sql_injection_01",
-				categoryName: "WEB",
-				category: "web",
+				categoryName: "PENTEST",
+				category: "pentest",
 				description: "SQL injection",
 				difficulty: "easy",
 				level: 1,
@@ -54,6 +55,31 @@ describe("TSec Benchmark platform client", () => {
 		]);
 		expect(String(fetch.mock.calls[0]?.[0])).toBe("https://benchmark.example/openapi/v1/challenges");
 		expect(fetch.mock.calls[0]?.[1]?.headers).toMatchObject({ BENCHMARK_TOKEN: "benchmark-secret" });
+	});
+
+	it("classifies every multi-flag challenge as pentest by default", async () => {
+		const fetch = vi.fn<(input: string | URL | Request, init?: RequestInit) => Promise<Response>>(async () =>
+			response([
+				challenge({
+					unique_code: "web_multi_stage_01",
+					description: "从 Web 入口取得立足点后横向进入内网并收集多个 flag",
+					flag_count: 4,
+				}),
+			]),
+		);
+		const client = new PlatformApiHttpClient(config, fetch);
+
+		await expect(client.listExercises()).resolves.toEqual([
+			expect.objectContaining({
+				id: "web_multi_stage_01",
+				category: "pentest",
+				categoryName: "PENTEST",
+				flagCount: 4,
+			}),
+		]);
+		expect(mapPlatformCategory("web login then privilege escalation", { flagCount: 2 })).toBe("pentest");
+		expect(mapPlatformCategory("web sql injection", { flagCount: 2 })).toBe("pentest");
+		expect(mapPlatformCategory("web sql injection", { flagCount: 1 })).toBe("web");
 	});
 
 	it("starts, requests a hint, submits, and closes by unique_code", async () => {

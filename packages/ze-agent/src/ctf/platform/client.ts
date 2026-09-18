@@ -137,8 +137,8 @@ export class PlatformApiHttpClient implements PlatformApiClient {
 			const challenge = object(value, "challenge");
 			const id = stringValue(challenge.unique_code, "challenge.unique_code");
 			const description = stringValue(challenge.description, "challenge.description", "No description supplied.");
-			const category = mapPlatformCategory(`${id} ${description}`);
 			const flagCount = integerValue(challenge.flag_count, "challenge.flag_count");
+			const category = mapPlatformCategory(`${id} ${description}`, { flagCount });
 			const correctFlagCount = integerValue(challenge.correct_flag_count, "challenge.correct_flag_count");
 			const hasSolved = booleanValue(challenge.is_completed, "challenge.is_completed");
 			return {

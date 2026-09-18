@@ -24,6 +24,7 @@ import {
 import { verifySystemPrompt, writeupSystemPrompt } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
+import { runWorkspaceDir, workerContainerCwd } from "./tool-worker/workspace.ts";
 import { verifiedFlagProof } from "./tree/flag.ts";
 import type { BlackboardRecord, Budgets, Forest, IdeaPayload, Tree } from "./tree/types.ts";
 
@@ -317,20 +318,22 @@ function slotProofs(
 async function terminalTurn(
 	deps: TerminalDeps,
 	role: "verify" | "writeup",
-	systemPrompt: string,
 	promptText: string,
 ): Promise<unknown | undefined> {
-	const host = new NodeExecutionEnv({ cwd: deps.runDir });
+	const workspaceDir = runWorkspaceDir(deps.runDir);
+	const workDir = agentWorkDir(deps.runDir, role);
+	await mkdir(workDir, { recursive: true });
+	const host = new NodeExecutionEnv({ cwd: workDir });
 	// Tool-worker layer (same rule as the tree agents): a docker worker takes
-	// over verify's proof-command reruns; the container boundary is skipped.
-	const worker = await deps.workers?.forWorkdir(deps.worktree);
+	// over verify's proof-command reruns inside this challenge's own container.
+	const worker = await deps.workers?.forWorkdir(workspaceDir);
 	const viaWorker = worker?.kind === "docker" ? worker : undefined;
 	const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 	const sessionsRoot = join(deps.runDir, "terminal", role, "sessions");
 	const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 	const session = await createSessionRepository({ store }).create({
 		id: role,
-		cwd: deps.runDir,
+		cwd: workDir,
 		metadata: { agentID: role, terminal: true },
 	});
 	const toolName = role === "verify" ? "submit_verification" : "submit_writeup";
@@ -339,9 +342,7 @@ async function terminalTurn(
 	// same §13.6 scope policy hook every tree agent's bash passes through.
 	if (role === "verify")
 		tools.unshift(
-			viaWorker === undefined
-				? createIsolatedBashTool(deps.scope, deps.runDir, agentWorkDir(deps.runDir, role))
-				: createBashTool(),
+			viaWorker === undefined ? createIsolatedBashTool(deps.scope, workspaceDir, workDir) : createBashTool(),
 			createReadTool(),
 		);
 	const toolContext: RunnerToolContext = {
@@ -363,7 +364,15 @@ async function terminalTurn(
 		model: deps.model,
 		tools,
 		toolContext,
-		systemPrompt,
+		systemPrompt:
+			role === "verify"
+				? verifySystemPrompt(
+						deps.scope,
+						viaWorker === undefined
+							? executionWorkDir(deps.scope, workDir)
+							: workerContainerCwd(workspaceDir, workDir),
+					)
+				: writeupSystemPrompt(),
 		streamOptions,
 		activeToolNames: role === "verify" ? ["read", "bash", toolName] : [toolName],
 	});
@@ -396,21 +405,12 @@ export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: F
 			: candidate === undefined
 				? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
 				: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
-	// F17: the verify role gets its own scratch directory, created idempotently.
-	const verifyWorkDir = agentWorkDir(deps.runDir, "verify");
-	await mkdir(verifyWorkDir, { recursive: true });
-	const rawVerification = await terminalTurn(
-		deps,
-		"verify",
-		verifySystemPrompt(deps.scope, executionWorkDir(deps.scope, verifyWorkDir)),
-		verifyInput,
-	);
+	const rawVerification = await terminalTurn(deps, "verify", verifyInput);
 	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);
 	const rawWriteup = await terminalTurn(
 		deps,
 		"writeup",
-		writeupSystemPrompt(),
 		`Verification:\n${JSON.stringify(verification, null, 2)}\n\nForest:\n${JSON.stringify(deps.forest, null, 2)}`,
 	);
 	const markdown = resolveWriteup(rawWriteup, fallback);

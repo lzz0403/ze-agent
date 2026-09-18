@@ -20,8 +20,9 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { err, ExecutionError, ok } from "../pi.ts";
+import { ExecutionError, err, ok } from "../pi.ts";
 import type { ToolWorker, ToolWorkerExecOptions, ToolWorkerExecResult, ToolWorkerStatus } from "./types.ts";
+import { workerContainerCwd } from "./workspace.ts";
 
 export interface DockerCliResult {
 	readonly code: number;
@@ -53,8 +54,12 @@ export const defaultDockerRunner: DockerRunner = (args, options) =>
 				: undefined;
 		child.stdout?.setEncoding("utf8");
 		child.stderr?.setEncoding("utf8");
-		child.stdout?.on("data", (chunk: string) => (stdout += chunk));
-		child.stderr?.on("data", (chunk: string) => (stderr += chunk));
+		child.stdout?.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stderr?.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
 		child.on("error", (cause) => {
 			if (timeout !== undefined) clearTimeout(timeout);
 			resolvePromise({ code: -1, stdout, stderr: stderr || cause.message });
@@ -83,7 +88,10 @@ export async function probeDocker(
 ): Promise<{ ok: boolean; detail: string }> {
 	const info = await runner(["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 4000 });
 	if (info.code !== 0) {
-		return { ok: false, detail: `docker daemon 不可达：${(info.stderr || info.stdout).trim() || "docker info failed"}` };
+		return {
+			ok: false,
+			detail: `docker daemon 不可达：${(info.stderr || info.stdout).trim() || "docker info failed"}`,
+		};
 	}
 	const inspect = await runner(["image", "inspect", image, "--format", "{{.Id}}"], { timeoutMs: 4000 });
 	if (inspect.code !== 0) {
@@ -226,9 +234,9 @@ export class DockerWorker implements ToolWorker {
 				},
 				body: JSON.stringify({
 					command,
-					// Host paths are meaningless inside the container: the workspace
-					// the worker was started for lives at /workspace.
-					cwd: "/workspace",
+					// The worker is mounted once per challenge. Preserve each role's
+					// host-side subdirectory as its cwd inside that challenge mount.
+					cwd: workerContainerCwd(this.options.workdir, options?.cwd),
 					...(options?.env !== undefined ? { env: options.env } : {}),
 					...(options?.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
 				}),

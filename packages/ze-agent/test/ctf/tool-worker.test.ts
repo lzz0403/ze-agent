@@ -10,7 +10,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -100,11 +100,11 @@ describe("LocalToolWorker", () => {
 describe("WorkerExecutionEnv", () => {
 	it("routes exec through the worker and keeps the filesystem on the host", async () => {
 		const host = new NodeExecutionEnv({ cwd: worktree });
-		const calls: string[] = [];
+		const calls: { command: string; cwd?: string }[] = [];
 		const fakeWorker = {
 			kind: "local" as const,
-			exec: async (command: string) => {
-				calls.push(command);
+			exec: async (command: string, options?: { cwd?: string }) => {
+				calls.push({ command, cwd: options?.cwd });
 				return { ok: true as const, value: { stdout: "from-worker", stderr: "", exitCode: 0 } };
 			},
 			status: async () => ({ kind: "local" as const, available: true, detail: "" }),
@@ -113,7 +113,7 @@ describe("WorkerExecutionEnv", () => {
 		const env = new WorkerExecutionEnv(host, fakeWorker);
 		const execResult = await env.exec("anything");
 		expect(execResult.ok && execResult.value.stdout).toBe("from-worker");
-		expect(calls).toEqual(["anything"]);
+		expect(calls).toEqual([{ command: "anything", cwd: worktree }]);
 		// FileSystem half stays on the host fs:
 		const written = await env.writeFile("probe.txt", "host-fs");
 		expect(written.ok).toBe(true);
@@ -145,8 +145,10 @@ function fakeDocker(behaviour?: { runFails?: boolean }) {
 let fakeDaemon: Server | undefined;
 let fakeDaemonPort: number | undefined;
 let fakeDaemonScript: (command: string, emit: (event: Record<string, unknown>) => void) => Promise<void>;
+let fakeDaemonRequests: { command: string; cwd?: string }[];
 
 async function startFakeDaemon(): Promise<void> {
+	fakeDaemonRequests = [];
 	fakeDaemon = createServer((req, res) => {
 		if (req.method === "GET" && req.url === "/health") {
 			res.writeHead(200, { "content-type": "application/json" });
@@ -160,7 +162,8 @@ async function startFakeDaemon(): Promise<void> {
 				body += chunk;
 			});
 			req.on("end", () => {
-				const payload = JSON.parse(body) as { command: string };
+				const payload = JSON.parse(body) as { command: string; cwd?: string };
+				fakeDaemonRequests.push(payload);
 				res.writeHead(200, { "content-type": "application/x-ndjson" });
 				void fakeDaemonScript(payload.command, (event) => res.write(`${JSON.stringify(event)}\n`)).then(() =>
 					res.end(),
@@ -220,6 +223,14 @@ describe("DockerWorker", () => {
 		expect(run.join(" ")).toMatch(/--env ZE_WORKER_TOKEN=\S+/);
 		await worker.exec("id");
 		expect(docker.calls.filter((args) => args[0] === "run")).toHaveLength(1);
+	});
+
+	it("maps each role cwd into its challenge workspace mount", async () => {
+		const roleDir = join(worktree, "t1-a0");
+		await mkdir(roleDir, { recursive: true });
+		const worker = new DockerWorker({ image: "img", workdir: worktree, runner: fakeDocker().runner });
+		await worker.exec("pwd", { cwd: roleDir });
+		expect(fakeDaemonRequests.at(-1)).toMatchObject({ command: "pwd", cwd: "/workspace/t1-a0" });
 	});
 
 	it("maps non-zero exits, daemon errors and timeouts", async () => {

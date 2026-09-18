@@ -6,8 +6,7 @@
  * while bash goes wherever the worker executes (host or container).
  */
 
-import type { ExecutionEnv, ShellExecOptions } from "../pi.ts";
-import { NodeExecutionEnv } from "../pi.ts";
+import type { ExecutionEnv, NodeExecutionEnv, ShellExecOptions } from "../pi.ts";
 import type { ToolWorker, ToolWorkerExecResult } from "./types.ts";
 
 export class WorkerExecutionEnv implements ExecutionEnv {
@@ -25,7 +24,7 @@ export class WorkerExecutionEnv implements ExecutionEnv {
 
 	exec(command: string, options?: ShellExecOptions): Promise<ToolWorkerExecResult> {
 		return this.worker.exec(command, {
-			...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+			cwd: options?.cwd ?? this.host.cwd,
 			...(options?.env !== undefined ? { env: options.env } : {}),
 			...(options?.timeout !== undefined ? { timeoutSeconds: options.timeout } : {}),
 			...(options?.abortSignal !== undefined ? { abortSignal: options.abortSignal } : {}),

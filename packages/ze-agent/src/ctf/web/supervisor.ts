@@ -29,6 +29,7 @@ import {
 	type RoleModelNames,
 } from "../run.ts";
 import type { ToolWorkerManager } from "../tool-worker/manager.ts";
+import { runWorkspaceDir } from "../tool-worker/workspace.ts";
 import type { Budgets } from "../tree/types.ts";
 import {
 	parseRunIDTimestamp,
@@ -517,19 +518,15 @@ export class RunManager implements SupervisorApi {
 					if (managed.result !== undefined) this.finished.set(runID, managed.result);
 					this.options.liveHub?.finish(runID);
 					this.runs.delete(runID);
-					// F23: a chat-launched run owned its workspace container — stop it
-					// once no other active run shares the workdir. A later chat or run
-					// on the same workspace lazily boots a fresh one.
-					if (managed.workdir !== undefined && this.options.workers !== undefined) {
-						const workdir = managed.workdir;
-						const shared = [...this.runs.values()].some((other) => other.workdir === workdir);
-						if (!shared) {
-							try {
-								await this.options.workers.disposeFor(workdir);
-								this.publish(runID, "console", `workspace container stopped for ${workdir}`);
-							} catch {
-								// best-effort: worker teardown must not fail the run
-							}
+					// Every run owns a distinct worker key, so its challenge container can
+					// always be removed as soon as the run (including writeup) finishes.
+					if (this.options.workers !== undefined) {
+						const workspaceDir = runWorkspaceDir(store.run.runDir);
+						try {
+							await this.options.workers.disposeFor(workspaceDir);
+							this.publish(runID, "console", `challenge container stopped for ${workspaceDir}`);
+						} catch {
+							// best-effort: worker teardown must not fail the run
 						}
 					}
 					this.publish(runID, "run", `run ${runID} finished (${managed.result?.end ?? "unknown"})`);

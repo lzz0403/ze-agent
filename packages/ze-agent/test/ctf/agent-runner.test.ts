@@ -6,8 +6,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	type AgentHandle,
 	AgentRunner,
 	createPolicyHook,
 	createSaveArtifactTool,
@@ -176,6 +177,67 @@ describe("runTurn — the §14.12 turn contract", () => {
 		const handle = await runner.handleFor(makeAgent());
 		const outcome = await runner.runTurn(handle, "do the thing");
 		expect(outcome).toMatchObject({ type: "infraFailure", reason: "upstream 500" });
+	});
+
+	it("clears the armed deadline before shutting down a harness", async () => {
+		vi.useFakeTimers();
+		try {
+			const { runner } = makeRunner({ "t1/a0": [prose()] });
+			const agent = makeAgent();
+			const handle = await runner.handleFor(agent);
+			let finishPrompt: ((message: { stopReason: "aborted" }) => void) | undefined;
+			handle.harness.prompt = vi.fn(
+				() =>
+					new Promise((resolve) => {
+						finishPrompt = resolve;
+					}),
+			) as never;
+			const abort = vi.fn(async () => ({ clearedSteer: [], clearedFollowUp: [] }));
+			handle.harness.abort = abort;
+			handle.harness.requestShutdown = vi.fn();
+
+			const outcome = runner.runTurn(handle, "wait", 100);
+			runner.shutdown(agent.id);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(abort).not.toHaveBeenCalled();
+			finishPrompt?.({ stopReason: "aborted" });
+			await expect(outcome).resolves.toMatchObject({ type: "infraFailure", reason: "turn aborted" });
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("consumes abort rejection when timeout races a completed shutdown", async () => {
+		vi.useFakeTimers();
+		try {
+			const { runner } = makeRunner({});
+			let finishPrompt: ((message: { stopReason: "aborted" }) => void) | undefined;
+			const handle: AgentHandle = {
+				agentID: "t1/a0",
+				harness: {
+					prompt: () =>
+						new Promise((resolve) => {
+							finishPrompt = resolve;
+						}),
+					abort: async () => {
+						throw Object.assign(new Error("AgentHarness has been shut down"), { code: "invalid_state" });
+					},
+				} as never,
+				sessionFile: "unused",
+				submitCount: 0,
+				rejections: [],
+				toolEvidence: [],
+			};
+			const outcome = runner.runTurn(handle, "wait", 100);
+			await vi.advanceTimersByTimeAsync(100);
+			finishPrompt?.({ stopReason: "aborted" });
+			await expect(outcome).resolves.toMatchObject({
+				type: "infraFailure",
+				reason: "turn timeout after 100ms (§14.15)",
+			});
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

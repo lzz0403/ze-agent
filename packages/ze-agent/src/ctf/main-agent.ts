@@ -63,6 +63,7 @@ import {
 import { mainAgentSystemPrompt, renderPatrolTurn, renderSeedRouteTurn, renderSeedScoutTurn } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
+import { runWorkspaceDir, workerContainerCwd } from "./tool-worker/workspace.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { ideaPayloadOf } from "./tree/merge.ts";
 import { stalledTrees, wakeTarget } from "./tree/projection.ts";
@@ -598,20 +599,20 @@ export class MainAgent {
 	private async harness(): Promise<MainHandle> {
 		if (this.handle) return this.handle;
 		const { deps } = this;
-		const host = new NodeExecutionEnv({ cwd: deps.worktree });
+		const workspaceDir = runWorkspaceDir(deps.runDir);
+		const workDir = agentWorkDir(deps.runDir, "scout");
+		await mkdir(workDir, { recursive: true });
+		const host = new NodeExecutionEnv({ cwd: workDir });
 		// Tool-worker layer (same rule as the tree agents): a docker worker
-		// takes over bash; the per-command container boundary is skipped.
-		const worker = await deps.workers?.forWorkdir(deps.worktree);
+		// is keyed by this challenge's workspace, never the shared worktree.
+		const worker = await deps.workers?.forWorkdir(workspaceDir);
 		const viaWorker = worker?.kind === "docker" ? worker : undefined;
 		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "main", "sessions");
-		// F17: the Scout's scratch directory, created idempotently.
-		const workDir = agentWorkDir(deps.runDir, "scout");
-		await mkdir(workDir, { recursive: true });
 		const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: "main",
-			cwd: deps.worktree,
+			cwd: workDir,
 			metadata: { agentID: "main" },
 		});
 		const toolContext: RunnerToolContext = {
@@ -629,7 +630,7 @@ export class MainAgent {
 		const tools: AgentHarnessTool<any, any, any>[] = [
 			createMainBashTool(
 				deps.budgets.mainReconCommandTimeoutSec,
-				viaWorker === undefined ? createIsolatedBashTool(deps.scope, deps.worktree, workDir) : createBashTool(),
+				viaWorker === undefined ? createIsolatedBashTool(deps.scope, workspaceDir, workDir) : createBashTool(),
 			),
 			createReadTool(),
 			createWriteTool(),
@@ -653,7 +654,9 @@ export class MainAgent {
 				systemPrompt: mainAgentSystemPrompt(
 					deps.scope,
 					deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
-					viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : "/workspace",
+					viaWorker === undefined
+						? executionWorkDir(deps.scope, workDir)
+						: workerContainerCwd(workspaceDir, workDir),
 				),
 				streamOptions,
 				activeToolNames: [

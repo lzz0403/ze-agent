@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runWorkspaceDir } from "../../src/ctf/tool-worker/workspace.ts";
 import type { Budgets } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import { startWebControlPlane, type WebControlPlane } from "../../src/ctf/web/server.ts";
@@ -728,7 +729,7 @@ describe("chat-launched runs (F23)", () => {
 		return { forWorkdir: async () => undefined, disposeFor } as never;
 	}
 
-	it("executes in the session workdir and stops its workspace worker when the run ends", async () => {
+	it("stops the run-specific challenge worker when the run ends", async () => {
 		const sessionWs = await mkdtemp(join(tmpdir(), "ze-f23-ws-"));
 		const { models, model } = createScriptedModels(finishingScripts());
 		const disposeFor = vi.fn(async (_workdir: string) => {});
@@ -749,11 +750,16 @@ describe("chat-launched runs (F23)", () => {
 			});
 			expect(launched.status).toBe(201);
 			const { runID } = (await launched.json()) as { runID: string };
-			const runs = (manager as unknown as { runs: Map<string, { workdir?: string; task: Promise<void> }> }).runs;
-			expect(runs.get(runID)?.workdir).toBe(sessionWs);
-			await runs.get(runID)!.task;
+			const runs = (
+				manager as unknown as {
+					runs: Map<string, { run: { runDir: string }; workdir?: string; task: Promise<void> }>;
+				}
+			).runs;
+			const managed = runs.get(runID)!;
+			expect(managed.workdir).toBe(sessionWs);
+			await managed.task;
 			expect(disposeFor).toHaveBeenCalledTimes(1);
-			expect(disposeFor).toHaveBeenCalledWith(sessionWs);
+			expect(disposeFor).toHaveBeenCalledWith(runWorkspaceDir(managed.run.runDir));
 			const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as {
 				active: boolean;
 				result?: { end?: string };
@@ -767,7 +773,7 @@ describe("chat-launched runs (F23)", () => {
 		}
 	}, 90_000);
 
-	it("leaves workspace workers alone when a wizard run has no workdir", async () => {
+	it("also stops a wizard run's isolated challenge worker", async () => {
 		const { models, model } = createScriptedModels(finishingScripts());
 		const disposeFor = vi.fn(async (_workdir: string) => {});
 		const manager = new RunManager({
@@ -784,10 +790,16 @@ describe("chat-launched runs (F23)", () => {
 			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
 			expect(launched.status).toBe(201);
 			const { runID } = (await launched.json()) as { runID: string };
-			const runs = (manager as unknown as { runs: Map<string, { workdir?: string; task: Promise<void> }> }).runs;
-			expect(runs.get(runID)?.workdir).toBeUndefined();
-			await runs.get(runID)!.task;
-			expect(disposeFor).not.toHaveBeenCalled();
+			const runs = (
+				manager as unknown as {
+					runs: Map<string, { run: { runDir: string }; workdir?: string; task: Promise<void> }>;
+				}
+			).runs;
+			const managed = runs.get(runID)!;
+			expect(managed.workdir).toBeUndefined();
+			await managed.task;
+			expect(disposeFor).toHaveBeenCalledOnce();
+			expect(disposeFor).toHaveBeenCalledWith(runWorkspaceDir(managed.run.runDir));
 		} finally {
 			await manager.shutdown();
 			await plane.close();

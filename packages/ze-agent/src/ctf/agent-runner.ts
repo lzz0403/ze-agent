@@ -43,6 +43,7 @@ import {
 import { treeAgentSystemPrompt } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
+import { runWorkspaceDir, workerContainerCwd } from "./tool-worker/workspace.ts";
 import { safeArtifactPath } from "./tree/paths.ts";
 import type { Budgets, TreeAgent } from "./tree/types.ts";
 import type { LiveAgentRef } from "./web/live.ts";
@@ -384,6 +385,9 @@ export interface AgentHandle {
 	submitCount: number;
 	rejections: readonly string[];
 	toolEvidence: CapturedToolEvidence[];
+	/** The currently armed turn deadline; cleared before harness shutdown. */
+	turnTimer?: ReturnType<typeof setTimeout>;
+	timeoutAbortFailure?: string;
 }
 
 export interface AgentRunnerDeps {
@@ -424,22 +428,22 @@ export class AgentRunner {
 
 	private async createHarness(agent: TreeAgent, sessionId: string): Promise<AgentHandle> {
 		const { deps } = this;
-		const host = new NodeExecutionEnv({ cwd: deps.worktree });
+		const workspaceDir = runWorkspaceDir(deps.runDir);
+		// F17: every role keeps its own default cwd inside the run workspace.
+		const workDir = agentWorkDir(deps.runDir, agent.id);
+		await mkdir(workDir, { recursive: true });
+		const host = new NodeExecutionEnv({ cwd: workDir });
 		// Tool-worker layer: when a docker worker is enabled, bash executes inside
-		// the long-lived tool container (workspace mounted at /workspace) and the
-		// per-command container boundary is skipped — the worker IS the boundary.
-		const worker = await deps.workers?.forWorkdir(deps.worktree);
+		// one long-lived container for this challenge run. Other challenges have
+		// different workspace keys and therefore different containers.
+		const worker = await deps.workers?.forWorkdir(workspaceDir);
 		const viaWorker = worker?.kind === "docker" ? worker : undefined;
 		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "trees", agent.tree, "sessions");
-		// F17: the agent's scratch directory — created idempotently here and
-		// re-ensured by the engine every turn.
-		const workDir = agentWorkDir(deps.runDir, agent.id);
-		await mkdir(workDir, { recursive: true });
 		const store = createJsonlSessionStore({ fs: host, sessionsRoot });
 		const session = await createSessionRepository({ store }).create({
 			id: sessionId,
-			cwd: deps.worktree,
+			cwd: workDir,
 			metadata: { agentID: agent.id, tree: agent.tree },
 		});
 		const toolContext: RunnerToolContext = {
@@ -453,7 +457,7 @@ export class AgentRunner {
 		// Mixed context types across built-in and engine tools: the harness
 		// binds `toolContext` per turn; the union collapses to any here.
 		const tools: AgentHarnessTool<any, any, any>[] = [
-			viaWorker === undefined ? createIsolatedBashTool(deps.scope, deps.worktree, workDir) : createBashTool(),
+			viaWorker === undefined ? createIsolatedBashTool(deps.scope, workspaceDir, workDir) : createBashTool(),
 			createReadTool(),
 			createWriteTool(),
 			createEditTool(),
@@ -472,7 +476,10 @@ export class AgentRunner {
 					lineage: agent.lineage,
 					scope: deps.scope,
 					skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
-					workDir: viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : "/workspace",
+					workDir:
+						viaWorker === undefined
+							? executionWorkDir(deps.scope, workDir)
+							: workerContainerCwd(workspaceDir, workDir),
 				});
 
 		const handle: AgentHandle = {
@@ -558,11 +565,20 @@ export class AgentRunner {
 		handle.submitCount = 0;
 		handle.rejections = [];
 		handle.toolEvidence = [];
+		handle.timeoutAbortFailure = undefined;
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
-			void handle.harness.abort();
+			// shutdown may win this race. abort() then rejects with invalid_state;
+			// consuming that expected rejection keeps Node from terminating the
+			// supervisor with an unhandled promise rejection.
+			void handle.harness.abort().catch((cause: unknown) => {
+				const error = cause as { code?: unknown; message?: unknown };
+				if (error.code === "invalid_state" && error.message === "AgentHarness has been shut down") return;
+				handle.timeoutAbortFailure = cause instanceof Error ? cause.message : String(cause);
+			});
 		}, effectiveTimeout);
+		handle.turnTimer = timer;
 		try {
 			let message = await handle.harness.prompt(promptText);
 			if (handle.captured === undefined && message.stopReason === "stop") {
@@ -583,9 +599,12 @@ export class AgentRunner {
 				return { type: "infraFailure", reason: message.errorMessage ?? "provider error" };
 			}
 			if (message.stopReason === "aborted") {
+				const abortFailure = handle.timeoutAbortFailure;
 				return {
 					type: "infraFailure",
-					reason: timedOut ? `turn timeout after ${effectiveTimeout}ms (§14.15)` : "turn aborted",
+					reason: timedOut
+						? `turn timeout after ${effectiveTimeout}ms (§14.15)${abortFailure === undefined ? "" : `; abort failed: ${abortFailure}`}`
+						: "turn aborted",
 				};
 			}
 			return {
@@ -596,6 +615,8 @@ export class AgentRunner {
 			return { type: "infraFailure", reason: (error as Error).message };
 		} finally {
 			clearTimeout(timer);
+			if (handle.turnTimer === timer) handle.turnTimer = undefined;
+			handle.timeoutAbortFailure = undefined;
 			handle.validateSubmission = undefined;
 		}
 	}
@@ -636,6 +657,10 @@ export class AgentRunner {
 	private discardHandle(agentID: string): void {
 		const handle = this.handles.get(agentID);
 		if (!handle) return;
+		if (handle.turnTimer !== undefined) {
+			clearTimeout(handle.turnTimer);
+			handle.turnTimer = undefined;
+		}
 		this.deps.onAgentHarnessClosed?.(agentID);
 		handle.harness.requestShutdown();
 		this.handles.delete(agentID);
