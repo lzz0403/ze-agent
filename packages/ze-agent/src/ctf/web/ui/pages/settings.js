@@ -43,6 +43,7 @@ export async function mount(el) {
 	let settingsData;
 	let skillsData;
 	let workerData;
+	let demoMode = false;
 	try {
 		[settingsData, skillsData, workerData] = await Promise.all([
 			api("/api/settings"),
@@ -51,8 +52,13 @@ export async function mount(el) {
 			api("/api/worker").catch(() => undefined),
 		]);
 	} catch (error) {
-		patch(container, h("div", { class: "problems" }, h("div", { class: "problem" }, error.message)));
-		return () => {};
+		if (error.status !== 404) {
+			patch(container, h("div", { class: "problems" }, h("div", { class: "problem" }, error.message)));
+			return () => {};
+		}
+		demoMode = true;
+		settingsData = { config: {}, path: "演示服务未提供配置文件", exists: false, problems: [] };
+		skillsData = { skills: [], diagnostics: [] };
 	}
 	let config = settingsData.config || {};
 	const skills = skillsData.skills || [];
@@ -133,7 +139,7 @@ export async function mount(el) {
 	};
 	renderWorkerStatus(workerData);
 	const workerControlButton = (label, action, done, title) => {
-		const button = h("button", { class: "btn small", type: "button", title }, label);
+		const button = h("button", { class: "btn small", type: "button", title, disabled: demoMode }, label);
 		button.addEventListener("click", async () => {
 			button.disabled = true;
 			try {
@@ -384,7 +390,7 @@ export async function mount(el) {
 		["platform", "平台", platformPanel],
 		["skills", "技能库", skillsPanel],
 	];
-	let activeCat = "general";
+	let activeCat = "model";
 	const navBtns = new Map();
 	const showCat = (key) => {
 		activeCat = key;
@@ -416,7 +422,7 @@ export async function mount(el) {
 				{ class: "settings-content" },
 				CATS.map(([, , panel]) => panel),
 				problems,
-				h("div", { class: "settings-savebar" }, h("button", { class: "btn primary", type: "submit" }, "保存设置")),
+				h("div", { class: "settings-savebar" }, h("span", { class: "muted small" }, demoMode ? "当前演示服务未提供设置 API，表单仅供预览。" : "配置写入前会完整校验；部分改动需要重启后生效。"), h("button", { class: "btn primary", type: "submit", disabled: demoMode }, "保存设置")),
 			),
 		),
 	);
@@ -505,10 +511,11 @@ export async function mount(el) {
 				"div",
 				{},
 				h("div", { class: "eyebrow" }, "Settings"),
-				h("h2", {}, "设置"),
+				h("h2", {}, "应用设置"),
 				h("p", { class: "subtitle" }, "分类管理 ze-agentdev.json；保存为整体替换（敏感字段留空保持现值），写入前经完整校验。"),
 			),
 		),
+		demoMode ? h("div", { class: "settings-demo-note" }, "演示服务未提供设置 API。连接完整的 ze-agent 服务后可查看并保存实际配置。") : null,
 		form,
 	);
 

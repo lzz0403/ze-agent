@@ -199,6 +199,11 @@ export async function mount(el, params) {
 		}
 		const heroSub = flow.querySelector(".chat-hero-sub");
 		if (heroSub) heroSub.textContent = HERO_SUB[next];
+		if (flow.querySelector(".chat-hero")) {
+			clear(flow);
+			flow.append(hero());
+		}
+		renderContext();
 	};
 
 	const exerciseCard = (exercise) => {
@@ -379,7 +384,8 @@ export async function mount(el, params) {
 	const composerSeat = h("div", { class: "chat-composer-seat" }, composer);
 	const scroll = h("div", { class: "chat-scroll" }, flow, totopWrap, composerSeat);
 	const mainCol = h("div", { class: "chat-main" }, scroll);
-	const page = h("div", { class: "chat-page" }, mainCol);
+	const context = h("aside", { class: "chat-context" });
+	const page = h("div", { class: "chat-page" }, mainCol, context);
 	el.append(page);
 
 	// ---- scroll machinery（吸底跟随 + 回到底部浮钮 + composer 高度变量）-------
@@ -445,6 +451,15 @@ export async function mount(el, params) {
 	// ---- 空态 Hero -----------------------------------------------------------
 
 	const hero = () => {
+		const options = h("div", { class: "chat-start-actions" },
+			[["chat", "自由对话", "提问、查看文件并使用工具"], ["solve", "发起解题", "提交题目并启动调查运行"], ["platform", "平台调度", "协调多道题目的运行"]].map(([key, label, description]) =>
+				h("button", { class: `chat-start-option${mode === key ? " active" : ""}`, type: "button", onclick: () => setMode(key) },
+					h("strong", {}, label), h("small", {}, description))),
+		);
+		const solveSetup = mode === "solve" ? h("div", { class: "chat-solve-setup" },
+			h("div", { class: "chat-solve-categories" }, CATEGORIES.map((category) => h("button", { class: `chat-solve-category${solveCategory === category ? " active" : ""}`, type: "button", onclick: () => { solveCategory = category; localStorage.setItem("ze-chat-category", category); catChip.set({ label: category }); clear(flow); flow.append(hero()); } }, category))),
+			h("label", {}, "目标 URL / IP（可选）", h("input", { type: "text", placeholder: "https://target.example.com", autocomplete: "off", value: solveTarget, oninput: (event) => { solveTarget = event.target.value; localStorage.setItem("ze-chat-target", solveTarget); } })),
+		) : null;
 		if (chatID !== null) {
 			// 已建会话（hero 只在无消息时渲染）：工作区仍可更换，首条消息后锁定
 			const bound = getState().chatSessions.find((session) => session.id === chatID)?.workdir;
@@ -454,6 +469,8 @@ export async function mount(el, params) {
 				h("div", { class: "chat-hero-glow" }),
 				h("div", { class: "chat-hero-title" }, "开始对话"),
 				h("div", { class: "chat-hero-sub" }, HERO_SUB[mode]),
+				options,
+				solveSetup,
 				h(
 					"div",
 					{ class: "chat-ws-row" },
@@ -470,8 +487,10 @@ export async function mount(el, params) {
 			"div",
 			{ class: "chat-hero" },
 			h("div", { class: "chat-hero-glow" }),
-			h("div", { class: "chat-hero-title" }, "开始对话"),
+			h("div", { class: "chat-hero-title" }, mode === "solve" ? "发起调查任务" : "开始对话"),
 			h("div", { class: "chat-hero-sub" }, HERO_SUB[mode]),
+			options,
+			solveSetup,
 			h(
 				"div",
 				{ class: "chat-ws-row" },
@@ -484,6 +503,19 @@ export async function mount(el, params) {
 			),
 		);
 	};
+
+	function renderContext() {
+		const bound = chatID ? getState().chatSessions.find((session) => session.id === chatID)?.workdir : null;
+		const workdir = bound || selectedWorkdir;
+		const active = getState().runs.find((run) => run.active);
+		patch(context,
+			h("div", { class: "chat-context-head" }, h("strong", {}, "当前上下文")),
+			h("section", { class: "chat-context-section" }, h("h3", {}, "工作区"), h("div", { class: "chat-context-value" }, h("strong", {}, workdir ? workdirBase(workdir) : "默认工作区"), h("span", { class: "mono muted small" }, workdir || "supervisor 启动目录")), h("button", { class: "btn small", type: "button", onclick: () => void (chatID ? changeWorkdir() : openWorkspacePicker()) }, "切换工作区")),
+			h("section", { class: "chat-context-section" }, h("h3", {}, "当前模式"), h("div", { class: "chat-context-value" }, h("strong", {}, MODES[mode].label), h("span", { class: "muted small" }, MODES[mode].desc))),
+			h("section", { class: "chat-context-section" }, h("h3", {}, "活跃运行"), active ? h("div", { class: "chat-context-value" }, h("strong", { class: "mono" }, active.id), h("span", { class: "muted small" }, `${active.agents} 个代理 · ${active.records} 条记录`), h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(active.id)}/console` }, "打开工作台 →")) : h("p", { class: "muted small" }, "暂无活跃运行。")),
+			h("section", { class: "chat-context-section" }, h("h3", {}, "快捷入口"), h("a", { href: "#/" }, "查看运行总览 →"), h("a", { href: "#/platform" }, "平台题目调度 →")),
+		);
+	}
 
 	// ---- 历史渲染 ------------------------------------------------------------
 
@@ -892,9 +924,11 @@ export async function mount(el, params) {
 
 	await loadHistory();
 	setMode(mode); // 同步 chip/胶囊/placeholder；持久化为 platform 时启动轮询
+	renderContext();
 	input.focus();
 	// 会话列表到达后刷新 hero 里的工作区展示（创建时绑定的只读说明）
 	const unsubscribe = subscribe(() => {
+		renderContext();
 		if (chatID !== null && flow.querySelector(".chat-hero")) {
 			clear(flow);
 			flow.append(hero());

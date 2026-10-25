@@ -100,13 +100,14 @@ function entryNode(entry) {
 // ---------------------------------------------------------------------------
 
 export async function mount(el, { id: runID, root, aid }) {
+	const treeNavSlot = h("aside", { class: "agent-nav" });
 	const metaSlot = h("div", { class: "agent-meta-slot" });
 	const transcriptSlot = h("div", { class: "transcript" });
 
 	el.append(
 		h(
 			"div",
-			{ class: "page" },
+			{ class: "page agent-detail-page" },
 			h(
 				"header",
 				{ class: "topbar" },
@@ -119,33 +120,41 @@ export async function mount(el, { id: runID, root, aid }) {
 				),
 				h("div", { class: "actions" }, h("a", { class: "btn", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}` }, "← 返回树")),
 			),
-			metaSlot,
-			transcriptSlot,
+			h("div", { class: "agent-workspace" }, treeNavSlot, h("section", { class: "agent-transcript-panel" }, h("div", { class: "agent-transcript-heading" }, h("span", { class: "eyebrow" }, "SESSION TIMELINE"), h("strong", {}, "会话过程"), h("span", { class: "muted small" }, "思考、工具调用与结果")), transcriptSlot), h("aside", { class: "agent-inspector" }, h("div", { class: "agent-inspector-heading" }, "智能体详情"), metaSlot)),
 		),
 	);
 
 	try {
-		const data = await api(
-			`/api/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}/agents/${encodeURIComponent(aid)}/transcript`,
+		const [data, treeData] = await Promise.all([
+			api(`/api/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}/agents/${encodeURIComponent(aid)}/transcript`).catch((error) => ({ error })),
+			api(`/api/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}`).catch(() => null),
+		]);
+		const agent = data.agent ?? treeData?.tree?.agents?.[aid];
+		if (!agent) throw data.error || new Error("找不到该代理");
+		const agents = Object.values(treeData?.tree?.agents ?? {});
+		patch(treeNavSlot,
+			h("div", { class: "agent-nav-heading" }, h("strong", {}, "任务与智能体"), h("span", { class: "mono muted" }, String(agents.length))),
+			h("a", { class: "agent-nav-root", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}` }, h("span", { class: "eyebrow" }, "调查树"), h("strong", {}, treeData?.tree?.records?.[treeData.tree.seedIdea]?.payload?.title || root), h("span", { class: "muted small" }, "查看拓扑与黑板记录 →")),
+			h("div", { class: "agent-nav-list" }, agents.length ? agents.map((item) => h("a", { class: `agent-nav-row${item.id === aid ? " active" : ""}`, href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}/agents/${encodeURIComponent(item.id)}` }, h("span", { class: "mono" }, item.id), h("span", {}, treeData.tree.records?.[item.ideaRecord]?.payload?.title || item.ideaRecord || "代理"), statusPill(item.state))) : h("div", { class: "agent-nav-row active" }, h("span", { class: "mono" }, aid), h("span", {}, "当前代理"))),
 		);
-		const agent = data.agent;
 		patch(
 			metaSlot,
 			h(
 				"div",
-				{ class: "card agent-meta" },
+				{ class: "agent-meta" },
+				h("div", { class: "agent-meta-title" }, h("span", { class: "eyebrow" }, "SELECTED AGENT"), h("strong", { class: "mono" }, aid)),
 				h("div", { class: "row" }, h("span", { class: "muted" }, "状态"), statusPill(agent.state)),
 				h("div", { class: "row" }, h("span", { class: "muted" }, "想法记录"), h("span", { class: "mono" }, agent.ideaRecord)),
-				h("div", { class: "row" }, h("span", { class: "muted" }, "子代"), h("span", {}, String(agent.children.length))),
-				h("div", { class: "row" }, h("span", { class: "muted" }, "补充 / 重生"), h("span", {}, `${agent.refills} / ${agent.respawns}`)),
-				h("div", { class: "row" }, h("span", { class: "muted" }, "末回合"), h("span", {}, timeAgo(agent.lastTurnAt))),
-				h("div", { class: "row" }, h("span", { class: "muted" }, "谱系"), h("span", { class: "mono small" }, agent.lineage.join(" → "))),
+				h("div", { class: "row" }, h("span", { class: "muted" }, "子代"), h("span", {}, String(agent.children?.length ?? 0))),
+				h("div", { class: "row" }, h("span", { class: "muted" }, "补充 / 重生"), h("span", {}, `${agent.refills ?? 0} / ${agent.respawns ?? 0}`)),
+				h("div", { class: "row" }, h("span", { class: "muted" }, "末回合"), h("span", {}, agent.lastTurnAt ? timeAgo(agent.lastTurnAt) : "暂无")),
+				h("div", { class: "row" }, h("span", { class: "muted" }, "谱系"), h("span", { class: "mono small" }, (agent.lineage ?? []).join(" → ") || "—")),
 			),
 		);
 
 		const sessions = data.sessions || [];
 		if (sessions.length === 0) {
-			patch(transcriptSlot, emptyState("该代理尚无持久化会话内容。"));
+			patch(transcriptSlot, emptyState(data.error?.status === 404 ? "此服务未提供持久化会话接口。" : "该代理尚无持久化会话内容。"));
 		} else {
 			patch(
 				transcriptSlot,

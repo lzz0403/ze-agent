@@ -15,6 +15,7 @@
 import { api } from "../../lib/api.js";
 import { CONVO_SVG, pinBottom } from "../../lib/convo.js";
 import { h, clear } from "../../lib/dom.js";
+import { formatDateTime } from "../../lib/fmt.js";
 import { LiveFeed, fetchLiveAgents, fetchLiveHistory, liveAgentLabel, openLiveStream } from "../../lib/liveView.js";
 
 const PAGE_SIZE = 500;
@@ -27,11 +28,13 @@ export async function mount(el, ctx) {
 	// ---- 布局：左名录 + 右对话列（复用 chat-* 滚动/消息样式）------------------
 
 	const rosterEl = h("div", { class: "live-roster" });
+	const inspector = h("aside", { class: "live-inspector" });
+	const streamTitle = h("div", { class: "live-stream-title" });
 	const column = h("div", { class: "chat-flow live-flow" });
 	const totopBtn = h("button", { class: "chat-totop", type: "button", title: "回到底部", html: CONVO_SVG.down });
 	const totopWrap = h("div", { class: "chat-totop-wrap live-totop" }, totopBtn);
 	const scroll = h("div", { class: "chat-scroll live-scroll" }, column, totopWrap);
-	el.append(h("div", { class: "live-wrap" }, rosterEl, h("div", { class: "live-main" }, scroll)));
+	el.append(h("div", { class: "live-wrap" }, rosterEl, h("div", { class: "live-main" }, streamTitle, scroll), inspector));
 
 	let batching = false; // 批量渲染期间不逐帧吸底
 	const scroller = pinBottom(scroll, totopWrap, totopBtn);
@@ -69,11 +72,30 @@ export async function mount(el, ctx) {
 			h("span", { class: "live-agent-label" }, label),
 		);
 
+	const renderInspector = () => {
+		const entry = agents.get(selection);
+		const frames = framesByAgent.get(selection) ?? [];
+		const tree = entry?.ref.tree;
+		clear(streamTitle);
+		clear(inspector);
+		streamTitle.append(h("span", { class: "eyebrow" }, "LIVE STREAM"), h("strong", {}, liveAgentLabel(selection)), h("span", { class: "muted small" }, entry?.open === true ? "● 正在输出" : "○ 暂无实时输出"));
+		inspector.append(
+			h("div", { class: "live-inspector-heading" }, h("span", { class: "eyebrow" }, "AGENT INSPECTOR"), h("h3", {}, "代理详情")),
+			h("div", { class: "live-inspector-id mono" }, selection),
+			h("div", { class: "row" }, h("span", { class: "muted" }, "状态"), h("strong", {}, entry?.open === true ? "运行中" : entry?.open === false ? "已停止或无输出" : "状态未知")),
+			h("div", { class: "row" }, h("span", { class: "muted" }, "角色"), h("strong", {}, entry?.ref.role === "main" || selection === "main" ? "主代理" : "树代理")),
+			h("div", { class: "row" }, h("span", { class: "muted" }, "已加载帧"), h("strong", { class: "mono" }, String(frames.length))),
+			h("div", { class: "row" }, h("span", { class: "muted" }, "最近活动"), h("span", { class: "small" }, entry?.lastTs ? formatDateTime(entry.lastTs) : "暂无")),
+			tree ? h("div", { class: "live-inspector-links" }, h("span", { class: "muted small" }, "所属任务树"), h("strong", {}, treeTitles.get(tree) || tree), h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree)}/agents/${encodeURIComponent(selection)}` }, "打开完整会话 →"), h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree)}` }, "查看任务树")) : h("div", { class: "live-inspector-links" }, h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(runID)}/console` }, "返回控制台")),
+		);
+	};
+
 	const renderRoster = () => {
 		if (disposed) return;
 		rosterSig = [...agents.values()].map((entry) => `${entry.ref.id}:${entry.open ? 1 : 0}`).join("|");
 		clear(rosterEl);
 		rosterEl.append(h("div", { class: "live-roster-title muted small" }, "实况"));
+		if (![...agents.values()].some((entry) => entry.ref.role === "main")) rosterEl.append(rosterRow("main", "主代理", { dot: false }));
 		for (const entry of agents.values()) {
 			if (entry.ref.role === "main") rosterEl.append(rosterRow(entry.ref.id, liveAgentLabel(entry.ref.id), { dot: entry.open }));
 		}
@@ -91,6 +113,7 @@ export async function mount(el, ctx) {
 				rosterEl.append(rosterRow(entry.ref.id, entry.ref.id, { dot: entry.open }));
 			}
 		}
+		renderInspector();
 	};
 
 	/** 逐帧路径的名录门控：只有 agent 集合/开关状态变化才重建。 */
@@ -155,6 +178,7 @@ export async function mount(el, ctx) {
 			scroller.followBottom(true);
 			requestAnimationFrame(() => scroller.followBottom());
 		}
+		renderInspector();
 	};
 
 	// ---- 翻页：向前拉一页，prepend 后补偿滚动高度 -------------------------------
@@ -194,6 +218,7 @@ export async function mount(el, ctx) {
 		if (key === selection && framesByAgent.has(key)) return;
 		selection = key;
 		renderRoster();
+		renderInspector();
 		if (framesByAgent.has(key)) {
 			renderPage();
 			return;
@@ -209,6 +234,11 @@ export async function mount(el, ctx) {
 			if (disposed || token !== viewToken) return;
 			tailSeq = Math.max(tailSeq, page.tail);
 			const per = page.frames;
+			if (!agents.has(key)) {
+				const ref = per[per.length - 1]?.agent ?? { id: key, role: key === "main" ? "main" : "tree" };
+				agents.set(key, { ref, open: null, lastTs: per[per.length - 1]?.ts ?? 0 });
+				renderRoster();
+			}
 			framesByAgent.set(key, per);
 			pageInfo.set(key, { oldestSeq: per.length > 0 ? per[0].seq : 0, hasMore: page.hasMore });
 			// 合并拉取期间到达的实时帧（seq 去重）
@@ -245,6 +275,7 @@ export async function mount(el, ctx) {
 		}
 		renderRosterIfChanged();
 		if (frame.agent.id === selection && per !== undefined) feed.accept(frame);
+		if (frame.agent.id === selection) renderInspector();
 	};
 
 	// ---- 启动：名录（全流）→ 默认视野历史页 → SSE 从尾部续传 -------------------------

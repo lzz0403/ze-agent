@@ -2,7 +2,7 @@
  * app.js — dsh 风格外壳 + 路由器 + 共享轮询。
  *
  * 侧边栏（仿 dsh）：品牌行 + 全宽「＋ 新对话」圆角条 + 按工作区分组的对话
- * 历史列表（悬浮显示删除钮），底部图标条浓缩其它页面入口（运行 / 接入确认 /
+ * 历史列表（悬浮显示删除钮），底部图标条浓缩其它页面入口（运行 / 待办中心 /
  * 平台调度 / 设置 / 主题切换 + 连接状态点）。原「启动」页已并入对话页；
  * 「平台调度」为中心协调器控制台（连接配置仍在设置页）。
  *
@@ -23,6 +23,7 @@ import * as runsPage from "./pages/runs.js";
 import * as chatPage from "./pages/chat.js";
 import * as settingsPage from "./pages/settings.js";
 import * as intakePage from "./pages/intake.js";
+import * as attentionPage from "./pages/attention.js";
 import * as platformPage from "./pages/platform.js";
 import * as runPage from "./pages/run.js";
 import * as treePage from "./pages/tree.js";
@@ -46,6 +47,7 @@ const routes = [
 	{ pattern: ["chat"], page: chatPage },
 	{ pattern: ["chat", ":id"], page: chatPage },
 	{ pattern: ["settings"], page: settingsPage },
+	{ pattern: ["attention"], page: attentionPage },
 	{ pattern: ["intake"], page: intakePage },
 	{ pattern: ["platform"], page: platformPage },
 	{ pattern: ["runs", ":id"], page: runPage, tab: "auto" },
@@ -89,6 +91,8 @@ let currentUnmount = null;
 async function render() {
 	const parts = route();
 	const { route: matched, params } = matchRoute(parts);
+	document.body.classList.add("workbench-mode");
+	document.body.dataset.page = parts[0] ?? "runs";
 	updateNav(parts[0] === "runs" ? "" : (parts[0] ?? ""));
 	renderSessions();
 	if (typeof currentUnmount === "function") {
@@ -99,15 +103,33 @@ async function render() {
 		}
 	}
 	currentUnmount = null;
+	document.body.classList.add("workbench-mode");
 	const view = document.querySelector("#view");
 	view.replaceChildren();
 	view.scrollTo?.(0, 0);
+	if (parts[0] !== "runs") view.append(suiteHeader(parts));
 	try {
 		currentUnmount = (await matched.page.mount(view, { ...params, tab: matched.tab })) || null;
 	} catch (error) {
 		console.error(error);
 		view.append(errorView(error));
 	}
+}
+
+function suiteHeader(parts) {
+	const labels = { chat: "对话", attention: "待办中心", intake: "接入确认", platform: "平台题目调度", settings: "应用设置" };
+	const title = labels[parts[0]] ?? "运行总览";
+	const active = getState().runs.filter((run) => run.active).length;
+	return h("header", { class: "suite-header" },
+		h("a", { class: "suite-wordmark", href: "#/" }, "澤", h("span", {}, "agent")),
+		h("span", { class: "suite-separator" }, "›"),
+		h("a", { href: "#/" }, "运行"),
+		h("span", { class: "suite-separator" }, "/"),
+		h("strong", {}, title),
+		h("span", { class: "suite-live" }, h("span", { class: "dot" }), h("span", { class: "suite-live-count" }, `${active} 个运行中`)),
+		h("span", { class: "suite-header-spacer" }),
+		h("a", { class: "suite-header-link", href: "#/" }, "运行总览"),
+	);
 }
 
 function errorView(error) {
@@ -138,7 +160,7 @@ const ICON = {
 };
 
 let sidebarSessions = null;
-let intakeBadgeEl = null;
+let attentionBadgeEl = null;
 
 /** 工作区路径的显示名（basename）。 */
 function workdirName(workdir) {
@@ -150,8 +172,12 @@ function workdirName(workdir) {
 /** 对话历史列表：按工作区分组（dsh WorkspaceBrowser 的克制版）。 */
 function renderSessions() {
 	if (sidebarSessions === null) return;
-	const { chatSessions, intake } = getState();
-	if (intakeBadgeEl !== null) intakeBadgeEl.hidden = !intake?.waiting;
+	const { chatSessions, intake, attentionCount } = getState();
+	const count = attentionCount ?? (intake?.waiting ? 1 : 0);
+	if (attentionBadgeEl !== null) {
+		attentionBadgeEl.hidden = count === 0;
+		attentionBadgeEl.textContent = count > 9 ? "9+" : String(count);
+	}
 	const parts = route();
 	const activeID = parts[0] === "chat" ? (parts[1] ?? null) : null;
 	if (chatSessions.length === 0) {
@@ -212,10 +238,11 @@ function updateNav(activeKey) {
 	document.querySelectorAll(".side-icons a").forEach((a) => {
 		a.classList.toggle("active", a.dataset.key === activeKey);
 	});
+	document.querySelector(".side-new")?.classList.toggle("active", activeKey === "chat");
 }
 
 function buildShell() {
-	intakeBadgeEl = h("span", { class: "nav-badge side-icon-badge", hidden: true }, "!");
+	attentionBadgeEl = h("span", { class: "nav-badge side-icon-badge", hidden: true }, "0");
 	const connection = h("span", { class: "side-conn", title: "控制面连接正常（轮询中）" }, h("span", { class: "dot" }));
 	const themeBtn = h(
 		"button",
@@ -242,6 +269,11 @@ function buildShell() {
 	});
 
 	sidebarSessions = h("div", { class: "side-sessions" });
+	const conversationRail = h("aside", { class: "conversation-rail" },
+		h("div", { class: "conversation-rail-head" }, h("strong", {}, "对话历史"), h("button", { class: "btn small", type: "button", onclick: () => newBtn.click() }, "+ 新建对话")),
+		h("div", { class: "side-label" }, "工作区与会话"),
+		sidebarSessions,
+	);
 	const sidebar = h(
 		"aside",
 		{ class: "sidebar" },
@@ -252,13 +284,11 @@ function buildShell() {
 			h("span", { class: "brand-text" }, h("h1", {}, "澤agent"), h("small", {}, "Control Plane")),
 		),
 		newBtn,
-		h("div", { class: "side-label" }, "对话"),
-		sidebarSessions,
 		h(
 			"div",
 			{ class: "side-icons" },
 			iconLink("#/", "", "运行", ICON.runs),
-			iconLink("#/intake", "intake", "接入确认", ICON.intake, intakeBadgeEl),
+			iconLink("#/attention", "attention", "待办中心", ICON.intake, attentionBadgeEl),
 			iconLink("#/platform", "platform", "平台调度", ICON.trophy),
 			iconLink("#/settings", "settings", "设置", ICON.settings),
 			themeBtn,
@@ -267,20 +297,46 @@ function buildShell() {
 	);
 
 	const main = h("main", { class: "main", id: "view" });
-	document.querySelector("#app").append(h("div", { class: "shell" }, sidebar, main));
+	document.querySelector("#app").append(h("div", { class: "shell" }, sidebar, conversationRail, main));
 
 	subscribe(renderSessions);
 	renderSessions();
 }
 
 // ---------------------------------------------------------------------------
-// Shared pollers: runs + intake + chat sessions (5s), settings (30s)
+// Shared pollers: runs + attention + chat sessions (5s), settings (30s)
 // ---------------------------------------------------------------------------
+
+let attentionPolling = false;
+let lastAttentionPoll = 0;
+
+async function pollAttentionBadge(runs, intake) {
+	if (attentionPolling || Date.now() - lastAttentionPoll < 15000) return;
+	attentionPolling = true;
+	lastAttentionPoll = Date.now();
+	try {
+		const results = await Promise.all(runs.slice(0, 24).map(async (run) => {
+			const id = encodeURIComponent(run.id);
+			const [flags, forest, consoleView] = await Promise.all([
+				run.active ? api(`/api/runs/${id}/flags`).catch(() => null) : null,
+				run.active ? api(`/api/runs/${id}/forest`).catch(() => null) : null,
+				run.active ? api(`/api/runs/${id}/console`).catch(() => null) : null,
+			]);
+			return (run.active ? flags?.pending?.length || 0 : 0) + (consoleView?.pendingQuestion ? 1 : 0) + (forest?.snapshot?.blockedAgents > 0 ? 1 : 0);
+		}));
+		setState({ attentionCount: results.reduce((total, count) => total + count, intake?.waiting ? 1 : 0) });
+	} finally {
+		attentionPolling = false;
+	}
+}
 
 async function pollRuns() {
 	try {
 		const data = await api("/api/runs");
 		setState({ runs: data.runs || [], intake: data.intake || null });
+		void pollAttentionBadge(data.runs || [], data.intake).catch(() => {});
+		const counter = document.querySelector(".suite-live-count");
+		if (counter) counter.textContent = `${(data.runs || []).filter((run) => run.active).length} 个运行中`;
 	} catch {
 		// transient — the next tick retries; pages show their own errors
 	}
@@ -324,6 +380,7 @@ export async function refreshChatSessions() {
 
 // ---------------------------------------------------------------------------
 
+document.body.classList.add("workbench-mode");
 buildShell();
 startPollers();
 window.addEventListener("hashchange", render);

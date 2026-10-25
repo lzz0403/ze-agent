@@ -6,6 +6,7 @@
 const state = {
 	runs: [], // RunSummary[] from /api/runs
 	intake: null, // IntakeView | null
+	attentionCount: null, // number | null until first badge poll
 	settings: null, // settings GET payload | null
 	chatSessions: [], // ChatSessionSummary[] from /api/chat/sessions (sidebar history)
 	loading: false,

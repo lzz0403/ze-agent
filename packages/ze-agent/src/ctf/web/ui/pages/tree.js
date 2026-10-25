@@ -187,11 +187,12 @@ export async function mount(el, { id: runID, root }) {
 	const feedSlot = h("div", { class: "record-feed" });
 	const feedCount = h("span", { class: "muted small" });
 	const summarySlot = h("aside", { class: "card sticky" });
+	const treeNavSlot = h("aside", { class: "tree-nav" });
 
 	el.append(
 		h(
 			"div",
-			{ class: "page" },
+			{ class: "page tree-detail-page" },
 			h(
 				"header",
 				{ class: "topbar" },
@@ -206,10 +207,11 @@ export async function mount(el, { id: runID, root }) {
 			),
 			h(
 				"div",
-				{ class: "split-wide" },
+				{ class: "tree-workspace" },
+				treeNavSlot,
 				h(
 					"section",
-					{},
+					{ class: "tree-primary" },
 					graphSlot,
 					sectionTitle("黑板记录", h("span", {}, feedCount)),
 					h("div", { class: "chips" }, chips),
@@ -237,6 +239,13 @@ export async function mount(el, { id: runID, root }) {
 		if (!tree) return;
 		const status = tree.archived ? "archived" : tree.dead ? "dead" : "alive";
 		const agents = Object.values(tree.agents);
+		const titleFor = (agent) => tree.records?.[agent.ideaRecord]?.payload?.title || agent.id;
+		patch(treeNavSlot,
+			h("div", { class: "tree-nav-head" }, h("strong", {}, "任务与代理"), h("span", { class: "mono muted" }, String(agents.length))),
+			h("div", { class: "tree-nav-seed" }, h("span", { class: "eyebrow" }, "当前调查树"), h("strong", {}, tree.records?.[tree.seedIdea]?.payload?.title || tree.seedIdea || tree.root), statusPill(status)),
+			h("div", { class: "tree-nav-list" }, agents.map((agent, index) => h("a", { class: `tree-nav-agent${index === 0 ? " active" : ""}`, href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}/agents/${encodeURIComponent(agent.id)}` }, h("span", { class: "mono" }, agent.id), h("span", {}, titleFor(agent)), statusPill(agent.state)))),
+			h("a", { class: "tree-nav-back", href: `#/runs/${encodeURIComponent(runID)}/forest` }, "← 查看全部任务树"),
+		);
 		patch(
 			summarySlot,
 			h("h3", {}, "树概要"),
@@ -248,6 +257,8 @@ export async function mount(el, { id: runID, root }) {
 				h("div", { class: "row" }, h("span", { class: "muted" }, "记录"), h("strong", {}, String(Object.keys(tree.records).length))),
 				h("div", { class: "row" }, h("span", { class: "muted" }, "种子"), h("span", { class: "mono" }, tree.seedIdea)),
 			),
+			h("h3", {}, "代理进展"),
+			h("div", { class: "tree-summary-agents" }, agents.map((agent) => h("a", { href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}/agents/${encodeURIComponent(agent.id)}` }, h("span", { class: "mono" }, agent.id), h("span", {}, titleFor(agent)), statusPill(agent.state)))),
 		);
 	}
 

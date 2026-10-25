@@ -53,6 +53,13 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 	const timingSlot = h("div", { class: "muted small hero-timing" });
 	const metricsRow = h("div", { class: "grid metrics" });
 	const content = h("div", { class: "workspace-content" });
+	const breadcrumbTitle = h("span", { class: "wb-breadcrumb-title" }, runID);
+	const shareButton = h("button", { class: "btn wb-share", type: "button", onclick: async () => {
+		try {
+			await navigator.clipboard.writeText(location.href);
+			toast("运行链接已复制");
+		} catch { toast("复制链接失败", { error: true }); }
+	} }, "分享");
 
 	const tabLinks = tabs.map(([key, label, href]) =>
 		h("a", { href, class: key === tab ? "active" : "", dataset: { tab: key } }, label),
@@ -65,13 +72,13 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 			h(
 				"header",
 				{ class: "topbar" },
-				h(
-					"div",
-					{},
+				h("div", { class: "wb-workspace-title" },
 					h("div", { class: "eyebrow" }, h("span", { class: "conn-inline" }, connDot), "Run workspace"),
+					h("div", { class: "wb-breadcrumb" }, h("a", { href: "#/" }, "运行"), h("span", {}, "/"), breadcrumbTitle),
 					h("h2", { class: "mono run-title" }, runID),
 					h("div", { class: "hero-slot" }, hero, timingSlot),
 				),
+				h("div", { class: "wb-header-actions" }, shareButton),
 			),
 			metricsRow,
 			h("div", { class: "tabs" }, tabLinks),
@@ -92,6 +99,7 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 		const lifecycle = lifecycleOf(consoleView, forest);
 		const result = consoleView?.result;
 		const flag = forest?.flag ?? result?.flag;
+		breadcrumbTitle.textContent = forest?.trees?.[0]?.seed?.title || runID;
 
 		const abortBtn =
 			lifecycle === "active"

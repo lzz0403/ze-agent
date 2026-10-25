@@ -6,16 +6,16 @@
  */
 
 import { h, patch } from "../../lib/dom.js";
-import { post } from "../../lib/api.js";
+import { api, post } from "../../lib/api.js";
 import { BUDGET_KEYS } from "../../lib/schema.js";
 import { confirmDialog, emptyState, field, sectionTitle, statusPill } from "../../components/kit.js";
 import { toast } from "../../components/toast.js";
 
-function treeCard(runID, tree) {
+function treeCard(runID, tree, selected, onSelect) {
 	const status = tree.archived ? "archived" : tree.dead ? "dead" : "alive";
 	return h(
-		"a",
-		{ class: `card tree-card st-border-${status}`, href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree.root)}` },
+		"article",
+		{ class: `card tree-card st-border-${status}${selected ? " selected" : ""}` },
 		h("div", { class: "row" }, h("strong", { class: "mono" }, tree.root), statusPill(status)),
 		h("div", { class: "node-title" }, tree.seed?.title || tree.seedIdea),
 		tree.seed?.prompt ? h("p", { class: "muted small clamp-3" }, tree.seed.prompt) : null,
@@ -25,6 +25,7 @@ function treeCard(runID, tree) {
 			h("span", {}, `${tree.agents} 代理 · ${tree.records} 记录`),
 			h("span", {}, tree.activeAgents > 0 ? `${tree.activeAgents} 运行中` : "无活动代理"),
 		),
+		h("div", { class: "forest-tree-actions" }, h("button", { class: "btn small", type: "button", onclick: () => onSelect(tree.root) }, "查看摘要"), h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree.root)}` }, "打开调查树 →")),
 	);
 }
 
@@ -44,6 +45,26 @@ export async function mount(el, ctx) {
 	const treesGrid = h("div", { class: "grid cards" });
 	const seedsSlot = h("div", { class: "seeds-slot" });
 	const flagSlot = h("div", { class: "flag-slot" });
+	const inspector = h("div", { class: "forest-tree-inspector" });
+	const filterTabs = h("div", { class: "suite-filter-tabs" });
+	const search = h("input", { type: "search", placeholder: "搜索任务树…", "aria-label": "搜索任务树" });
+	let filter = "all";
+	let selectedRoot = null;
+	let inspectorGeneration = 0;
+
+	function selectTree(root) { selectedRoot = root; renderData(); }
+
+	async function renderInspector(tree) {
+		const generation = ++inspectorGeneration;
+		if (!tree) { patch(inspector, h("div", { class: "muted small" }, "选择一棵调查树查看详情。")); return; }
+		patch(inspector, h("div", { class: "forest-inspector-head" }, h("span", { class: "mono" }, tree.root), statusPill(tree.archived ? "archived" : tree.dead ? "dead" : "alive")), h("h3", {}, tree.seed?.title || tree.seedIdea), h("p", { class: "muted small" }, tree.seed?.prompt || ""), h("div", { class: "forest-inspector-metrics" }, h("span", {}, `${tree.agents} 代理`), h("span", {}, `${tree.records} 记录`), h("span", {}, `${tree.activeAgents} 活跃`)), h("div", { class: "forest-inspector-agents muted small" }, "正在读取代理…"), h("a", { class: "btn small", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree.root)}` }, "查看完整调查树 →"));
+		try {
+			const { tree: detail } = await api(`/api/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree.root)}`);
+			if (generation !== inspectorGeneration) return;
+			const agents = Object.values(detail.agents || {});
+			patch(inspector.querySelector(".forest-inspector-agents"), agents.length ? agents.map((agent) => h("a", { class: "forest-inspector-agent", href: `#/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree.root)}/agents/${encodeURIComponent(agent.id)}` }, h("span", { class: "mono" }, agent.id), h("span", {}, detail.tree.records?.[agent.ideaRecord]?.payload?.title || agent.title || agent.name || agent.ideaRecord || "代理"), statusPill(agent.state))) : "暂无代理");
+		} catch { if (generation === inspectorGeneration) patch(inspector.querySelector(".forest-inspector-agents"), "代理详情暂不可用"); }
+	}
 
 	// persistent wake form
 	const wakeInput = h("input", { name: "agentID", placeholder: "t1/a0", required: true, autocomplete: "off" });
@@ -161,17 +182,19 @@ export async function mount(el, ctx) {
 			"div",
 			{ class: "forest-tab" },
 			flagSlot,
+			h("div", { class: "forest-head" }, h("div", {}, h("h2", {}, "任务森林"), h("p", { class: "muted small" }, "管理运行中的调查树、候选任务与资源。")), search),
+			filterTabs,
 			h(
 				"div",
 				{ class: "split" },
 				h(
 					"section",
 					{},
-					sectionTitle("森林", h("span", { class: "muted small" }, "点击树卡进入树详情")),
+					sectionTitle("调查树", h("span", { class: "muted small" }, "选择摘要或打开完整调查树")),
 					treesGrid,
 					seedsSlot,
 				),
-				h("aside", { class: "stack sticky" }, wakeForm, killForm, budgetForm, dangerZone),
+				h("aside", { class: "stack forest-operator" }, inspector, wakeForm, killForm, budgetForm, dangerZone),
 			),
 		),
 	);
@@ -180,10 +203,15 @@ export async function mount(el, ctx) {
 		const forest = ctx.forest;
 		if (!forest) return;
 		const trees = forest.trees || [];
+		if (!selectedRoot || !trees.some((tree) => tree.root === selectedRoot)) selectedRoot = trees[0]?.root || null;
+		patch(filterTabs, [["all", "全部", trees.length], ["alive", "活跃", trees.filter((tree) => !tree.dead && !tree.archived).length], ["archived", "已归档", trees.filter((tree) => tree.archived).length], ["dead", "已停止", trees.filter((tree) => tree.dead).length]].map(([key, label, count]) => h("button", { class: `suite-filter-tab${filter === key ? " active" : ""}`, type: "button", onclick: () => { filter = key; renderData(); } }, label, h("span", { class: "mono" }, String(count)))));
+		const query = search.value.trim().toLowerCase();
+		const visible = trees.filter((tree) => (filter === "all" || (filter === "alive" && !tree.dead && !tree.archived) || (filter === "dead" && tree.dead) || (filter === "archived" && tree.archived)) && (!query || tree.root.toLowerCase().includes(query) || (tree.seed?.title || tree.seedIdea || "").toLowerCase().includes(query)));
 		patch(
 			treesGrid,
-			trees.length ? trees.map((tree) => treeCard(runID, tree)) : emptyState("等待主代理种下第一棵树…"),
+			visible.length ? visible.map((tree) => treeCard(runID, tree, tree.root === selectedRoot, selectTree)) : emptyState(trees.length ? "没有匹配的调查树" : "等待主代理种下第一棵树…"),
 		);
+		void renderInspector(trees.find((tree) => tree.root === selectedRoot));
 		const seeds = forest.leftoverSeeds || [];
 		patch(
 			seedsSlot,
@@ -202,5 +230,6 @@ export async function mount(el, ctx) {
 	}
 
 	renderData();
+	search.addEventListener("input", renderData);
 	return { onData: renderData };
 }

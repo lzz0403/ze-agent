@@ -69,7 +69,7 @@ export function createForestGraph({ onAgent, onTree } = {}) {
 	// --- rendering -------------------------------------------------------------
 	function nodeGroup(tree, agent, ideaStatus, x, y) {
 		const tone = agentStateTone(agent.state);
-		const group = svgEl("g", { class: `graph-node tone-${tone}${agent.id === tree.root ? " root" : ""}`, transform: `translate(${x},${y})`, tabindex: "0", role: "button" });
+		const group = svgEl("g", { class: `graph-node tone-${tone}${agent.id === `${tree.root}/a0` ? " root" : ""}`, transform: `translate(${x},${y})`, tabindex: "0", role: "button" });
 		group.append(svgEl("rect", { class: "node-box", width: NODE_W, height: NODE_H, rx: 10 }));
 		group.append(svgEl("circle", { class: "node-state", cx: 14, cy: 15, r: 4.5 }));
 		if (ideaStatus) {
@@ -83,7 +83,7 @@ export function createForestGraph({ onAgent, onTree } = {}) {
 		group.append(title);
 		const tip = svgEl("title");
 		const idea = tree.records?.[agent.ideaRecord]?.payload;
-		tip.textContent = `${agent.id} · 代理 ${STATUS_LABELS[agent.state] ?? agent.state}${idea?.status ? ` · 想法 ${STATUS_LABELS[idea.status] ?? idea.status}` : ""}\n${idea?.title ?? ""}\n子代 ${agent.children.length} · 补充 ${agent.refills} · 重生 ${agent.respawns}`;
+		tip.textContent = `${agent.id} · 代理 ${STATUS_LABELS[agent.state] ?? agent.state}${idea?.status ? ` · 想法 ${STATUS_LABELS[idea.status] ?? idea.status}` : ""}\n${idea?.title ?? ""}\n子代 ${agent.children?.length ?? 0} · 补充 ${agent.refills ?? 0} · 重生 ${agent.respawns ?? 0}`;
 		group.append(tip);
 		const go = () => onAgent?.(tree, agent);
 		group.addEventListener("click", () => go());
@@ -102,7 +102,11 @@ export function createForestGraph({ onAgent, onTree } = {}) {
 		let offsetX = 0;
 
 		for (const tree of trees) {
-			const { pos, width } = layoutTree(tree.root, tree.agents ?? {});
+			const agents = tree.agents ?? {};
+			const agentIDs = Object.keys(agents);
+			const children = new Set(agentIDs.flatMap((id) => agents[id].children ?? []));
+			const rootAgent = agents[`${tree.root}/a0`] ? `${tree.root}/a0` : agentIDs.find((id) => !children.has(id)) ?? agentIDs[0];
+			const { pos, width } = rootAgent ? layoutTree(rootAgent, agents) : { pos: new Map(), width: 1 };
 			const cluster = svgEl("g", { class: `graph-cluster${tree.dead ? " dead" : ""}${tree.archived ? " archived" : ""}`, transform: `translate(${offsetX},0)` });
 
 			// tree label

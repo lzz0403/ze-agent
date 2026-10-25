@@ -7,11 +7,14 @@ import { h } from "../lib/dom.js";
 import { formatClock } from "../lib/fmt.js";
 import { eventMeta } from "./kit.js";
 
-export function eventRow(event) {
+export function eventRow(event, onSelect) {
 	const meta = eventMeta(event.type);
 	return h(
-		"div",
-		{ class: `event tone-${meta.tone}` },
+		onSelect ? "button" : "div",
+		{
+			class: `event tone-${meta.tone}${onSelect ? " selectable" : ""}`,
+			...(onSelect ? { type: "button", onclick: () => onSelect(event) } : {}),
+		},
 		h("time", { class: "mono" }, formatClock(event.ts)),
 		h("span", { class: "event-type", title: event.type }, h("span", { class: "event-glyph" }, meta.glyph), meta.label),
 		h("span", { class: "event-msg" }, event.message),
@@ -23,10 +26,12 @@ export function eventRow(event) {
  * - add(event): append respecting the active filter; auto-scroll only when stuck to bottom.
  * - reset(events): full rebuild (buffer replay or filter change) — data region only.
  */
-export function createEventFeed({ limit = 300 } = {}) {
+export function createEventFeed({ limit = 300, onSelect } = {}) {
 	let stuck = true;
 	let pendingNew = 0;
 	let filter = null; // Set<string> | null
+	let query = "";
+	let selected = null;
 	const items = []; // rendered rows currently in the DOM (parallel to el children)
 
 	const newPill = h(
@@ -59,7 +64,22 @@ export function createEventFeed({ limit = 300 } = {}) {
 	});
 
 	function accepts(event) {
-		return !filter || filter.has(event.type);
+		return (!filter || filter.has(event.type)) && (!query || `${event.type} ${event.message}`.toLowerCase().includes(query));
+	}
+
+	function select(event) {
+		selected = event;
+		for (let index = 0; index < items.length; index++) {
+			items[index].classList.toggle("selected", items[index].eventData === event);
+		}
+		onSelect?.(event);
+	}
+
+	function makeRow(event) {
+		const row = eventRow(event, onSelect ? select : undefined);
+		row.eventData = event;
+		row.classList.toggle("selected", selected === event);
+		return row;
 	}
 
 	function trim() {
@@ -70,7 +90,7 @@ export function createEventFeed({ limit = 300 } = {}) {
 
 	function add(event) {
 		if (!accepts(event)) return;
-		const row = eventRow(event);
+		const row = makeRow(event);
 		items.push(row);
 		list.append(row);
 		trim();
@@ -85,7 +105,7 @@ export function createEventFeed({ limit = 300 } = {}) {
 		items.length = 0;
 		list.replaceChildren();
 		for (const event of events) if (accepts(event)) {
-			const row = eventRow(event);
+			const row = makeRow(event);
 			items.push(row);
 			list.append(row);
 		}
@@ -99,5 +119,9 @@ export function createEventFeed({ limit = 300 } = {}) {
 		filter = types;
 	}
 
-	return { el, add, reset, setFilter };
+	function setQuery(value) {
+		query = value.trim().toLowerCase();
+	}
+
+	return { el, add, reset, setFilter, setQuery };
 }

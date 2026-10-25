@@ -1,5 +1,5 @@
 /**
- * theme.js — light is the product default; dark is a toggle. Persisted in
+ * theme.js — the dark operator theme is the default; light is a toggle. Persisted in
  * localStorage; index.html applies the stored theme before first paint.
  */
 
