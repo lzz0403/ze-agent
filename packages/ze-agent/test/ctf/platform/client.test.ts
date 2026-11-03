@@ -112,7 +112,7 @@ describe("TSec Benchmark platform client", () => {
 			totalFlagCount: 2,
 			matchedFlagIndex: 0,
 		});
-		await expect(client.closeExercise("web/a")).resolves.toBeUndefined();
+		await expect(client.closeExercise("web/a")).resolves.toEqual({ exerciseId: "web/a", closed: true });
 		expect(String(fetch.mock.calls[0]?.[0])).toContain("unique_code=web%2Fa");
 		expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body))).toEqual({
 			unique_code: "web/a",

@@ -9,8 +9,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentRunner } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
-import { Engine, type EngineEvent, focusedSeedFromProposals } from "../../src/ctf/engine.ts";
+import { Engine, type EngineEvent, focusedSeedFromProposals, type OrchestrationMode } from "../../src/ctf/engine.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
+import { MainAgent } from "../../src/ctf/main-agent.ts";
 import { ideaPayloadOf } from "../../src/ctf/tree/merge.ts";
 import { type Budgets, DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import {
@@ -60,6 +61,7 @@ async function makeEngine(
 	scripts: Record<string, ScriptStep[]>,
 	budgetOverrides: Partial<Budgets> = {},
 	scopeOverrides: Partial<ConfirmedScope> = {},
+	orchestrationMode?: OrchestrationMode,
 ) {
 	const scope: ConfirmedScope = { ...SCOPE, ...scopeOverrides };
 	const budgets: Budgets = { ...DEFAULT_BUDGETS, ...budgetOverrides };
@@ -73,11 +75,22 @@ async function makeEngine(
 		models,
 		model,
 		budgets,
-		systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
+		...(orchestrationMode === "solo-hero" ? { primarySolver: true, primarySolverModel: model } : {}),
+		...(orchestrationMode === "solo-hero"
+			? {}
+			: { systemPromptFor: (agent: { id: string }) => `You are agent ${agent.id} in a CTF solving tree.` }),
 	});
 	const events: EngineEvent[] = [];
-	const engine = await Engine.open({ store, runner, budgets, scope, now: () => 5000, onEvent: (e) => events.push(e) });
-	return { engine, store, runner, calls, events };
+	const engine = await Engine.open({
+		store,
+		runner,
+		budgets,
+		scope,
+		orchestrationMode,
+		now: () => 5000,
+		onEvent: (e) => events.push(e),
+	});
+	return { engine, store, runner, calls, events, models, model, budgets, scope };
 }
 
 const decompose = (...titles: string[]): ScriptStep =>
@@ -96,6 +109,94 @@ const exhausted = (missing = "nothing left to try"): ScriptStep =>
 			tried: [{ idea: "x", result: "no" }],
 		},
 	});
+
+describe("main solver to HERO handoff", () => {
+	it("does not mistake a provider failure for the main solver's HERO decision", async () => {
+		const { engine, store, models, model, budgets, scope } = await makeEngine(
+			{ "t1/a0": [providerError("unavailable"), providerError("unavailable"), providerError("unavailable")] },
+			{},
+			{},
+			"solo-hero",
+		);
+		const mainAgent = new MainAgent({
+			worktree,
+			runDir: store.run.runDir,
+			scope,
+			skills: [],
+			models,
+			model,
+			budgets,
+			heroMode: true,
+		});
+		const result = await engine.runForest({ mainAgent, tickDelayMs: 1 });
+		expect(result.end).toBe("error");
+		expect(engine.state.solverStage).toBe("solo");
+		expect(Object.keys(engine.state.trees)).toEqual(["t1/a0"]);
+	});
+
+	it("solves directly with one agent and enters HERO only after its explicit exhaustion report", async () => {
+		const { engine, store, calls, events, models, model, budgets, scope } = await makeEngine(
+			{
+				"t1/a0": [
+					submit({ action: "executed", observations: [{ summary: "HTTP/1.1 302 Found", source: "remote" }] }),
+					submit({
+						action: "decomposed",
+						ideas: [{ title: "child", prompt: "probe another route", parentStep: "Primary solver" }],
+					}),
+					exhausted("the remaining route needs competing hypotheses"),
+				],
+				main: [
+					(ctx) => {
+						expect(lastPromptText(ctx)).toContain("HTTP/1.1 302 Found");
+						expect(calls.get("t1/a0")).toHaveLength(3);
+						return submit(
+							{
+								seeds: [
+									{
+										title: "Alternate route",
+										prompt: "test an alternate parser path",
+										rationale: "solo route failed",
+										expectedObservation: "different response",
+										priority: 10,
+									},
+								],
+							},
+							"submit_seeds",
+						)(ctx);
+					},
+					submit({ finish: true }, "patrol_decision"),
+				],
+				"t2/a0": [exhausted("alternate route failed")],
+			},
+			{ patrolIntervalSec: 1 },
+			{},
+			"solo-hero",
+		);
+		const mainAgent = new MainAgent({
+			worktree,
+			runDir: store.run.runDir,
+			scope,
+			skills: [],
+			models,
+			model,
+			budgets,
+			heroMode: true,
+		});
+		const result = await engine.runForest({ mainAgent, tickDelayMs: 1 });
+		expect(result.end).toBe("finished");
+		expect(calls.get("t1/a0")).toHaveLength(3);
+		expect(calls.get("t1/a0")?.[0]?.systemPrompt).toContain("main agent and sole solver");
+		expect(Object.keys(engine.state.trees["t1/a0"].agents)).toEqual(["t1/a0"]);
+		expect(engine.state.solverStage).toBe("hero");
+		expect(engine.state.hero?.hypotheses.some((entry) => entry.tree === "t2/a0")).toBe(true);
+		expect(events.findIndex((event) => event.message.includes("requested HERO-GoT"))).toBeGreaterThan(
+			events.findIndex((event) => event.message.includes("t1/a0 merged")),
+		);
+		const restored = await store.loadForest();
+		expect(restored.solverStage).toBe("hero");
+		expect(restored.primarySolverRoot).toBe("t1/a0");
+	});
+});
 
 describe("decomposition (§2.4, §18)", () => {
 	it("pauses scheduling and resumes the same queued run", async () => {
@@ -295,7 +396,7 @@ describe("live operator steering", () => {
 		await engine.runUntilQuiescent();
 
 		expect(engine.state.directions).toEqual([
-			{ id: "direction-1", text: "focus on the alternate virtual host", tree: "t1/a0", at: 5000 },
+			{ id: "direction-1", text: "focus on the alternate virtual host", tree: "t1/a0", seededAt: 5000, at: 5000 },
 		]);
 		expect(calls.get("t1/a0")).toHaveLength(2);
 		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("focus on the alternate virtual host");
@@ -306,6 +407,42 @@ describe("live operator steering", () => {
 		await engine.plantSeed(SEED);
 		expect(await engine.steer("   ")).toMatchObject({ ok: false });
 		expect(await engine.steer("pivot", "t9/a0")).toMatchObject({ ok: false });
+	});
+
+	it("keeps main-only guidance out of tree turns and targets one agent", async () => {
+		const { engine, calls } = await makeEngine({
+			"t1/a0": [
+				submit({ action: "executed", observations: [{ summary: "initial", source: "remote" }] }),
+				submit({ action: "executed", observations: [{ summary: "directed", source: "remote" }] }),
+			],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(await engine.steer("main private instruction", undefined, undefined, true)).toMatchObject({ ok: true });
+		await engine.runUntilQuiescent();
+		expect(calls.get("t1/a0")).toHaveLength(1);
+		expect(await engine.steer("agent private instruction", undefined, "t1/a0")).toMatchObject({ ok: true });
+		await engine.runUntilQuiescent();
+		expect(calls.get("t1/a0")).toHaveLength(2);
+		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("agent private instruction");
+		expect(lastPromptText(calls.get("t1/a0")![1])).not.toContain("main private instruction");
+	});
+
+	it("broadcasts ALL guidance to every live agent in a tree", async () => {
+		const observed = submit({ action: "executed", observations: [{ summary: "probe", source: "remote" }] });
+		const { engine, calls } = await makeEngine({
+			"t1/a0": [decompose("branch A", "branch B"), observed],
+			"t1/a1": [observed, observed],
+			"t1/a2": [observed, observed],
+		});
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+		expect(await engine.steer("broadcast pivot")).toMatchObject({ ok: true });
+		await engine.runUntilQuiescent();
+		for (const agentID of ["t1/a0", "t1/a1", "t1/a2"]) {
+			expect(calls.get(agentID)).toHaveLength(2);
+			expect(lastPromptText(calls.get(agentID)![1])).toContain("broadcast pivot");
+		}
 	});
 
 	it("allocates unique direction IDs under concurrent steering", async () => {
@@ -525,7 +662,7 @@ describe("infrastructure failure (§5.5, §14.14)", () => {
 		expect(tree.dead).toBe(false);
 	});
 
-	it("a provider error retries in a fresh harness and recovers without touching status", async () => {
+	it("a transient provider error retries in the same session and recovers without a respawn", async () => {
 		const { engine } = await makeEngine({
 			"t1/a0": [
 				providerError("upstream 500"),
@@ -536,8 +673,41 @@ describe("infrastructure failure (§5.5, §14.14)", () => {
 		await engine.runUntilQuiescent();
 		const tree = engine.state.trees["t1/a0"];
 		expect(tree.agents["t1/a0"].state).toBe("waiting");
-		expect(tree.agents["t1/a0"].respawns).toBe(1);
+		expect(tree.agents["t1/a0"].respawns).toBe(0);
 		expect(Object.values(tree.records).some((r) => r.kind === "observation")).toBe(true);
+	});
+
+	it("salvages a tool-observed flag even when the provider fails before submitting the turn", async () => {
+		const candidate = "flag{tool-proof-survives-provider-failure}";
+		const { engine, store } = await makeEngine(
+			{
+				"t1/a0": [
+					() =>
+						fauxAssistantMessage(
+							fauxToolCall(
+								"bash",
+								{ command: `printf '${candidate}' # https://target.htb` },
+								{ id: "bash-proof" },
+							),
+							{ stopReason: "toolUse" },
+						),
+					providerError("provider disconnected after tool result"),
+				],
+			},
+			{ maxAgentRespawns: 0 },
+			{ platformExerciseId: "web_b03" },
+		);
+		await engine.plantSeed(SEED);
+		await engine.runUntilQuiescent();
+
+		expect(engine.state.pendingFlags).toEqual([
+			expect.objectContaining({
+				candidateFlag: candidate,
+				runID: store.run.runID,
+				exerciseId: "web_b03",
+			}),
+		]);
+		expect(engine.state.trees["t1/a0"].agents["t1/a0"].state).toBe("failed");
 	});
 });
 
@@ -1001,13 +1171,11 @@ describe("multi-slot flags (F13/F14: per-tree slot namespaces)", () => {
 		);
 	});
 
-	it("F17: every agent gets a scratch directory under the run directory", async () => {
+	it("F17: every agent gets a private directory in its run and tree", async () => {
 		const { engine, store } = await makeEngine({ "t1/a0": [executedStep] });
 		await engine.plantSeed(SEED);
 		await engine.runUntilQuiescent();
-		// <runDir>/work/<agentID with "/" flattened to "-">, created at harness
-		// creation and re-ensured every turn.
-		await access(join(store.run.runDir, "work", "t1-a0"));
+		await access(join(store.run.worktree, "agent-runs", store.run.runID, "t1树", "a0"));
 	});
 
 	it("a gate-passed candidate bounces the author straight back to depth work (F14 continuation)", async () => {

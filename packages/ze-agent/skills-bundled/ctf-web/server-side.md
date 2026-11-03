@@ -14,7 +14,6 @@
   - [Twig SSTI](#twig-ssti)
   - [Vue.js Template Injection via toString.constructor (VolgaCTF 2018)](#vuejs-template-injection-via-tostringconstructor-volgactf-2018)
   - [SSTI Quote Filter Bypass via `__dict__.update()` (ApoorvCTF 2026)](#ssti-quote-filter-bypass-via-__dict__update-apoorvctf-2026)
-  - [Feature-Native Templates: Mine the Provided Context Before Sandbox Escape (distilled: dis3 IntraBadge, 2026-08-08)](#feature-native-templates-mine-the-provided-context-before-sandbox-escape-distilled-dis3-intrabadge-2026-08-08)
 - [SSRF](#ssrf)
   - [Host Header SSRF (MireaCTF)](#host-header-ssrf-mireactf)
   - [DNS Rebinding for TOCTOU (Time-of-Check to Time-of-Use)](#dns-rebinding-for-toctou-time-of-check-to-time-of-use)
@@ -22,7 +21,6 @@
   - [Unescaped-Dot Regex Allowlist Bypass (Meepwn CTF Quals 2018)](#unescaped-dot-regex-allowlist-bypass-meepwn-ctf-quals-2018)
   - [SNI-Based FTP Protocol Smuggling via HTTPS (PlaidCTF 2018)](#sni-based-ftp-protocol-smuggling-via-https-plaidctf-2018)
   - [Apache mod_vhost_alias Docroot Override via Host Header (RCTF 2018)](#apache-mod_vhost_alias-docroot-override-via-host-header-rctf-2018)
-  - [Native redis:// Scheme SSRF — Arbitrary Internal Key Read (distilled: dis3 IntraBadge, 2026-08-08)](#native-redis-scheme-ssrf--arbitrary-internal-key-read-distilled-dis3-intrabadge-2026-08-08)
 - [PHP hash_hmac Returns NULL with Array Input (AceBear 2018)](#php-hash_hmac-returns-null-with-array-input-acebear-2018)
 - [Smarty SSTI via CVE-2017-1000480 Comment Injection (Insomni'hack 2018)](#smarty-ssti-via-cve-2017-1000480-comment-injection-insomnihack-2018)
 - [Recursive-Replace Traversal `....//` (35C3 2018)](#recursive-replace-traversal--35c3-2018)
@@ -185,6 +183,7 @@ greeting = "Hello, {name}!".format(name=user_input)
 ```go
 {{.ReadFile "/flag.txt"}}
 ```
+**Note:** `{{.ReadFile ...}}` only works if the application exposes a `ReadFile` function in its `template.FuncMap` (e.g. `template.New("x").Funcs(template.FuncMap{"ReadFile": os.ReadFile})`) — Go's `text/template` has no file-read builtin, so this payload confirms a custom `FuncMap` entry, not default template behavior.
 
 ### EJS Server-Side Template Injection
 **Pattern (Checking It Twice):** User input passed to `ejs.render()` in error paths.
@@ -371,17 +370,6 @@ r = requests.get("http://target/", params={
 
 **Key insight:** Smarty places the template source path in a `/* ... */` PHP comment. If the path is user-controlled and `*/` is not sanitized, arbitrary PHP executes. This affects custom Smarty resources (where the template name comes from user input), not the default file-based resource handler. Fixed in Smarty 3.1.32. Look for Smarty template rendering where the template identifier is derived from URL parameters.
 
-### Feature-Native Templates: Mine the Provided Context Before Sandbox Escape (distilled: dis3 IntraBadge, 2026-08-08)
-
-**Pattern:** User-editable templates are an intended feature (badge/profile/page builders with a save + preview flow), rendered server-side with an app-defined context of helper functions/globals. The setup looks like a Jinja2 sandbox-escape challenge, but the intended context already hands the template the dangerous primitive — e.g. helpers in the style of `raw_text()` / `raw_b64()` that return fetched or cached bytes regardless of content type.
-
-**Approach:**
-1. Read how the render context is built (`env.globals`, `Environment.from_string(tpl).render(**ctx)`, sandbox config). List every function and object the template can legally call.
-2. Call the provided helpers directly — `{{ some_helper() }}` — no `__class__` traversal, no escape gadget chain.
-3. Combine with whatever feeds those helpers (cached URL fetch, stored blobs) to complete the leak.
-
-**Key insight:** Ask "what does the intended context already expose?" before "how do I escape?". A visible `SandboxedEnvironment` is bait when the app itself registers sensitive helpers; escape payloads are the last resort, not the opening move. Reserve the classic SSTI payloads above for injection into templates that are NOT a user-facing feature.
-
 ---
 
 ## PHP hash_hmac Returns NULL with Array Input (AceBear 2018)
@@ -530,46 +518,6 @@ Apache resolves the docroot to `/var/www/admin`, so the request lands in a direc
 **Key insight:** When a multi-tenant Apache config computes the docroot from user-controlled inputs (`Host`, `X-Forwarded-Host`, cookies), every directory-based isolation mechanism downstream (PHP `open_basedir`, chroot helpers) depends on the inputs being sanitized *before* docroot resolution. Either pin the docroot via `ServerName`/`ServerAlias` or reject Host values containing `..`, `/`, or NULs at the Apache layer.
 
 **References:** RCTF 2018 — writeup 10150
-
-### Full-Echo SSRF to Container-Internal Services + Defined-but-Uncalled Filter Pit (distilled: dis2 easy_time, 2026-08-08)
-
-**Pattern:** A parameter (avatar URL, webhook, preview fetcher) is fetched server-side and the *entire response body* is rendered back into the page (HTML-escaping does not matter — bytes are recoverable). Deployment runs multiple services in one container/pod under supervisord (e.g. Flask front-end + Apache/PHP), but only the front-end port is published; the rest is reachable only via loopback SSRF.
-
-```bash
-# drive the fetcher at internal services only reachable from inside
-curl -i -H 'Cookie: <AUTH>' --data-urlencode 'url=http://127.0.0.1/<internal-script>' http://TARGET/fetch-endpoint
-# phpinfo()-style endpoints leak versions, web root, env vars, mount hints
-```
-
-**Detection:**
-- Source audit: the fetch function validates only the URL scheme (http/https) and calls `urlopen()`/`curl` directly.
-- **Pit — decoy filter:** a private-IP/loopback blocklist function (e.g. `_host_is_public()`) may be *defined but never called*. Always trace the real call chain; the existence of a sanitizer in the file proves nothing.
-
-**Pit — short fetch timeout:** if the fetcher has a ~3s read timeout, an over-broad payload (full-filesystem flag search) exceeds it and the *whole* response is discarded — no partial output. Instead: land a minimal parameterized command endpoint first (`shell_exec($_GET['cmd'] . ' 2>&1')` style, function permitting), then enumerate in short steps: env → `/proc/mounts` → processes → app directories.
-
-### Native `redis://` Scheme SSRF — Arbitrary Internal Key Read (distilled: dis3 IntraBadge, 2026-08-08)
-
-**Pattern:** A "fetch this URL for you" feature (avatar import, webhook, preview/render, PDF export) dispatches on the URL scheme inside its fetch helper. Besides `http(s)`, the code explicitly supports `redis://` and parses the URI as `redis://HOST:PORT/<db>/<key>`, then runs a bare `GET <key>` against the attacker-chosen host, port, and db number. This yields a clean arbitrary Redis key-read primitive — no gopher raw-byte crafting, no allowlist bypass needed.
-
-**Exploit (generic shape):**
-```bash
-# 1. Store the URL (state is usually per-user)
-curl -H 'Cookie: user=U1' --data-urlencode \
-  'url=redis://127.0.0.1:6379/0/KEYNAME' https://TARGET/FEATURE-set-url
-# 2. Trigger the server-side fetch/cache
-curl -H 'Cookie: user=U1' -X POST https://TARGET/FEATURE-refresh
-# 3. Read the fetched bytes back through whichever endpoint renders them
-curl -H 'Cookie: user=U1' https://TARGET/FEATURE-view
-```
-
-**How to find it:**
-- Audit the fetch helper in source (`fetch_resource()`, `get_url()`, …) and enumerate EVERY scheme branch — do not stop at http/https, and do not get pulled toward redirect tricks just because `allow_redirects=True` appears nearby.
-- Diagnostic/status endpoints (`/debug`, `/diag`, health pages) often disclose the internal host:port of the KV store; loopback + default port is the common case.
-- Guessing keys: `flag`, `FLAG`, names seen in source or configs. First read a key you KNOW exists (from source or a diag page) as a control — it validates URI parsing, db index, and the exfil path in one shot; only then swap in the sensitive key.
-
-**Pitfalls:**
-- A display endpoint that MIME-checks and rejects `application/octet-stream` (e.g. 415) does NOT mean the read failed. Trace every consumer of the cached bytes; a second consumer (template preview, raw-text helper, download route) often exposes them with no type check.
-- Per-user caching makes shared accounts (e.g. `guest`) unreliable — use a private session id, then re-verify from zero with a fresh identity to rule out stale-cache false positives.
 
 ## Recursive-Replace Traversal `....//` (35C3 2018)
 

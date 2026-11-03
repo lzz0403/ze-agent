@@ -30,7 +30,12 @@ export interface EngineControls {
 	readonly state: Forest;
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 	wake(agentID: string): Promise<{ ok: boolean; error?: string }>;
-	steer(text: string, tree?: string): Promise<{ ok: boolean; error?: string; directionId?: string }>;
+	steer(
+		text: string,
+		tree?: string,
+		agentID?: string,
+		mainOnly?: boolean,
+	): Promise<{ ok: boolean; error?: string; directionId?: string }>;
 	resolveHardWall(
 		action: "continue" | "steer" | "abort",
 		direction?: string,
@@ -42,6 +47,13 @@ export interface EngineControls {
 	updateBudgets(budgets: Partial<Budgets>): Promise<{ ok: boolean; error?: string }>;
 	/** §14.9/F12 operator flag queue. */
 	confirmFlag(recordId: string, slot?: string): Promise<{ ok: boolean; error?: string }>;
+	completePlatformSolved(details: {
+		exerciseId: string;
+		recordId?: string;
+		matchedFlagIndex?: number;
+		correctFlagCount: number;
+		totalFlagCount: number;
+	}): Promise<{ ok: boolean; error?: string }>;
 	rejectFlag(recordId: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 	flagQueue(): {
 		flag?: string;
@@ -70,6 +82,7 @@ export interface SupervisorLaunchOutcome {
 export interface RunConsoleResult {
 	readonly end?: string;
 	readonly flag?: string;
+	readonly errorMessage?: string;
 	readonly finishedAt: number;
 }
 
@@ -291,6 +304,9 @@ function forestView(forest: Forest, flagCount = 1): Record<string, unknown> {
 		startedAt: forest.startedAt,
 		finishedAt: forest.finishedAt,
 		leftoverSeeds: forest.leftoverSeeds ?? [],
+		solverStage: forest.solverStage,
+		primarySolverRoot: forest.primarySolverRoot,
+		hero: forest.hero,
 		directions: forest.directions ?? [],
 		hardWalls: forest.hardWalls ?? [],
 		campaign: forest.campaign,
@@ -422,6 +438,14 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const platform = context.getPlatform();
 		return platform === undefined ? error("platform coordinator is not configured", 409) : json(platform.view());
 	}
+	if (request.method === "POST" && url.pathname === "/api/platform/workdir") {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
+		const body = await readBody(request);
+		if (typeof body.workdir !== "string" && body.workdir !== null) return error("workdir must be a path or null");
+		const result = await platform.setWorkdir(body.workdir);
+		return result.ok ? json(result) : error(result.error ?? "invalid platform workspace");
+	}
 	const exerciseDetail = /^\/api\/platform\/exercises\/([^/]+)$/.exec(url.pathname);
 	if (request.method === "GET" && exerciseDetail !== null) {
 		const platform = context.getPlatform();
@@ -429,6 +453,19 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		const exerciseId = decodeURIComponent(exerciseDetail[1]!);
 		const exercise = platform.view().exercises[exerciseId];
 		return exercise === undefined ? error("platform challenge not found", 404) : json(exercise);
+	}
+	const flagSubmission = /^\/api\/platform\/exercises\/([^/]+)\/(submit|retry-submit)$/.exec(url.pathname);
+	if (request.method === "POST" && flagSubmission !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
+		const exerciseId = decodeURIComponent(flagSubmission[1]!);
+		let result: Awaited<ReturnType<PlatformCoordinatorApi["submitFlag"]>>;
+		if (flagSubmission[2] === "submit") {
+			const body = await readBody(request);
+			if (typeof body.flag !== "string") return error("flag is required");
+			result = await platform.submitFlag(exerciseId, body.flag);
+		} else result = await platform.retryFlag(exerciseId);
+		return result.ok ? json(result) : error(result.error ?? "platform flag submission failed", 409);
 	}
 	const hintRequest = /^\/api\/platform\/exercises\/([^/]+)\/hint$/.exec(url.pathname);
 	if (request.method === "POST" && hintRequest !== null) {
@@ -448,6 +485,25 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 			exerciseControl[2] as "start" | "pause" | "resume" | "close" | "restart",
 		);
 		return result.ok ? json(result) : error(result.error ?? "exercise control failed", 409);
+	}
+	const environmentControl = /^\/api\/platform\/exercises\/([^/]+)\/container\/(close|restart)$/.exec(url.pathname);
+	if (request.method === "POST" && environmentControl !== null) {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
+		const result = await platform.controlEnvironment(
+			decodeURIComponent(environmentControl[1]!),
+			environmentControl[2] as "close" | "restart",
+		);
+		return result.ok ? json(result) : error(result.error ?? "container control failed", 409);
+	}
+	if (request.method === "POST" && url.pathname === "/api/platform/steer") {
+		const platform = context.getPlatform();
+		if (platform === undefined) return error("platform coordinator is not configured", 409);
+		const body = await readBody(request);
+		if (typeof body.text !== "string" || body.text.trim() === "") return error("text is required");
+		if (Buffer.byteLength(body.text, "utf8") > 64 * 1024) return error("text exceeds 64 KiB");
+		const result = await platform.steer(body.text);
+		return result.ok ? json(result) : error(result.error ?? "coordinator directive rejected", 409);
 	}
 	if (request.method === "POST" && url.pathname.startsWith("/api/platform/")) {
 		const platform = context.getPlatform();
@@ -677,6 +733,11 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 		if (context.supervisor === undefined) return error("the supervisor is not running", 409);
 		const body = await readBody(request);
 		if (typeof body.line !== "string" || body.line.trim() === "") return error("line is required");
+		if (
+			context.getRun(runID)?.scope.platformExerciseId !== undefined &&
+			/^flag\s+accept(?:\s|$)/i.test(body.line.trim())
+		)
+			return error("platform flags are submitted and confirmed by the coordinator", 409);
 		const result = await context.supervisor.consoleInput(runID, body.line);
 		return result.ok ? json(result) : error(result.error ?? "console input rejected", 409);
 	}
@@ -785,8 +846,25 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	if (rest.length === 1 && rest[0] === "steer") {
 		const body = await readBody(request);
 		if (typeof body.text !== "string" || body.text.trim() === "") return error("text is required");
-		const tree = typeof body.tree === "string" && body.tree.trim() !== "" ? body.tree.trim() : undefined;
-		const result = await controls.engine.steer(body.text.trim(), tree);
+		const target = body.target;
+		let tree = typeof body.tree === "string" && body.tree.trim() !== "" ? body.tree.trim() : undefined;
+		let agentID: string | undefined;
+		let mainOnly = false;
+		if (target !== undefined) {
+			if (typeof target !== "object" || target === null || Array.isArray(target))
+				return error("invalid steering target");
+			const selected = target as Record<string, unknown>;
+			if (selected.kind === "all") tree = undefined;
+			else if (selected.kind === "main") {
+				tree = undefined;
+				mainOnly = true;
+			} else if (selected.kind === "tree" && typeof selected.id === "string") tree = selected.id;
+			else if (selected.kind === "agent" && typeof selected.id === "string") {
+				tree = undefined;
+				agentID = selected.id;
+			} else return error("target must be all, main, tree, or agent with an id");
+		}
+		const result = await controls.engine.steer(body.text.trim(), tree, agentID, mainOnly);
 		return result.ok ? json(result) : error(result.error ?? "steering rejected", 409);
 	}
 	if (rest.length === 1 && rest[0] === "hard-wall") {
@@ -813,6 +891,8 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
 	// §14.9/F12: the operator's accept/reject land on the live engine only.
 	// F13: an optional slot assigns the candidate to that flag1..flagN slot.
 	if (rest.length === 2 && rest[0] === "flags" && rest[1] === "accept") {
+		if (controls.scope.platformExerciseId !== undefined)
+			return error("platform flags are submitted and confirmed by the coordinator", 409);
 		const body = await readBody(request);
 		if (typeof body.recordId !== "string" || body.recordId.trim() === "") return error("recordId is required");
 		const recordId = body.recordId.trim();

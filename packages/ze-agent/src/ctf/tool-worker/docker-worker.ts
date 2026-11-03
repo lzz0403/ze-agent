@@ -74,6 +74,8 @@ export interface DockerWorkerOptions {
 	readonly image: string;
 	/** Host workspace, bind-mounted rw at /workspace inside the container. */
 	readonly workdir: string;
+	/** Optional shared source snapshot, bind-mounted read-only at /source. */
+	readonly sourceDir?: string;
 	readonly runner?: DockerRunner;
 	readonly fetchFn?: typeof fetch;
 	/** Daemon port inside the container. */
@@ -168,6 +170,9 @@ export class DockerWorker implements ToolWorker {
 				`ZE_WORKER_TOKEN=${this.token}`,
 				"--mount",
 				`type=bind,src=${mountSource(this.options.workdir)},dst=/workspace`,
+				...(this.options.sourceDir === undefined
+					? []
+					: ["--mount", `type=bind,src=${mountSource(this.options.sourceDir)},dst=/source,readonly`]),
 				"--entrypoint",
 				"node",
 				this.options.image,

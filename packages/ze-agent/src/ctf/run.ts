@@ -32,7 +32,7 @@ import { join } from "node:path";
 import { VERSION } from "../config.ts";
 import { AgentRunner } from "./agent-runner.ts";
 import { BlackboardStore, type RunInfo } from "./blackboard.ts";
-import type { ModelApiAdapter } from "./config.ts";
+import type { ModelApiAdapter, WebSearchSettings } from "./config.ts";
 import { Engine, type EngineResult, type OrchestrationMode } from "./engine.ts";
 import type { ConfirmedScope } from "./intake.ts";
 import { MainAgent } from "./main-agent.ts";
@@ -53,6 +53,7 @@ import {
 	type Skill,
 } from "./pi.ts";
 import { renderProgress } from "./progress.ts";
+import { selectInitialSkills } from "./skill-routing.ts";
 import { runTerminalPhase } from "./terminal.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
 import type { Budgets, FlagSlot, PendingFlag, RejectedFlag } from "./tree/types.ts";
@@ -101,7 +102,12 @@ export function parseWakeCommand(line: string): string | "invalid" | undefined {
 /** The revival entry the input layer dispatches to (satisfied by Engine). */
 export interface ReviveTarget {
 	revive(recordID: string, reason: string): Promise<{ ok: boolean; error?: string }>;
-	steer(text: string, tree?: string): Promise<{ ok: boolean; error?: string; directionId?: string }>;
+	steer(
+		text: string,
+		tree?: string,
+		agentID?: string,
+		mainOnly?: boolean,
+	): Promise<{ ok: boolean; error?: string; directionId?: string }>;
 	wake?(agentID: string): Promise<{ ok: boolean; error?: string }>;
 	/** F15: operator shutdown — kill one agent and its whole descendant subtree. */
 	killAgent(agentID: string): Promise<{ ok: boolean; killed?: string[]; error?: string }>;
@@ -588,15 +594,20 @@ function createOpenCodeGoModels(
 		return undefined;
 
 	const catalog = OPENCODE_GO_MODELS as Record<string, Model<Api>>;
+	const exactEndpoint = api?.baseUrlMode === "exact" ? api.baseUrl : undefined;
+	const modelBaseUrl = api?.baseUrl;
 	const modelById = new Map<string, Model<Api>>();
 	for (const { id } of Object.values(selected)) {
 		const model = catalog[id];
 		if (model === undefined) return undefined;
-		modelById.set(id, model);
+		modelById.set(id, modelBaseUrl === undefined ? model : { ...model, baseUrl: modelBaseUrl });
 	}
 
 	const fallbackSessionId = `ze-agent-${randomUUID()}`;
-	const adapt = (wireApi: ProviderStreams): ProviderStreams => withOpenCodeGoSession(wireApi, fallbackSessionId);
+	const adapt = (wireApi: ProviderStreams): ProviderStreams => {
+		const sessionApi = withOpenCodeGoSession(wireApi, fallbackSessionId);
+		return exactEndpoint === undefined ? sessionApi : withExactEndpoint(sessionApi, exactEndpoint);
+	};
 	const models = createModels();
 	models.setProvider(
 		createProvider({
@@ -708,6 +719,7 @@ export interface ExecuteRunOptions {
 	readonly budgets: Budgets;
 	readonly orchestrationMode?: OrchestrationMode;
 	readonly skills: readonly Skill[];
+	readonly webSearch?: WebSearchSettings;
 	readonly nextLine: () => Promise<string | undefined>;
 	readonly print: (text: string) => void;
 	readonly roleModels?: RoleModelNames;
@@ -729,6 +741,14 @@ export interface ExecuteRunOptions {
 	/** Live agent stream taps (the web 实况 view); both are observer-only. */
 	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
 	readonly onAgentHarnessClosed?: (agentID: string) => void;
+	readonly onAgentRetry?: (
+		ref: LiveAgentRef,
+		attempt: number,
+		maxAttempts: number,
+		delayMs: number,
+		reason: string,
+	) => void;
+	readonly onAgentFailure?: (ref: LiveAgentRef, reason: string) => void;
 	/**
 	 * F23: the execution workspace — chat-launched runs inherit the session's
 	 * bound workspace so the tools' cwd and the docker worker's /workspace
@@ -781,6 +801,7 @@ function formatElapsed(ms: number): string {
  */
 export async function executeRun(options: ExecuteRunOptions): Promise<EngineResult | undefined> {
 	const { run, scope, budgets, skills, nextLine, print } = options;
+	const orchestrationMode = options.orchestrationMode ?? "solo-hero";
 	const live = normalizeLiveModels(options.live) ?? createLiveModelsFromEnv(options.roleModels, options.liveApi);
 	if (live === undefined) {
 		print(
@@ -810,34 +831,62 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		effectiveScope = scopeViaTunnel(scope, tunnel);
 		print(`WebSocket target — tunneling via wsrx: ${scope.target} → ${tunnel.localUrl}`);
 	}
+	const preloadedSkills = selectInitialSkills(effectiveScope, skills);
+	print(
+		preloadedSkills.length > 0
+			? `challenge skill route (${scope.category}): ${preloadedSkills.map((skill) => skill.name).join(", ")}`
+			: `challenge skill route (${scope.category}): no matching skill; solving directly`,
+	);
 
 	const store = BlackboardStore.open(run.runDir);
 	// F23: chat-launched runs execute in the chat session's bound workspace;
 	// wizard/CLI runs keep the supervisor worktree.
 	const execWorktree = options.execWorktree ?? run.worktree;
+	const onAgentRetry = (ref: LiveAgentRef, attempt: number, maxAttempts: number, delayMs: number, reason: string) => {
+		print(`${ref.id}: model request failed: ${reason}; retry ${attempt}/${maxAttempts} in ${delayMs / 1000}s`);
+		options.onAgentRetry?.(ref, attempt, maxAttempts, delayMs, reason);
+	};
+	const onAgentFailure = (ref: LiveAgentRef, reason: string) => {
+		print(`${ref.id}: model/turn failed after retries: ${reason}`);
+		options.onAgentFailure?.(ref, reason);
+	};
 	const runner = new AgentRunner({
 		worktree: execWorktree,
 		runDir: run.runDir,
+		...(options.execWorktree !== undefined ? { execWorktree: options.execWorktree } : {}),
 		scope: effectiveScope,
 		skills,
+		preloadedSkills,
 		models: live.models,
 		model: live.treeModel,
+		...(orchestrationMode === "solo-hero" ? { primarySolver: true, primarySolverModel: live.mainModel } : {}),
 		budgets,
+		...(options.webSearch !== undefined ? { webSearch: options.webSearch } : {}),
 		...(options.workers !== undefined ? { workers: options.workers } : {}),
 		...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
 		...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
+		onAgentRetry,
+		onAgentFailure,
+		signal: ctl.signal,
 	});
 	const mainAgent = new MainAgent({
 		worktree: execWorktree,
 		runDir: run.runDir,
+		...(options.execWorktree !== undefined ? { execWorktree: options.execWorktree } : {}),
 		scope: effectiveScope,
 		skills,
+		preloadedSkills,
 		models: live.models,
 		model: live.mainModel,
 		budgets,
+		...(options.webSearch !== undefined ? { webSearch: options.webSearch } : {}),
+		heroMode: orchestrationMode === "hero" || orchestrationMode === "solo-hero",
 		...(options.workers !== undefined ? { workers: options.workers } : {}),
 		...(options.onAgentHarness !== undefined ? { onAgentHarness: options.onAgentHarness } : {}),
 		...(options.onAgentHarnessClosed !== undefined ? { onAgentHarnessClosed: options.onAgentHarnessClosed } : {}),
+		onAgentRetry,
+		onAgentFailure,
+		signal: ctl.signal,
 	});
 	let engine: Engine;
 	engine = await Engine.open({
@@ -845,7 +894,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		runner,
 		budgets,
 		scope: effectiveScope,
-		...(options.orchestrationMode !== undefined ? { orchestrationMode: options.orchestrationMode } : {}),
+		orchestrationMode,
 		onEvent: (event) => {
 			print(renderProgress(event, engine.state, engine.state.budgets));
 			options.controlPlane?.publishEngineEvent(run.runID, event);
@@ -859,7 +908,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 	const startedAt = engine.state.startedAt ?? Date.now();
 	print(`run started: ${new Date(startedAt).toLocaleString()}`);
 	print(
-		'the forest is running. Enter free text to steer globally, or "steer [tN/a0] <direction>". Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ' +
+		`${orchestrationMode === "solo-hero" ? "the main solver is working; HERO-GoT starts only after its explicit exhaustion handoff" : "the forest is running"}. Enter free text to steer globally, or "steer [tN/a0] <direction>". Commands: "revive <recordID> <reason>", "flag", "flag accept <recordID> [slot]" ` +
 			'(declared slot taken? name an open one), "flag reject <recordID> [reason]", "kill <agentID>", "quit". Ctrl+C aborts.',
 	);
 	const consoleDone = inputConsole.run();
@@ -874,13 +923,17 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		const terminal = await runTerminalPhase({
 			worktree: execWorktree,
 			runDir: run.runDir,
+			...(options.execWorktree !== undefined ? { execWorktree: options.execWorktree } : {}),
 			scope: effectiveScope,
 			skills,
 			models: live.models,
 			model: live.verifyModel,
 			budgets,
+			...(options.webSearch !== undefined ? { webSearch: options.webSearch } : {}),
 			forest: engine.state,
 			...(options.workers !== undefined ? { workers: options.workers } : {}),
+			onModelStatus: print,
+			signal: ctl.signal,
 		});
 		print(`terminal verdict: ${terminal.verification.verdict}; writeup: ${terminal.writeupPath}`);
 		await engine.completeCampaign(result.end === "aborted");
@@ -894,6 +947,7 @@ export async function executeRun(options: ExecuteRunOptions): Promise<EngineResu
 		return finalResult;
 	} finally {
 		ctl.abort(); // ends the input loop; idempotent after a normal end
+		await options.workers?.disposeRun(run.runDir);
 		options.controlPlane?.unregisterRun(run.runID);
 		process.removeListener("SIGINT", onSigint);
 		await consoleDone;

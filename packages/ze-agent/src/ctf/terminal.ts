@@ -1,10 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createPolicyHook, type RunnerToolContext } from "./agent-runner.ts";
-import { agentWorkDir } from "./blackboard.ts";
 import { categoryProtocol } from "./category-protocol.ts";
+import type { WebSearchSettings } from "./config.ts";
 import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
+import { modelRetryDelayMs, promptWithModelWatchdog, retryableModelError, waitForModelRetry } from "./model-health.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
@@ -24,9 +25,10 @@ import {
 import { verifySystemPrompt, writeupSystemPrompt } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
-import { runWorkspaceDir, workerContainerCwd } from "./tool-worker/workspace.ts";
+import { agentWorkspaceDir, sharedSourceDir, stageProofArtifacts } from "./tool-worker/workspace.ts";
 import { verifiedFlagProof } from "./tree/flag.ts";
 import type { BlackboardRecord, Budgets, Forest, IdeaPayload, Tree } from "./tree/types.ts";
+import { createWebSearchTools } from "./web-search.ts";
 
 export type TerminalVerdict = "remote-verified" | "local-verified" | "unresolved";
 
@@ -162,6 +164,8 @@ export function resolveVerification(
 	forest: Forest,
 	scope: ConfirmedScope,
 ): VerificationResult {
+	const authoritative = platformVerification(forest, scope);
+	if (authoritative !== undefined) return authoritative;
 	const expectedSource = categoryProtocol(scope).proofSource;
 	const expectedVerdict = expectedSource === "local" ? "local-verified" : "remote-verified";
 	const candidate = candidateRecord(forest, expectedSource, scope.flagTemplate);
@@ -195,6 +199,24 @@ export function resolveWriteup(raw: unknown | undefined, fallback: string): stri
 	return typeof markdown === "string" && markdown.trim() !== "" ? markdown.trim() : fallback;
 }
 
+function platformVerification(forest: Forest, scope: ConfirmedScope): VerificationResult | undefined {
+	const completion = forest.platformCompletion;
+	if (completion === undefined) return undefined;
+	const expectedSource = categoryProtocol(scope).proofSource;
+	const evidence = [
+		...(completion.recordId === undefined ? [] : [completion.recordId]),
+		...(forest.flagSlots ?? []).map((slot) => slot.recordId),
+	];
+	return {
+		verdict: expectedSource === "local" ? "local-verified" : "remote-verified",
+		...(forest.flag === undefined ? {} : { acceptedFlag: forest.flag }),
+		reason:
+			`Platform ${completion.exerciseId} authoritatively accepted ` +
+			`${completion.correctFlagCount}/${completion.totalFlagCount} flags; the target was stopped before reporting.`,
+		evidence: [...new Set(evidence)],
+	};
+}
+
 function ideaTitle(tree: Tree, ideaID: string): string {
 	const record = tree.records[ideaID];
 	if (record?.kind !== "idea") return ideaID;
@@ -220,6 +242,16 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 		`- Additional scope: ${scope.allowed.length === 0 ? "none" : scope.allowed.map((entry) => `\`${entry}\``).join(", ")}`,
 		`- Constraints: ${scope.constraints.length === 0 ? "none" : scope.constraints.join("; ")}`,
 	];
+	if (forest.platformCompletion !== undefined) {
+		lines.push(
+			"",
+			"## Platform Completion",
+			"",
+			`- Exercise: \`${forest.platformCompletion.exerciseId}\``,
+			`- Accepted flags: ${forest.platformCompletion.correctFlagCount}/${forest.platformCompletion.totalFlagCount}`,
+			"- Lifecycle: the platform target was confirmed stopped before this offline report was generated.",
+		);
+	}
 	if (winning !== undefined) {
 		lines.push(
 			"",
@@ -290,13 +322,17 @@ export function deterministicWriteup(forest: Forest, scope: ConfirmedScope, veri
 interface TerminalDeps {
 	readonly worktree: string;
 	readonly runDir: string;
+	readonly execWorktree?: string;
 	readonly scope: ConfirmedScope;
 	readonly skills: readonly Skill[];
 	readonly models: Models;
 	readonly model: Model<Api>;
 	readonly budgets: Budgets;
+	readonly webSearch?: WebSearchSettings;
 	/** Tool-worker layer; docker workers replace the per-command container boundary. */
 	readonly workers?: ToolWorkerManager;
+	readonly onModelStatus?: (message: string) => void;
+	readonly signal?: AbortSignal;
 }
 
 /** F13: the confirmed slots with their proof commands for verify to reproduce. */
@@ -320,13 +356,13 @@ async function terminalTurn(
 	role: "verify" | "writeup",
 	promptText: string,
 ): Promise<unknown | undefined> {
-	const workspaceDir = runWorkspaceDir(deps.runDir);
-	const workDir = agentWorkDir(deps.runDir, role);
+	const workspaceDir = deps.execWorktree ?? deps.worktree;
+	const workDir = agentWorkspaceDir(workspaceDir, deps.runDir, role);
 	await mkdir(workDir, { recursive: true });
 	const host = new NodeExecutionEnv({ cwd: workDir });
-	// Tool-worker layer (same rule as the tree agents): a docker worker takes
-	// over verify's proof-command reruns inside this challenge's own container.
-	const worker = await deps.workers?.forWorkdir(workspaceDir);
+	const sourceDir = deps.workers === undefined ? undefined : await sharedSourceDir(deps.runDir, workspaceDir);
+	if (role === "verify" && sourceDir !== undefined) await stageProofArtifacts(deps.runDir, sourceDir);
+	const worker = await deps.workers?.forWorkdir(workDir, deps.runDir, sourceDir);
 	const viaWorker = worker?.kind === "docker" ? worker : undefined;
 	const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 	const sessionsRoot = join(deps.runDir, "terminal", role, "sessions");
@@ -338,6 +374,7 @@ async function terminalTurn(
 	});
 	const toolName = role === "verify" ? "submit_verification" : "submit_writeup";
 	const tools: AgentHarnessTool<RunnerToolContext>[] = [createCaptureTool(toolName)];
+	tools.push(...createWebSearchTools<RunnerToolContext>(deps.webSearch));
 	// F12: verify re-RUNS the proof command — bash joins read, gated by the
 	// same §13.6 scope policy hook every tree agent's bash passes through.
 	if (role === "verify")
@@ -354,10 +391,12 @@ async function terminalTurn(
 		skills: deps.skills,
 	};
 	const streamOptions: AgentHarnessStreamOptions = {
-		timeoutMs: deps.budgets.agentTurnTimeoutSec * 1000,
-		maxRetries: 1,
+		timeoutMs: Math.min(deps.budgets.agentTurnTimeoutSec * 1000, role === "writeup" ? 60_000 : 90_000),
+		maxRetries: 0,
 	};
 	let captured: unknown;
+	let deadlineReached = false;
+	const deadlineMs = role === "writeup" ? 120_000 : 300_000;
 	const harness = new AgentHarness({
 		session,
 		models: deps.models,
@@ -368,27 +407,70 @@ async function terminalTurn(
 			role === "verify"
 				? verifySystemPrompt(
 						deps.scope,
-						viaWorker === undefined
-							? executionWorkDir(deps.scope, workDir)
-							: workerContainerCwd(workspaceDir, workDir),
+						viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : workDir,
+						viaWorker !== undefined,
 					)
 				: writeupSystemPrompt(),
 		streamOptions,
-		activeToolNames: role === "verify" ? ["read", "bash", toolName] : [toolName],
+		activeToolNames: [
+			...(role === "verify" ? ["read", "bash"] : []),
+			...(deps.webSearch?.enabled ? ["web_search", "web_fetch"] : []),
+			toolName,
+		],
 	});
 	// verify's bash passes the identical scope gate as every tree agent (§13.6)
-	if (role === "verify") harness.on("tool_call", createPolicyHook(deps.scope));
+	if (role === "verify")
+		harness.on(
+			"tool_call",
+			createPolicyHook(deps.scope, () => [], { workspaceDir, ownDir: workDir, proofDir: deps.runDir }),
+		);
 	harness.on("tool_result", (event) => {
 		if (event.toolName !== toolName) return undefined;
 		captured = event.details;
 		return { terminate: true };
 	});
+	const deadline = setTimeout(() => {
+		deadlineReached = true;
+		void harness.abort().catch(() => {});
+	}, deadlineMs);
 	try {
-		await harness.prompt(promptText);
-		return captured;
-	} catch {
+		for (let retry = 0; retry <= 1; retry++) {
+			if (deps.signal?.aborted) break;
+			let idleTimedOut = false;
+			let reason: string | undefined;
+			try {
+				const message = await promptWithModelWatchdog(
+					harness,
+					retry === 0
+						? promptText
+						: "The model request failed. Continue the terminal task using the supplied evidence and submit the result.",
+					() => {
+						idleTimedOut = true;
+					},
+					role === "writeup" ? 60_000 : 90_000,
+				);
+				if (captured !== undefined) return captured;
+				reason = idleTimedOut
+					? "model stream idle"
+					: message.stopReason === "error"
+						? message.errorMessage
+						: undefined;
+			} catch (error) {
+				reason = idleTimedOut ? "model stream idle" : error instanceof Error ? error.message : String(error);
+			}
+			if (deadlineReached) reason = `${role} terminal deadline exceeded after ${deadlineMs}ms`;
+			if (reason === undefined) break;
+			if (retry === 1 || deadlineReached || !retryableModelError(reason) || deps.signal?.aborted) {
+				deps.onModelStatus?.(`${role} model failed: ${reason}; using deterministic fallback`);
+				break;
+			}
+			const delayMs = modelRetryDelayMs(retry + 1);
+			deps.onModelStatus?.(`${role} model failed: ${reason}; retrying in ${delayMs / 1000}s`);
+			if (!(await waitForModelRetry(delayMs, deps.signal))) break;
+		}
 		return undefined;
 	} finally {
+		clearTimeout(deadline);
 		harness.requestShutdown();
 	}
 }
@@ -405,14 +487,20 @@ export async function runTerminalPhase(deps: TerminalDeps & { readonly forest: F
 			: candidate === undefined
 				? `No record passed the deterministic ${expectedSource}-flag gate. Return unresolved with a concrete reason.`
 				: `Re-check this candidate and its referenced observation by re-running the proof command yourself:\n${JSON.stringify(candidate, null, 2)}`;
-	const rawVerification = await terminalTurn(deps, "verify", verifyInput);
-	const verification = resolveVerification(rawVerification, deps.forest, deps.scope);
+	const authoritative = platformVerification(deps.forest, deps.scope);
+	const rawVerification =
+		authoritative === undefined && (candidate !== undefined || proofs.length > 0) && !deps.signal?.aborted
+			? await terminalTurn(deps, "verify", verifyInput)
+			: undefined;
+	const verification = authoritative ?? resolveVerification(rawVerification, deps.forest, deps.scope);
 	const fallback = deterministicWriteup(deps.forest, deps.scope, verification);
-	const rawWriteup = await terminalTurn(
-		deps,
-		"writeup",
-		`Verification:\n${JSON.stringify(verification, null, 2)}\n\nForest:\n${JSON.stringify(deps.forest, null, 2)}`,
-	);
+	const rawWriteup = deps.signal?.aborted
+		? undefined
+		: await terminalTurn(
+				deps,
+				"writeup",
+				`Verification:\n${JSON.stringify(verification, null, 2)}\n\nForest:\n${JSON.stringify(deps.forest, null, 2)}`,
+			);
 	const markdown = resolveWriteup(rawWriteup, fallback);
 	const writeupPath = join(deps.runDir, "writeup.md");
 	await mkdir(deps.runDir, { recursive: true });

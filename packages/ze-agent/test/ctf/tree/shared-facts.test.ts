@@ -146,7 +146,7 @@ describe("global structured facts and asset graph", () => {
 			},
 		];
 		const graph = buildAssetGraph(facts);
-		expect(graph.nodes.map((node) => node.id)).toEqual(["asset:a", "service:a:80"]);
+		expect(graph.nodes.map((node) => node.id)).toEqual(["asset:a", "service:a:80", "asset:b"]);
 		expect(graph.edges).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({ from: "asset:a", to: "service:a:80", relation: "hosts" }),
@@ -211,5 +211,109 @@ describe("global structured facts and asset graph", () => {
 				}),
 			),
 		).toContain("raw secret");
+	});
+
+	it("promotes verified footholds and derives a host/port/internal-route inventory", () => {
+		const base = makeTree();
+		const evidence = makeObservation(
+			"t1/r10",
+			"t1/a1",
+			["t1/a0", "t1/a1"],
+			"uid=1000 and reconnect succeeded; 10.20.0.0/24 is reachable",
+		);
+		const withEvidence = mergeRecords(base, [evidence]);
+		const records = [
+			fact("t1/r11", {
+				factType: "asset",
+				subject: "asset:entry",
+				address: "10.10.0.5",
+				assetType: "host",
+			}),
+			fact("t1/r12", {
+				factType: "service",
+				subject: "service:entry:ssh",
+				asset: "asset:entry",
+				service: "ssh",
+				port: 22,
+				protocol: "tcp",
+				version: "OpenSSH",
+			}),
+			fact("t1/r13", {
+				factType: "foothold",
+				subject: "foothold:entry:user",
+				asset: "asset:entry",
+				method: "ssh-key",
+				level: "user",
+				endpoint: "10.10.0.5:22",
+				sessionId: "session:ssh:entry",
+				persistence: "reusable",
+				footholdStatus: "verified",
+			}),
+			fact("t1/r14", {
+				factType: "route",
+				subject: "route:entry:internal",
+				from: "asset:entry",
+				to: "asset:internal",
+				relation: "reachable",
+			}),
+		];
+		const merged = mergeRecords(withEvidence, records);
+		const forest: Forest = { runID: "run", trees: { [merged.root]: merged }, budgets: DEFAULT_BUDGETS };
+		const promoted = promoteSharedFacts(forest, merged, records);
+
+		expect(promoted.footholds).toEqual([
+			expect.objectContaining({
+				id: "foothold:entry:user",
+				asset: "asset:entry",
+				status: "verified",
+				persistence: "reusable",
+				sessionId: "session:ssh:entry",
+			}),
+		]);
+		const graph = buildAssetGraph(promoted.sharedFacts ?? []);
+		expect(graph.nodes).toContainEqual(expect.objectContaining({ id: "foothold:entry:user", kind: "foothold" }));
+		expect(graph.inventory).toContainEqual(
+			expect.objectContaining({
+				id: "asset:entry",
+				address: "10.10.0.5",
+				services: [expect.objectContaining({ port: 22, service: "ssh" })],
+				footholds: [expect.objectContaining({ status: "verified", persistence: "reusable" })],
+				reaches: ["asset:internal"],
+			}),
+		);
+		const lost = {
+			...fact("t1/r15", {
+				factType: "foothold",
+				subject: "foothold:entry:user",
+				asset: "asset:entry",
+				method: "ssh-key",
+				sessionId: "session:ssh:entry",
+				persistence: "reusable",
+				footholdStatus: "lost",
+			}),
+			ts: 2001,
+		};
+		const afterLoss = mergeRecords(merged, [lost]);
+		const withLostFoothold = promoteSharedFacts({ ...promoted, trees: { [afterLoss.root]: afterLoss } }, afterLoss, [
+			lost,
+		]);
+		expect(withLostFoothold.footholds?.[0]).toMatchObject({
+			id: "foothold:entry:user",
+			status: "lost",
+		});
+		expect(buildAssetGraph(withLostFoothold.sharedFacts ?? []).inventory[0]?.footholds[0]?.status).toBe("lost");
+		expect(
+			validateRecord(
+				withEvidence,
+				fact("t1/r16", {
+					factType: "foothold",
+					subject: "foothold:bad",
+					asset: "asset:entry",
+					method: "shell",
+					persistence: "persistent",
+					footholdStatus: "verified",
+				}),
+			),
+		).toContain("sessionId or executionRef");
 	});
 });

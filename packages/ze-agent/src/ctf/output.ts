@@ -103,6 +103,14 @@ export const SolutionProofInputSchema = Type.Object({
 
 export const SubmitTurnResultSchema = Type.Object({
 	action: TurnActionSchema,
+	/** HERO-GoT: compare the root hypothesis prediction with cited actual evidence. */
+	hypothesisCheck: Type.Optional(
+		Type.Object({
+			status: Type.Union([Type.Literal("supported"), Type.Literal("refuted"), Type.Literal("inconclusive")]),
+			actualObservation: Type.String(),
+			evidenceRefs: Type.Array(Type.String()),
+		}),
+	),
 	observations: Type.Optional(Type.Array(ObservationInputSchema)),
 	claims: Type.Optional(Type.Array(ClaimInputSchema)),
 	ideas: Type.Optional(Type.Array(IdeaInputSchema)),
@@ -139,6 +147,10 @@ export const SubmitTurnResultSchema = Type.Object({
 					endpoint: Type.Optional(Type.String()),
 					credentialId: Type.Optional(Type.String()),
 					sessionStatus: Type.Optional(Type.String()),
+					sessionId: Type.Optional(Type.String()),
+					executionRef: Type.Optional(Type.String()),
+					persistence: Type.Optional(Type.String()),
+					footholdStatus: Type.Optional(Type.String()),
 				},
 				{ additionalProperties: false },
 			),

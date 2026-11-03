@@ -36,15 +36,21 @@ export interface FlagSighting {
 	readonly source: "local" | "remote";
 	/** Scope target carried into the synthesized records (remote proofs). */
 	readonly target?: string;
+	readonly runID?: string;
+	readonly exerciseId?: string;
 	/** True when the template matched or flag vocabulary surrounds the match. */
 	readonly marked: boolean;
 }
 
 export interface FlagSightingOptions {
-	/** §6.1 scope flag format regex; wins over the generic brace shape. */
+	/** @deprecated Use flagDetectionPattern. Retained for direct callers. */
 	readonly flagTemplate?: string;
-	/** Scope target — the remote-source heuristic and the payload target. */
+	/** Extraction-only regex; never used by the deterministic acceptance gate. */
+	readonly flagDetectionPattern?: string;
+	/** Primary scope target carried into synthesized remote proof records. */
 	readonly target?: string;
+	/** Every platform-issued target used by the remote-source heuristic. */
+	readonly targets?: readonly string[];
 }
 
 /** The competition-agnostic flag shape: a short word, then a braced body. */
@@ -100,19 +106,29 @@ function targetHost(target: string | undefined): string | undefined {
 	}
 }
 
+function targetHosts(options: FlagSightingOptions): string[] {
+	return [
+		...new Set(
+			[options.target, ...(options.targets ?? [])]
+				.map(targetHost)
+				.filter((host): host is string => host !== undefined),
+		),
+	];
+}
+
 /** Remote when the text talks to the scope target (or any URL); local otherwise. */
-function textSource(text: string, host: string | undefined): "local" | "remote" {
+function textSource(text: string, hosts: readonly string[]): "local" | "remote" {
 	const lowered = text.toLowerCase();
-	if (host !== undefined && lowered.includes(host)) return "remote";
+	if (hosts.some((host) => lowered.includes(host))) return "remote";
 	if (/https?:\/\//i.test(text)) return "remote";
 	return "local";
 }
 
-function observationSource(record: BlackboardRecord, text: string, host: string | undefined): "local" | "remote" {
+function observationSource(record: BlackboardRecord, text: string, hosts: readonly string[]): "local" | "remote" {
 	const source = record.payload.source;
 	if (source === "remote") return "remote";
 	if (source === "local" || source === "artifact") return "local";
-	return textSource(text, host); // "tool" observations: judge by content
+	return textSource(text, hosts); // "tool" observations: judge by content
 }
 
 /** Derive the §6 proof source for a sighting from its carrier (and refs for claims). */
@@ -120,18 +136,18 @@ function deriveSource(
 	record: BlackboardRecord,
 	text: string,
 	allRecords: Readonly<Record<string, BlackboardRecord>>,
-	host: string | undefined,
+	hosts: readonly string[],
 ): "local" | "remote" {
-	if (record.kind === "observation") return observationSource(record, text, host);
-	if (record.kind === "tool-evidence") return textSource(text, host);
+	if (record.kind === "observation") return observationSource(record, text, hosts);
+	if (record.kind === "tool-evidence") return textSource(text, hosts);
 	// claims: the first observation/tool-evidence ref decides; no refs — the statement itself
 	for (const ref of record.refs) {
 		const evidence = allRecords[ref];
 		if (evidence === undefined) continue;
-		if (evidence.kind === "observation") return observationSource(evidence, text, host);
-		if (evidence.kind === "tool-evidence") return textSource(carrierText(evidence) ?? text, host);
+		if (evidence.kind === "observation") return observationSource(evidence, text, hosts);
+		if (evidence.kind === "tool-evidence") return textSource(carrierText(evidence) ?? text, hosts);
 	}
-	return textSource(text, host);
+	return textSource(text, hosts);
 }
 
 /**
@@ -144,9 +160,10 @@ export function findFlagSightings(
 	allRecords: Readonly<Record<string, BlackboardRecord>>,
 	options: FlagSightingOptions = {},
 ): FlagSighting[] {
-	const pattern = searchPattern(options.flagTemplate);
-	const templateMatching = options.flagTemplate !== undefined && pattern.source !== GENERIC_FLAG_PATTERN.source;
-	const host = targetHost(options.target);
+	const detectionPattern = options.flagDetectionPattern ?? options.flagTemplate;
+	const pattern = searchPattern(detectionPattern);
+	const templateMatching = detectionPattern !== undefined && pattern.source !== GENERIC_FLAG_PATTERN.source;
+	const hosts = targetHosts(options);
 	const sightings = new Map<string, FlagSighting>();
 	const carrierRanks = new Map<string, number>();
 	for (const record of newRecords) {
@@ -173,7 +190,7 @@ export function findFlagSightings(
 			const rank = CARRIER_RANK[record.kind] ?? 3;
 			if ((carrierRanks.get(candidate) ?? Number.POSITIVE_INFINITY) <= rank) continue;
 			carrierRanks.set(candidate, rank);
-			const source = deriveSource(record, text, allRecords, host);
+			const source = deriveSource(record, text, allRecords, hosts);
 			sightings.set(candidate, {
 				candidate,
 				carrierId: record.id,
@@ -186,6 +203,8 @@ export function findFlagSightings(
 					: {}),
 				source,
 				...(source === "remote" && options.target !== undefined ? { target: options.target } : {}),
+				...(typeof record.payload.runID === "string" ? { runID: record.payload.runID } : {}),
+				...(typeof record.payload.exerciseId === "string" ? { exerciseId: record.payload.exerciseId } : {}),
 				marked,
 			});
 		}
@@ -237,6 +256,8 @@ export function synthesizeSightingRecords(
 			summary: sighting.excerpt,
 			source: sighting.source,
 			...(sighting.target !== undefined ? { target: sighting.target } : {}),
+			...(sighting.runID !== undefined ? { runID: sighting.runID } : {}),
+			...(sighting.exerciseId !== undefined ? { exerciseId: sighting.exerciseId } : {}),
 		},
 	};
 	const flag: BlackboardRecord = {
@@ -254,6 +275,8 @@ export function synthesizeSightingRecords(
 			candidateFlag: sighting.candidate,
 			observation: sighting.excerpt,
 			...(sighting.target !== undefined ? { target: sighting.target } : {}),
+			...(sighting.runID !== undefined ? { runID: sighting.runID } : {}),
+			...(sighting.exerciseId !== undefined ? { exerciseId: sighting.exerciseId } : {}),
 		},
 	};
 	return [observation, flag];

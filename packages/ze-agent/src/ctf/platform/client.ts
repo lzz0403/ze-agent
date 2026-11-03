@@ -3,6 +3,7 @@ import { mapPlatformCategory } from "./category.ts";
 import type {
 	PlatformApiClient,
 	PlatformApiConfig,
+	PlatformCloseResult,
 	PlatformContainerStatus,
 	PlatformExerciseSummary,
 	PlatformStartResult,
@@ -216,9 +217,16 @@ export class PlatformApiHttpClient implements PlatformApiClient {
 		}
 	}
 
-	async closeExercise(exerciseId: string): Promise<void> {
-		await this.request(`/openapi/v1/challenges/close?unique_code=${encodeURIComponent(exerciseId)}`, {
-			method: "POST",
-		});
+	async closeExercise(exerciseId: string): Promise<PlatformCloseResult> {
+		const result = object(
+			await this.request(`/openapi/v1/challenges/close?unique_code=${encodeURIComponent(exerciseId)}`, {
+				method: "POST",
+			}),
+			"challenge close result",
+		);
+		return {
+			exerciseId: stringValue(result.unique_code, "close.unique_code"),
+			closed: booleanValue(result.closed, "close.closed"),
+		};
 	}
 }

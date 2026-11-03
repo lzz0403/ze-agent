@@ -284,11 +284,6 @@ Reference: https://siunam321.github.io/research/python-dirty-arbitrary-file-writ
 ### ZipSlip + SQLi
 Upload zip with symlinks for file read, path traversal for file write.
 
-**Variant (distilled: dis2 easy_time, 2026-08-08) — audit pit + landing-point method:**
-- **Pit — decoy safe function:** the file may contain a *correct* traversal-safe extractor (e.g. `safe_extract_zip()` with `resolve`/`commonpath` checks) that is never called, while the upload route uses an unsafe near-namesake (`safe_upload()`) that concatenates entry names directly. Verify the actual call site, not the best-looking function.
-- **Landing points beyond the web root:** compute `../` depth from the extraction target dir, then enumerate *writable* dirs whose files are consumed by an interpreter/loader/cache — OPcache `file_cache` dirs, `__pycache__`, `.so` paths — not just the web root. Craft entry names with Python `zipfile` (it writes raw `../` names without complaint).
-- **`noexec` does not save the target:** `noexec` tmpfs only blocks execve() on the file; PHP/Python/JVM happily *read* bytecode caches, modules, and serialized data from it. A writable `noexec` dir that a runtime loads from is still an RCE primitive.
-
 ---
 
 ## PHP Deserialization from Cookies

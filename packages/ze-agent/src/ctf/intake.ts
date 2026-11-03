@@ -41,6 +41,7 @@ import { ConfigError, ensureUserConfig, type ResolvedConfig, resolveBudgets } fr
 import type { Skill } from "./pi.ts";
 import { executeRun } from "./run.ts";
 import { discoverSkills } from "./skills.ts";
+import { ToolWorkerManager } from "./tool-worker/manager.ts";
 import type { Budgets } from "./tree/types.ts";
 import { startWebControlPlane, type WebControlPlane } from "./web/server.ts";
 
@@ -69,6 +70,8 @@ export interface ConfirmedScope {
 	readonly target?: string;
 	/** Additional in-scope hosts/domains/CIDRs. */
 	readonly allowed: readonly string[];
+	/** Explicitly denied hosts owned by other simultaneously running platform challenges. */
+	readonly denied?: readonly string[];
 	/** Rules of engagement (free text). */
 	readonly constraints: readonly string[];
 	/**
@@ -76,6 +79,8 @@ export interface ConfirmedScope {
 	 * (`^(?:template)$`) or the deterministic gate auto-rejects them.
 	 */
 	readonly flagTemplate?: string;
+	/** Optional extraction regex. Unlike flagTemplate, this is never used to accept/reject a submitted candidate. */
+	readonly flagDetectionPattern?: string;
 	/**
 	 * F13 number of operator-confirmed flag slots (default 1). Above 1 the
 	 * forest keeps flag1..flagN slots: one confirmation fills a slot and the
@@ -83,6 +88,8 @@ export interface ConfirmedScope {
 	 * slots, a confirmation never ends the run (the operator ends it).
 	 */
 	readonly flagCount?: number;
+	/** Platform ownership tag carried into evidence, candidates, and the final report. */
+	readonly platformExerciseId?: string;
 }
 
 /**
@@ -526,6 +533,10 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 	} else {
 		console.log("  skills: none found (~/.ze-agent/skills/ is empty — see packages/ze-agent/skills/README.md)");
 	}
+	const workers = new ToolWorkerManager({
+		mode: config?.file?.toolWorker?.mode ?? "docker",
+		...(config?.file?.toolWorker?.image !== undefined ? { image: config.file.toolWorker.image } : {}),
+	});
 	try {
 		await executeRun({
 			run: run!,
@@ -548,8 +559,11 @@ export async function runCtfIntake(parsed: Args): Promise<void> {
 			nextLine: () => io.nextLine(),
 			print: (text) => io.print(text),
 			controlPlane,
+			workers,
+			...(config?.webSearch !== undefined ? { webSearch: config.webSearch } : {}),
 		});
 	} finally {
+		await workers.dispose();
 		io.close();
 		await controlPlane?.close();
 	}

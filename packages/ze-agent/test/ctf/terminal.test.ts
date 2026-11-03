@@ -171,6 +171,29 @@ function verifiedForest(): Forest {
 }
 
 describe("terminal safety fallbacks", () => {
+	it("uses platform acceptance as the offline verdict after the target is stopped", () => {
+		const forest: Forest = {
+			...verifiedForest(),
+			platformCompletion: {
+				exerciseId: "web_b03",
+				acceptedAt: 10,
+				correctFlagCount: 1,
+				totalFlagCount: 1,
+				recordId: "t1/r3",
+			},
+		};
+		const verification = resolveVerification(undefined, forest, REMOTE_SCOPE);
+		expect(verification).toEqual({
+			verdict: "remote-verified",
+			acceptedFlag: "CTF{remote-proof}",
+			reason: "Platform web_b03 authoritatively accepted 1/1 flags; the target was stopped before reporting.",
+			evidence: ["t1/r3"],
+		});
+		const report = deterministicWriteup(forest, REMOTE_SCOPE, verification);
+		expect(report).toContain("## Platform Completion");
+		expect(report).toContain("confirmed stopped before this offline report");
+	});
+
 	it("fails closed when the verify session fails", () => {
 		expect(resolveVerification(undefined, verifiedForest(), REMOTE_SCOPE)).toMatchObject({
 			verdict: "unresolved",

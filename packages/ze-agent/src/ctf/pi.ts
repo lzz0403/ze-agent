@@ -91,10 +91,10 @@ export {
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	ExecutionError,
 	// ExecutionError + ok/err — the Result constructors the tool-worker layer
 	// returns from its Shell.exec adaptation.
 	err,
-	ExecutionError,
 	loadSourcedSkills,
 	ok,
 } from "@earendil-works/pi-agent-core";

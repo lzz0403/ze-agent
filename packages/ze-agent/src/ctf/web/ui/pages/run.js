@@ -6,7 +6,7 @@
 import { getState } from "../lib/store.js";
 import { mountWorkspace } from "./workspace.js";
 import * as consoleTab from "./tabs/consoleTab.js";
-import * as forestTab from "./tabs/forestTab.js";
+import * as forestTab from "./tabs/forestTab.js?v=20261025-ui-fixes-3";
 import * as graphTab from "./tabs/graphTab.js";
 import * as eventsTab from "./tabs/eventsTab.js";
 import * as liveTab from "./tabs/liveTab.js";

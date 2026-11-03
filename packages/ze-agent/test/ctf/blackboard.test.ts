@@ -102,6 +102,20 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 					ts: 2004,
 				},
 			],
+			footholds: [
+				{
+					id: "foothold:a",
+					tree: "t1/a0",
+					recordId: "t1/r6",
+					asset: "asset:a",
+					method: "ssh-key",
+					persistence: "reusable",
+					status: "verified",
+					sessionId: "session:a",
+					refs: ["t1/r3"],
+					ts: 2005,
+				},
+			],
 		});
 		const loaded = await store.loadForest();
 		expect(loaded.campaign?.phase).toBe("paused-hard-wall");
@@ -110,6 +124,7 @@ describe("BlackboardStore.createRun (§13.4)", () => {
 		expect(loaded.flagVerifications?.[0].status).toBe("passed");
 		expect(loaded.credentials?.[0].secretRef).toBe("artifact/key");
 		expect(loaded.sessions?.[0].sessionType).toBe("ssh");
+		expect(loaded.footholds?.[0]).toMatchObject({ id: "foothold:a", status: "verified" });
 	});
 
 	it("migrates legacy verified flag records to candidate on load", async () => {

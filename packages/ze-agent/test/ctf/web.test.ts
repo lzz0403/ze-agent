@@ -33,16 +33,29 @@ async function fixtureRun(): Promise<{ runID: string; forest: Forest; store: Bla
 /** Full coordinator stub for the TSec Benchmark console routes (web/api.ts). */
 function platformStub({
 	controlExercise,
+	controlEnvironment,
 	requestHint,
+	steer,
+	setWorkdir,
+	submitFlag,
+	retryFlag,
 }: {
 	controlExercise?: PlatformCoordinatorApi["controlExercise"];
+	controlEnvironment?: PlatformCoordinatorApi["controlEnvironment"];
 	requestHint?: PlatformCoordinatorApi["requestHint"];
+	steer?: PlatformCoordinatorApi["steer"];
+	setWorkdir?: PlatformCoordinatorApi["setWorkdir"];
+	submitFlag?: PlatformCoordinatorApi["submitFlag"];
+	retryFlag?: PlatformCoordinatorApi["retryFlag"];
 }): PlatformCoordinatorApi {
 	return {
 		view: () => ({
-			version: 3,
+			version: 4,
+			provider: "tsec",
 			baseUrl: "https://benchmark.example",
+			workdir: worktree,
 			modelRoute: "default",
+			maxConcurrentExercises: 3,
 			running: true,
 			exercises: {
 				web_sql_01: {
@@ -69,9 +82,15 @@ function platformStub({
 			events: [],
 		}),
 		start: async () => ({ ok: true }),
+		submitFlag: submitFlag ?? (async () => ({ ok: true, accepted: true })),
+		retryFlag: retryFlag ?? (async () => ({ ok: true, accepted: true })),
+		setWorkdir:
+			setWorkdir ?? (async (selected) => ({ ok: true, ...(selected !== null ? { workdir: selected } : {}) })),
 		stop: async () => ({ ok: true }),
 		sync: async () => ({ ok: true }),
 		controlExercise: controlExercise ?? (async () => ({ ok: true })),
+		controlEnvironment: controlEnvironment ?? (async () => ({ ok: true })),
+		steer: steer ?? (async () => ({ ok: true, appliedTo: [] })),
 		requestHint: requestHint ?? (async () => ({ ok: true, hint: "look at the alternate route" })),
 	};
 }
@@ -139,6 +158,7 @@ describe("F6 web control plane", () => {
 			return { ok: true };
 		});
 		const confirmFlag = vi.fn(async () => ({ ok: true }));
+		const completePlatformSolved = vi.fn(async () => ({ ok: true }));
 		const rejectFlag = vi.fn(async () => ({ ok: true }));
 		const steer = vi.fn(async () => ({ ok: true, directionId: "direction-1" }));
 		const resolveHardWall = vi.fn(async () => ({ ok: true }));
@@ -163,6 +183,7 @@ describe("F6 web control plane", () => {
 				killAgent,
 				updateBudgets,
 				confirmFlag,
+				completePlatformSolved,
 				rejectFlag,
 				steer,
 				resolveHardWall,
@@ -227,6 +248,7 @@ describe("F6 web control plane", () => {
 				wake: async () => ({ ok: true }),
 				updateBudgets: async () => ({ ok: true }),
 				confirmFlag,
+				completePlatformSolved: async () => ({ ok: true }),
 				rejectFlag,
 				steer: async () => ({ ok: true, directionId: "direction-1" }),
 				resolveHardWall: async () => ({ ok: true }),
@@ -320,6 +342,54 @@ describe("F6 web control plane", () => {
 		expect(response.status).toBe(409);
 	});
 
+	it("does not let a platform run be locally confirmed before the coordinator submits it", async () => {
+		const fixture = await fixtureRun();
+		const consoleInput = vi.fn(async () => ({ ok: true }));
+		controlPlane = await startWebControlPlane({
+			worktree,
+			port: 0,
+			supervisor: {
+				launch: async () => ({ ok: false }),
+				consoleView: () => ({ active: true }),
+				consoleInput,
+			},
+		});
+		const confirmFlag = vi.fn(async () => ({ ok: true }));
+		controlPlane.registerRun({
+			run: fixture.store.run,
+			scope: {
+				category: "web",
+				description: "platform flag queue",
+				target: "ctf.test",
+				allowed: [],
+				constraints: [],
+				platformExerciseId: "12452",
+			},
+			store: fixture.store,
+			engine: {
+				get state() {
+					return fixture.forest;
+				},
+				confirmFlag,
+			} as never,
+			abort: new AbortController(),
+		});
+		const post = (path: string, body: Record<string, unknown>) =>
+			fetch(`${controlPlane!.url}${path}`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+
+		const direct = await post(`/api/runs/${fixture.runID}/flags/accept`, { recordId: "t1/r5" });
+		expect(direct.status).toBe(409);
+		expect(await direct.json()).toMatchObject({ error: expect.stringContaining("coordinator") });
+		const console_ = await post(`/api/runs/${fixture.runID}/console/input`, { line: "flag accept t1/r5" });
+		expect(console_.status).toBe(409);
+		expect(confirmFlag).not.toHaveBeenCalled();
+		expect(consoleInput).not.toHaveBeenCalled();
+	});
+
 	it("serves transcripts, artifacts, and SSE merge events", async () => {
 		const fixture = await fixtureRun();
 		const sessions = join(fixture.store.run.runDir, "trees", "t1", "a0", "sessions", "cwd");
@@ -352,8 +422,10 @@ describe("F6 web control plane", () => {
 
 	it("routes per-exercise platform lifecycle controls", async () => {
 		const controlExercise = vi.fn(async () => ({ ok: true }));
+		const controlEnvironment = vi.fn(async () => ({ ok: true }));
+		const steer = vi.fn(async () => ({ ok: true, appliedTo: ["web_sql_01"] }));
 		controlPlane = await startWebControlPlane({ worktree, port: 0 });
-		controlPlane.registerPlatform(platformStub({ controlExercise }));
+		controlPlane.registerPlatform(platformStub({ controlExercise, controlEnvironment, steer }));
 		for (const action of ["start", "pause", "resume", "close", "restart"] as const) {
 			const response = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01/${action}`, {
 				method: "POST",
@@ -367,6 +439,23 @@ describe("F6 web control plane", () => {
 			["web_sql_01", "close"],
 			["web_sql_01", "restart"],
 		]);
+		for (const action of ["close", "restart"] as const) {
+			const response = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01/container/${action}`, {
+				method: "POST",
+			});
+			expect(response.status).toBe(200);
+		}
+		expect(controlEnvironment.mock.calls).toEqual([
+			["web_sql_01", "close"],
+			["web_sql_01", "restart"],
+		]);
+		const steered = await fetch(`${controlPlane.url}/api/platform/steer`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "prioritize web_sql_01" }),
+		});
+		expect(steered.status).toBe(200);
+		expect(steer).toHaveBeenCalledWith("prioritize web_sql_01");
 	});
 
 	it("serves coordinator state and challenge detail", async () => {
@@ -374,7 +463,7 @@ describe("F6 web control plane", () => {
 		controlPlane.registerPlatform(platformStub({}));
 		const state = await fetch(`${controlPlane.url}/api/platform`);
 		expect(state.status).toBe(200);
-		expect(await state.json()).toMatchObject({ version: 3, modelRoute: "default" });
+		expect(await state.json()).toMatchObject({ version: 4, modelRoute: "default" });
 		const detail = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01`);
 		expect(detail.status).toBe(200);
 		expect(await detail.json()).toMatchObject({
@@ -382,6 +471,26 @@ describe("F6 web control plane", () => {
 			name: "SQL challenge",
 			flagCount: 2,
 		});
+	});
+
+	it("validates and dispatches platform workspace changes", async () => {
+		const setWorkdir = vi.fn<PlatformCoordinatorApi["setWorkdir"]>(async (selected) => ({
+			ok: true,
+			...(selected !== null ? { workdir: selected } : {}),
+		}));
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		controlPlane.registerPlatform(platformStub({ setWorkdir }));
+		const postWorkdir = (body: Record<string, unknown>) =>
+			fetch(`${controlPlane!.url}/api/platform/workdir`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		expect((await postWorkdir({})).status).toBe(400);
+		expect((await postWorkdir({ workdir: worktree })).status).toBe(200);
+		expect(setWorkdir).toHaveBeenCalledWith(worktree);
+		expect((await postWorkdir({ workdir: null })).status).toBe(200);
+		expect(setWorkdir).toHaveBeenCalledWith(null);
 	});
 
 	it("requests score-bearing hints through an explicit platform action", async () => {
@@ -395,6 +504,31 @@ describe("F6 web control plane", () => {
 		expect(response.status).toBe(200);
 		expect(await response.json()).toEqual({ ok: true, hint: "look at the alternate route" });
 		expect(requestHint).toHaveBeenCalledWith("web_sql_01");
+	});
+
+	it("routes manual flag submissions and confirmed retries to the platform coordinator", async () => {
+		const submitFlag = vi.fn<PlatformCoordinatorApi["submitFlag"]>(async () => ({
+			ok: true,
+			accepted: false,
+			message: "incorrect flag",
+		}));
+		const retryFlag = vi.fn<PlatformCoordinatorApi["retryFlag"]>(async () => ({ ok: true, accepted: true }));
+		controlPlane = await startWebControlPlane({ worktree, port: 0 });
+		controlPlane.registerPlatform(platformStub({ submitFlag, retryFlag }));
+		const submit = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01/submit`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ flag: "flag{manual}" }),
+		});
+		expect(submit.status).toBe(200);
+		expect(await submit.json()).toMatchObject({ accepted: false, message: "incorrect flag" });
+		expect(submitFlag).toHaveBeenCalledWith("web_sql_01", "flag{manual}");
+		const retry = await fetch(`${controlPlane.url}/api/platform/exercises/web_sql_01/retry-submit`, {
+			method: "POST",
+		});
+		expect(retry.status).toBe(200);
+		expect(await retry.json()).toMatchObject({ accepted: true });
+		expect(retryFlag).toHaveBeenCalledWith("web_sql_01");
 	});
 
 	it("rejects non-localhost binding without explicit remote mode and token", async () => {

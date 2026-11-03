@@ -6,12 +6,13 @@
  * probe fails the manager degrades to LocalToolWorker — the agent keeps
  * working, just without the container toolchain (docker-worker-plan §3.2).
  *
- * Workers are cached per (kind, workdir): sessions bound to the same
- * workspace share one container. Docker workers idle past `idleTimeoutMs`
+ * Workers are cached per (kind, workdir, optional isolation key): chat sessions
+ * on the same workspace share one container, while runs own their containers.
+ * Docker workers idle past `idleTimeoutMs`
  * are reaped; dispose() tears everything down at supervisor shutdown.
  */
 
-import { type DockerRunner, DockerWorker, probeDocker } from "./docker-worker.ts";
+import { type DockerRunner, DockerWorker, defaultDockerRunner, probeDocker } from "./docker-worker.ts";
 import { LocalToolWorker } from "./local-worker.ts";
 import type { ToolWorker, ToolWorkerMode, ToolWorkerStatus } from "./types.ts";
 
@@ -50,7 +51,7 @@ export class ToolWorkerManager {
 	private readonly workers = new Map<string, Promise<ToolWorker>>();
 	/** Runtime mode set via the settings switch; falls back to options.mode. */
 	private configuredMode?: ToolWorkerMode;
-	private probeCache?: { ok: boolean; detail: string };
+	private probeCache?: Promise<{ ok: boolean; detail: string }>;
 	private readonly reaper?: ReturnType<typeof setInterval>;
 
 	constructor(options: ToolWorkerManagerOptions = {}) {
@@ -79,7 +80,21 @@ export class ToolWorkerManager {
 	}
 
 	private async probe(): Promise<{ ok: boolean; detail: string }> {
-		this.probeCache ??= await probeDocker(this.image, this.options.runner);
+		this.probeCache ??= (async () => {
+			const runner = this.options.runner ?? defaultDockerRunner;
+			let result = await probeDocker(this.image, runner);
+			if (
+				!result.ok &&
+				result.detail.startsWith("docker daemon 不可达") &&
+				this.mode === "docker" &&
+				process.platform === "win32"
+			) {
+				const startup = await runner(["desktop", "start", "--timeout", "60"], { timeoutMs: 65_000 });
+				if (startup.code === 0) result = await probeDocker(this.image, runner);
+				else result = { ok: false, detail: `${result.detail}; Docker Desktop 启动失败：${startup.stderr.trim()}` };
+			}
+			return result;
+		})();
 		return this.probeCache;
 	}
 
@@ -134,15 +149,30 @@ export class ToolWorkerManager {
 	 * exec worktree). Local workers cost nothing and stay cached; a later chat
 	 * or run on the same workdir lazily boots a fresh container.
 	 */
-	async disposeFor(workdir: string): Promise<void> {
-		const key = `docker:${workdir}`;
-		const workerPromise = this.workers.get(key);
-		if (workerPromise === undefined) return;
-		this.workers.delete(key);
-		try {
-			await (await workerPromise).dispose();
-		} catch {
-			// best-effort: the container may already be gone
+	async disposeFor(workdir: string, isolationKey?: string): Promise<void> {
+		for (const [key, workerPromise] of [...this.workers]) {
+			const [kind, path, owner] = JSON.parse(key) as [string, string, string | null];
+			if (kind !== "docker" || path !== workdir || owner !== (isolationKey ?? null)) continue;
+			this.workers.delete(key);
+			try {
+				await (await workerPromise).dispose();
+			} catch {
+				// best-effort: the container may already be gone
+			}
+		}
+	}
+
+	/** Stop all private agent containers belonging to one run. */
+	async disposeRun(runDir: string): Promise<void> {
+		for (const [key, workerPromise] of [...this.workers]) {
+			const [kind, , owner] = JSON.parse(key) as [string, string, string | null];
+			if (kind !== "docker" || owner !== runDir) continue;
+			this.workers.delete(key);
+			try {
+				await (await workerPromise).dispose();
+			} catch {
+				// best-effort teardown
+			}
 		}
 	}
 
@@ -155,10 +185,13 @@ export class ToolWorkerManager {
 		return { kind: "local", detail: probe.detail };
 	}
 
-	/** The worker for one workspace; cached so sessions on one workdir share it. */
-	async forWorkdir(workdir: string): Promise<ToolWorker> {
+	/** The worker for one workspace; runs pass an isolation key to own their container. */
+	async forWorkdir(workdir: string, isolationKey?: string, sourceDir?: string): Promise<ToolWorker> {
 		const { kind } = await this.effectiveKind();
-		const key = `${kind}:${workdir}`;
+		if (sourceDir !== undefined && kind !== "docker") {
+			throw new Error("agent workspace isolation requires a running Docker worker");
+		}
+		const key = JSON.stringify([kind, workdir, isolationKey ?? null, sourceDir ?? null]);
 		let worker = this.workers.get(key);
 		if (worker === undefined) {
 			worker = Promise.resolve(
@@ -166,6 +199,7 @@ export class ToolWorkerManager {
 					? new DockerWorker({
 							image: this.image,
 							workdir,
+							...(sourceDir !== undefined ? { sourceDir } : {}),
 							...(this.options.runner !== undefined ? { runner: this.options.runner } : {}),
 							...(this.options.fetchFn !== undefined ? { fetchFn: this.options.fetchFn } : {}),
 						})

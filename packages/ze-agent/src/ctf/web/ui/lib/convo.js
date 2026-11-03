@@ -215,7 +215,11 @@ export class ConvoStream {
 			if (refs) refs.finish(event.isError, event.output ?? "");
 			this.onGrowth();
 		} else if (event.type === "done") {
-			if (event.stopReason === "aborted") this.asst.append(h("span", { class: "chat-stopped" }, "已停止"));
+			if (event.stopReason === "aborted") this.asst.append(h("span", { class: "chat-stopped" }, "本轮已中断"));
+			if (event.stopReason === "error") {
+				this.asst.append(h("div", { class: "chat-err" }, h("span", { class: "chat-err-dot" }), h("strong", {}, "模型请求失败"), h("span", { class: "chat-err-msg" }, event.errorMessage || "模型未提供错误详情")));
+				this.onGrowth();
+			}
 		} else if (event.type === "error") {
 			this.asst.append(
 				h(

@@ -36,12 +36,12 @@ const DOCTRINE: Record<ChallengeCategory, readonly string[]> = {
 };
 
 const SKILLS: Record<ChallengeCategory, readonly string[]> = {
-	web: ["web-enumeration", "web-exploitation"],
-	pwn: ["binary-exploitation"],
-	re: ["reverse-engineering"],
-	crypto: ["cryptanalysis"],
-	misc: ["forensics"],
-	pentest: ["network-enumeration", "web-enumeration", "privilege-escalation", "lateral-movement"],
+	web: ["ctf-web"],
+	pwn: ["ctf-pwn"],
+	re: ["ctf-reverse"],
+	crypto: ["ctf-crypto"],
+	misc: ["ctf-misc"],
+	pentest: ["web-pentest"],
 };
 
 export function categoryProtocol(scope: ConfirmedScope): CategoryProtocol {

@@ -24,6 +24,8 @@ export async function mount(el, ctx) {
 	const { runID } = ctx;
 	let selection = "main"; // 默认主代理；名录点击切换
 	let disposed = false;
+	let connection = "connecting";
+	let lastHeartbeat = 0;
 
 	// ---- 布局：左名录 + 右对话列（复用 chat-* 滚动/消息样式）------------------
 
@@ -78,7 +80,13 @@ export async function mount(el, ctx) {
 		const tree = entry?.ref.tree;
 		clear(streamTitle);
 		clear(inspector);
-		streamTitle.append(h("span", { class: "eyebrow" }, "LIVE STREAM"), h("strong", {}, liveAgentLabel(selection)), h("span", { class: "muted small" }, entry?.open === true ? "● 正在输出" : "○ 暂无实时输出"));
+		const transport = connection === "reconnecting" || (lastHeartbeat > 0 && Date.now() - lastHeartbeat > 40_000)
+			? "实况连接中断，正在重连"
+			: connection === "connecting" ? "连接实况中" : "实况连接正常";
+		const silence = entry?.open && entry.lastTs && Date.now() - entry.lastTs > 30_000
+			? ` · 模型 ${Math.floor((Date.now() - entry.lastTs) / 1000)} 秒无新内容`
+			: "";
+		streamTitle.append(h("span", { class: "eyebrow" }, "LIVE STREAM"), h("strong", {}, liveAgentLabel(selection)), h("span", { class: "muted small" }, `${transport}${silence}`));
 		inspector.append(
 			h("div", { class: "live-inspector-heading" }, h("span", { class: "eyebrow" }, "AGENT INSPECTOR"), h("h3", {}, "代理详情")),
 			h("div", { class: "live-inspector-id mono" }, selection),
@@ -291,7 +299,12 @@ export async function mount(el, ctx) {
 	renderRoster();
 	await select("main");
 	if (disposed) return;
-	const closeStream = openLiveStream(runID, tailSeq, acceptLive);
+	const closeStream = openLiveStream(runID, tailSeq, acceptLive, (state) => {
+		connection = state;
+		if (state === "connected") lastHeartbeat = Date.now();
+		if (!disposed) renderInspector();
+	});
+	const statusTimer = setInterval(() => { if (!disposed) renderInspector(); }, 5000);
 
 	// ---- forest 轮询（树标题）-------------------------------------------------------
 
@@ -313,6 +326,7 @@ export async function mount(el, ctx) {
 	return () => {
 		disposed = true;
 		closeStream();
+		clearInterval(statusTimer);
 		clearInterval(forestTimer);
 		scroller.dispose();
 		feed.dispose();

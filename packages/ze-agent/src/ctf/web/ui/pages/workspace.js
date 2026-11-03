@@ -27,6 +27,7 @@ const REFRESH_TYPES = new Set([
 	"kill",
 	"patrol",
 	"run",
+	"error",
 ]);
 
 const END_LABELS = {
@@ -128,13 +129,14 @@ export async function mountWorkspace(el, { runID, tab, tabs, mountTab }) {
 			h(
 				"div",
 				{ class: "hero-line" },
-				statusPill(lifecycle, { label: lifecycle === "active" ? "运行中" : END_LABELS[lifecycle] ?? "已结束" }),
+				statusPill(lifecycle, { label: lifecycle === "active" ? forest?.campaign?.phase === "terminal" ? "验证与报告中" : "运行中" : END_LABELS[lifecycle] ?? "已结束" }),
 				result?.finishedAt ? h("span", { class: "muted small" }, `结束于 ${formatDateTime(result.finishedAt)}`) : null,
 				ctx.consoleView?.pendingQuestion ? pill("等待你的回答", "amber") : null,
 				slotProgress,
 				h("span", { class: "hero-actions" }, abortBtn),
 			),
 			flag ? h("div", { class: "flag-line mono" }, h("span", { class: "flag-glyph" }, "⚑"), flag) : null,
+			result?.errorMessage ? h("div", { class: "chat-err" }, h("strong", {}, "运行失败原因"), h("span", { class: "chat-err-msg" }, result.errorMessage)) : null,
 			forest?.snapshot?.latestHighlight ? h("div", { class: "muted small hero-highlight" }, forest.snapshot.latestHighlight) : null,
 		);
 

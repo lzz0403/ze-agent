@@ -20,13 +20,13 @@ Leave Target empty for a local/offline challenge; network access is then denied.
 
 ## Web control plane
 
-The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Platform mode exposes the TSec Benchmark API connection, an optional platform-model gateway, and central coordinator controls under **平台调度**.
+The resident supervisor has explicit `normal` and `platform` operating modes. Normal mode keeps ordinary model and Skill settings focused on single challenges and pentest tasks. Platform mode offers TSec Benchmark and Slab Match under **平台调度**; choose the platform in Settings and restart the supervisor after saving.
 
 In platform mode, one deterministic coordinator owns the `BENCHMARK_TOKEN`, polls challenge discovery, progress, statement changes, and container state, starts environments, and submits candidates. A challenge begins with one focused GoT solver: it ranks several plausible directions, attacks the strongest one first, and may create children only for bounded downstream work. If that run ends unresolved, the coordinator automatically launches the original full multi-agent forest. Challenge agents never receive the benchmark token or call platform APIs. A score-bearing Hint is fetched only after explicit operator confirmation.
 
 Each exercise has independent lifecycle controls. **Pause** lets in-flight work settle, freezes new scheduling, and resumes the same run. **Terminate** aborts that run permanently and closes its container; only an explicit restart creates a new run. `platform.maxConcurrentExercises` (1–3, default 3) follows the benchmark's active-container limit.
 
-The dedicated platform gateway is optional. When `platformModel` is absent, platform runs inherit the ordinary default model configuration; when it is present, every platform solver launch uses that gateway and model. Coordinator state stores challenge/run IDs, solver-stage history, candidate hashes, and monitoring events, not platform/model secrets or plaintext flags. The removed adapter/Platform-Skill configuration is intentionally unsupported; this version targets the TSec Benchmark `/openapi/v1/challenges` API.
+The dedicated model gateway is optional. TSec uses `platformModel` when set. Slab Match uses `platform.useGateway` and `platform.gatewayUrl`; the switch defaults to off, so solver runs use the ordinary model API. Enabling it replaces only the model URL and preserves the configured model, URL mode, and model API key. The Slab Match AccessKey is sent only to `/slab-match/api/v1/agent` requests. Coordinator state stores challenge/run IDs, solver-stage history, candidate hashes, and monitoring events, not platform/model secrets or plaintext flags.
 
 The embedded control plane is opt-in (`--web`, or implicitly via
 `--web-intake` / `--web-host`) and binds to `127.0.0.1:4317` by default:
@@ -106,6 +106,24 @@ issued with the benchmark task):
 This form inherits the default model above. Add `platformModel` only when the
 coordinator's solver runs must use a separate gateway.
 
+Minimal Slab Match configuration (the gateway is off by default):
+
+```json
+{
+  "mode": "platform",
+  "platform": {
+    "provider": "slab-match",
+    "baseUrl": "https://match.example",
+    "accessKey": "<AGENT_ACCESS_KEY>",
+    "useGateway": false
+  }
+}
+```
+
+To use its model gateway, set `useGateway` to `true` and copy the full console
+URL into `platform.gatewayUrl`. Configure the model and its API key in the
+normal model settings; do not use the platform AccessKey as the model key.
+
 OpenCode Go has a dedicated adapter. Select **OpenCode Go** in Settings (or set
 `"api": "opencode-go"`), provide an OpenCode API key, and use a model from the
 bundled OpenCode Go catalog, for example:
@@ -118,11 +136,14 @@ bundled OpenCode Go catalog, for example:
 }
 ```
 
-Do not set `baseUrl` for the normal OpenCode Go service: the adapter chooses
+Leave `baseUrl` empty for the normal OpenCode Go service: the adapter chooses
 the model's messages, chat/completions, or responses endpoint automatically.
-It also sends ze-agent's own User-Agent and a stable `x-opencode-session` for
-each agent conversation. The same adapter is available inside the optional
-`platformModel` object.
+For an explicit Console endpoint, set `baseUrl` to the full request URL and
+`baseUrlMode` to `"exact"` (for example,
+`https://opencode.ai/inference/go/openai/v1/chat/completions` for
+`deepseek-v4.1-flash`). The adapter also sends ze-agent's own User-Agent and a
+stable `x-opencode-session` for each agent conversation. The same adapter is
+available inside the optional `platformModel` object.
 
 CLI `--budget key=value` overrides the file. Model/API precedence is CLI
 `--model` > config > `ZE_*` env > built-in defaults: `model` is the default

@@ -58,6 +58,14 @@ export interface ZeAgentConfig {
 	readonly platform?: PlatformSettings;
 	readonly platformModel?: PlatformModelSettings;
 	readonly toolWorker?: ToolWorkerSettings;
+	readonly webSearch?: WebSearchSettings;
+}
+
+/** Search/Fetch uses its own DeepSeek credential, independent of model routing. */
+export interface WebSearchSettings {
+	readonly enabled: boolean;
+	readonly token?: string;
+	readonly baseUrl?: string;
 }
 
 /** Tool-worker settings (docker-worker-plan §3.2): bash execution surface. */
@@ -69,8 +77,13 @@ export interface ToolWorkerSettings {
 }
 
 export interface PlatformSettings {
+	readonly provider?: "tsec" | "slab-match";
+	readonly flagSubmissionFormat?: "content" | "wrapped" | "both";
 	readonly baseUrl: string;
-	readonly benchmarkToken: string;
+	readonly benchmarkToken?: string;
+	readonly accessKey?: string;
+	readonly useGateway?: boolean;
+	readonly gatewayUrl?: string;
 	readonly pollIntervalSec?: number;
 	readonly autoStartEnvironments?: boolean;
 	readonly maxConcurrentExercises?: number;
@@ -143,6 +156,7 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 		platform?: PlatformSettings;
 		platformModel?: PlatformModelSettings;
 		toolWorker?: ToolWorkerSettings;
+		webSearch?: WebSearchSettings;
 	} = {};
 
 	if (doc.mode !== undefined && doc.mode !== "normal" && doc.mode !== "platform")
@@ -259,25 +273,74 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			if (parsed.mode !== undefined || parsed.image !== undefined) config.toolWorker = parsed;
 		}
 	}
+	if (doc.webSearch !== undefined) {
+		if (typeof doc.webSearch !== "object" || doc.webSearch === null || Array.isArray(doc.webSearch)) {
+			problems.push(`${origin}: "webSearch" must be an object`);
+		} else {
+			const search = doc.webSearch as Record<string, unknown>;
+			if (typeof search.enabled !== "boolean") problems.push(`${origin}: "webSearch.enabled" must be boolean`);
+			if (search.token !== undefined && (typeof search.token !== "string" || search.token.trim() === ""))
+				problems.push(`${origin}: "webSearch.token" must be a non-empty string`);
+			if (search.enabled === true && (typeof search.token !== "string" || search.token.trim() === ""))
+				problems.push(`${origin}: "webSearch.token" is required when search is enabled`);
+			if (
+				search.baseUrl !== undefined &&
+				(typeof search.baseUrl !== "string" || !/^https?:\/\/\S+$/.test(search.baseUrl))
+			)
+				problems.push(`${origin}: "webSearch.baseUrl" must be an http(s) URL`);
+			if (
+				typeof search.enabled === "boolean" &&
+				(search.token === undefined || (typeof search.token === "string" && search.token.trim() !== "")) &&
+				(search.baseUrl === undefined ||
+					(typeof search.baseUrl === "string" && /^https?:\/\/\S+$/.test(search.baseUrl)))
+			) {
+				config.webSearch = {
+					enabled: search.enabled,
+					...(typeof search.token === "string" ? { token: search.token.trim() } : {}),
+					...(typeof search.baseUrl === "string" ? { baseUrl: search.baseUrl.replace(/\/+$/, "") } : {}),
+				};
+			}
+		}
+	}
 	if (doc.platform !== undefined) {
 		if (typeof doc.platform !== "object" || doc.platform === null || Array.isArray(doc.platform)) {
 			problems.push(`${origin}: "platform" must be an object`);
 		} else {
 			const platform = doc.platform as Record<string, unknown>;
+			const provider = platform.provider === undefined ? "tsec" : platform.provider;
+			const flagSubmissionFormat = platform.flagSubmissionFormat;
 			const baseUrl = platform.baseUrl;
 			const benchmarkToken = platform.benchmarkToken;
+			const accessKey = platform.accessKey;
+			const useGateway = platform.useGateway;
+			const gatewayUrl = platform.gatewayUrl;
 			const pollIntervalSec = platform.pollIntervalSec;
 			const autoStartEnvironments = platform.autoStartEnvironments;
 			const maxConcurrentExercises = platform.maxConcurrentExercises;
 			if (typeof baseUrl !== "string" || !/^https?:\/\/\S+$/.test(baseUrl))
 				problems.push(`${origin}: "platform.baseUrl" must be an http(s) URL`);
-			if (typeof benchmarkToken !== "string" || benchmarkToken.trim() === "")
+			if (provider !== "tsec" && provider !== "slab-match")
+				problems.push(`${origin}: "platform.provider" must be "tsec" or "slab-match"`);
+			if (
+				flagSubmissionFormat !== undefined &&
+				flagSubmissionFormat !== "content" &&
+				flagSubmissionFormat !== "wrapped" &&
+				flagSubmissionFormat !== "both"
+			)
+				problems.push(`${origin}: "platform.flagSubmissionFormat" must be "content", "wrapped", or "both"`);
+			if (provider === "tsec" && (typeof benchmarkToken !== "string" || benchmarkToken.trim() === ""))
 				problems.push(`${origin}: "platform.benchmarkToken" must be a non-empty string`);
+			if (provider === "slab-match" && (typeof accessKey !== "string" || accessKey.trim() === ""))
+				problems.push(`${origin}: "platform.accessKey" must be a non-empty string`);
+			if (useGateway !== undefined && typeof useGateway !== "boolean")
+				problems.push(`${origin}: "platform.useGateway" must be boolean`);
+			if (useGateway === true && (typeof gatewayUrl !== "string" || !/^https?:\/\/\S+$/.test(gatewayUrl)))
+				problems.push(`${origin}: "platform.gatewayUrl" must be an http(s) URL when useGateway is true`);
 			if (
 				platform.adapter !== undefined ||
 				platform.skill !== undefined ||
 				platform.serverHost !== undefined ||
-				platform.accessKey !== undefined ||
+				(provider === "tsec" && platform.accessKey !== undefined) ||
 				platform.manualReviewRemainingAttempts !== undefined
 			)
 				problems.push(
@@ -301,8 +364,16 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			if (
 				typeof baseUrl === "string" &&
 				/^https?:\/\/\S+$/.test(baseUrl) &&
-				typeof benchmarkToken === "string" &&
-				benchmarkToken.trim() !== "" &&
+				(provider === "tsec" || provider === "slab-match") &&
+				(flagSubmissionFormat === undefined ||
+					flagSubmissionFormat === "content" ||
+					flagSubmissionFormat === "wrapped" ||
+					flagSubmissionFormat === "both") &&
+				(provider === "tsec"
+					? typeof benchmarkToken === "string" && benchmarkToken.trim() !== ""
+					: typeof accessKey === "string" && accessKey.trim() !== "") &&
+				(useGateway === undefined || typeof useGateway === "boolean") &&
+				(useGateway !== true || (typeof gatewayUrl === "string" && /^https?:\/\/\S+$/.test(gatewayUrl))) &&
 				(pollIntervalSec === undefined ||
 					(typeof pollIntervalSec === "number" && Number.isInteger(pollIntervalSec) && pollIntervalSec >= 5)) &&
 				(autoStartEnvironments === undefined || typeof autoStartEnvironments === "boolean") &&
@@ -314,7 +385,16 @@ export function parseZeAgentConfig(text: string, origin: string): ZeAgentConfig 
 			) {
 				config.platform = {
 					baseUrl,
-					benchmarkToken,
+					provider,
+					...(flagSubmissionFormat === "content" ||
+					flagSubmissionFormat === "wrapped" ||
+					flagSubmissionFormat === "both"
+						? { flagSubmissionFormat }
+						: {}),
+					...(provider === "tsec" && typeof benchmarkToken === "string" ? { benchmarkToken } : {}),
+					...(provider === "slab-match" && typeof accessKey === "string" ? { accessKey } : {}),
+					...(typeof useGateway === "boolean" ? { useGateway } : {}),
+					...(typeof gatewayUrl === "string" ? { gatewayUrl } : {}),
 					...(typeof pollIntervalSec === "number" ? { pollIntervalSec } : {}),
 					...(typeof autoStartEnvironments === "boolean" ? { autoStartEnvironments } : {}),
 					...(typeof maxConcurrentExercises === "number" ? { maxConcurrentExercises } : {}),
@@ -470,6 +550,7 @@ export interface ResolvedConfig {
 	readonly maxConcurrentRuns?: number;
 	readonly platform?: PlatformSettings;
 	readonly platformModel?: PlatformModelSettings;
+	readonly webSearch?: WebSearchSettings;
 	/** The full parsed config file (undefined when no file was found/given). */
 	readonly file?: ZeAgentConfig;
 	/** Where `file` came from. */
@@ -576,6 +657,7 @@ export async function resolveBudgets(options: ResolveBudgetsOptions = {}): Promi
 		...(file?.maxConcurrentRuns !== undefined ? { maxConcurrentRuns: file.maxConcurrentRuns } : {}),
 		...(file?.platform !== undefined ? { platform: file.platform } : {}),
 		...(file?.platformModel !== undefined ? { platformModel: file.platformModel } : {}),
+		...(file?.webSearch !== undefined ? { webSearch: file.webSearch } : {}),
 		...(file !== undefined ? { file } : {}),
 		...(file !== undefined && filePath !== undefined ? { filePath } : {}),
 	};

@@ -26,6 +26,7 @@ Long-form exploit notes that were moved out of `SKILL.md` so the main skill can 
 - [Apache CVE-2012-0053 HttpOnly Cookie Leak](#apache-cve-2012-0053-httponly-cookie-leak)
 - [Apache mod_status Information Disclosure](#apache-mod_status-information-disclosure)
 - [Open Redirect Chains](#open-redirect-chains)
+- [Modern Web CTF Patterns (2025/2026)](#modern-web-ctf-patterns-20252026)
 - [Subdomain Takeover](#subdomain-takeover)
 - [File Upload to RCE](#file-upload-to-rce)
 - [Multi-Stage Chain Patterns](#multi-stage-chain-patterns)
@@ -69,7 +70,6 @@ Long-form exploit notes that were moved out of `SKILL.md` so the main skill can 
 - [XML Injection via X-Forwarded-For Header (Pwn2Win 2016)](#xml-injection-via-x-forwarded-for-header-pwn2win-2016)
 - [Base64 Decode Leniency and Parameter Override for Signature Bypass (BCTF 2016)](#base64-decode-leniency-and-parameter-override-for-signature-bypass-bctf-2016)
 - [Common Flag Locations](#common-flag-locations)
-- [GZCTF Dynamic Flag: Trust $GZCTF_FLAG over /flag](#gzctf-dynamic-flag-trust-gzctf_flag-over-flag-distilled-dis4-shiro-rememberme-2026-08-08)
 
 ## Reconnaissance
 
@@ -82,8 +82,6 @@ Long-form exploit notes that were moved out of `SKILL.md` so the main skill can 
 - Compare what the UI sends vs. what the API accepts (read JS bundle for all fields)
 - Check assets returning 404 status — `favicon.ico`, `robots.txt` may contain data despite error codes: `strings favicon.ico | grep -i flag`
 - Tor hidden services: `feroxbuster -u 'http://target.onion/' -w wordlist.txt --proxy socks5h://127.0.0.1:9050 -t 10 -x .txt,.html,.bak`
-- Catch-all / SPA routing: if every unknown path (`/robots.txt`, random strings) returns the homepage with `200`, status codes are useless for enumeration — hash the known-404 body and filter by response size/words instead (`ffuf -fs <bytes>` / `-fw <n>`), or diff bodies manually with curl. (distilled: dis MediaDrive, 2026-08-08)
-- Target hangs only when following redirects? Check `http_proxy`/`https_proxy` env vars first — a local proxy stalling a plain-HTTP CTF box mimics a dead target; retry with `curl --noproxy '*' --http1.0` before concluding anything.
 
 ## SQL Injection Quick Reference
 
@@ -112,7 +110,7 @@ See [server-side-exec.md](server-side-exec.md) for PHP preg_replace /e RCE and P
 ```
 
 Filter bypass: hex `\x3cscript\x3e`, entities `&#60;script&#62;`, case mixing `<ScRiPt>`, event handlers.
-- **XSS dot-filter bypass:** Decimal IP (`1558071511` = `92.123.45.67`) eliminates dots from URLs. JavaScript bracket notation (`document["cookie"]`) replaces dot property access. See [client-side-advanced.md](client-side-advanced.md#xss-dot-filter-bypass-via-decimal-ip-and-bracket-notation-33c3-ctf-2016).
+- **XSS dot-filter bypass:** Decimal IP (`1551576387` = `92.123.45.67`) eliminates dots from URLs. JavaScript bracket notation (`document["cookie"]`) replaces dot property access. See [client-side-advanced.md](client-side-advanced.md#xss-dot-filter-bypass-via-decimal-ip-and-bracket-notation-33c3-ctf-2016).
 - **Cross-origin cookie XSS:** Set cookie with `domain=.parent.tld` from one subdomain to inject XSS payload rendered on a sibling subdomain. See [client-side-advanced.md](client-side-advanced.md#cross-origin-xss-via-shared-parent-domain-cookie-injection-0ctf-2017).
 - **AngularJS 1.x sandbox escape:** Override `String.prototype.charAt` with `trim` to bypass AngularJS expression sandbox, then `$eval` arbitrary JS. See [client-side.md](client-side.md#angularjs-1x-sandbox-escape-via-charattrim-override-google-ctf-2017).
 
@@ -208,17 +206,6 @@ When cat/head blocked: `sed -n p flag.txt`, `awk '{print}'`, `tac flag.txt`
 
 **Git CLI newline injection:** `%0a` in URL path breaks out of backtick/system() shell calls that only filter `;|&<>`. See [server-side.md](server-side-2.md#git-cli-newline-injection-via-url-path-bsidessf-2026).
 
-**Blind command output via public static dir (distilled: dis5 ekko-exec, 2026-08-08):** `os.system`/`system()` stdout does NOT appear in the HTTP response. With no echo and no egress, write output into a directory the app already serves and GET it back — more reliable than reverse shells or DNS exfil when the target has no outbound network:
-
-```bash
-mkdir -p static; cat /flag > static/result.txt   # then: GET /static/result.txt
-```
-
-Works for Flask `static/`, upload dirs, PHP webroots. Pitfalls:
-
-- Local shell expands `$var` inside double quotes *before* the payload reaches the target — remote loops then run with empty values. Send payloads single-quoted, via heredoc, or base64-encoded.
-- `grep` over several paths exits 2 if ANY path is missing, killing `&&` chains even when another path matched. Verify against one confirmed path only: `grep -Fqx 'EXPECTED' /flag && echo VERIFIED > static/v.txt`, then GET the marker.
-
 ## XXE Quick Reference
 
 ```xml
@@ -261,7 +248,7 @@ See [server-side-exec.md](server-side-exec.md) for full payloads and bypass tech
 
 ## Java Deserialization
 
-Serialized Java objects (`rO0AB` / `aced0005`) + ysoserial gadget chains → RCE via `ObjectInputStream.readObject()`. Try `CommonsCollections1-7`, `URLDNS` for blind detection. See [server-side-deser.md](server-side-deser.md#java-deserialization-ysoserial). Shiro rememberMe cookies are the same attack behind an AES wrapper — default key (`kPH+bIxk5D2deZiIxcaaaA==`) → identity forgery + ysoserial RCE. See [server-side-deser.md](server-side-deser.md#apache-shiro-rememberme-default-key-deserialization-shiro-550--cve-2016-4437-distilled-dis4-shiro-rememberme-2026-08-08).
+Serialized Java objects (`rO0AB` / `aced0005`) + ysoserial gadget chains → RCE via `ObjectInputStream.readObject()`. Try `CommonsCollections1-7`, `URLDNS` for blind detection. See [server-side-deser.md](server-side-deser.md#java-deserialization-ysoserial).
 
 ## Python Pickle Deserialization
 
@@ -295,6 +282,164 @@ See [node-and-prototype.md](node-and-prototype.md) for detailed exploitation.
 - Express.js `%2F` middleware bypass, IDOR on WIP endpoints, git history credential leakage
 - CI/CD variable theft, identity provider API takeover (bypass MFA: `not_configured_action: skip`)
 - SAML SSO automation, Guacamole parameter extraction, login page poisoning, TeamCity REST API RCE
+
+## Modern Web CTF Patterns (2025/2026)
+
+These are the modern web patterns that keep appearing in recent CTFs and are easy to miss if you only rely on older notes.
+
+### OAuth/OIDC email canonicalization and subaddressing
+
+Common mistake: the app accepts `alice+debug@example.com` as a different login identity, but the downstream identity provider or database treats it as the same account after normalization.
+
+**What to look for:**
+- `email` compared with `lower()`, `trim()`, or `replace("+", "")`
+- flows that ignore `preferred_username`, `sub`, or `oid`
+- provider-specific canonicalization such as Gmail-style plus aliases
+
+**Quick test:**
+```bash
+alice@example.com
+alice+ctf@example.com
+ALICE+ctf@example.com
+alice%2Bctf@example.com
+```
+
+**Exploit pattern:** create a second alias, trigger password reset or login, then verify whether the app authenticates by the raw email string instead of the immutable subject claim.
+
+**Check:** compare `email`, `sub`, `oid`, `preferred_username`, and `azp`/`aud` claims; verify whether the server logs both raw and canonicalized values.
+
+### WebAuthn challenge fixation and replay
+
+Modern apps often validate the presence of a `challenge` but never bind it to the current session, origin, or registration request.
+
+**Pattern:** server stores a challenge in session, then accepts a previously observed challenge from another flow if the cryptographic signature is valid. The frontend may also allow cookie/session swap after `navigator.credentials.get()`.
+
+**Checks:**
+- `rpId` and `origin` must match the current page
+- challenge should be nonce-bound and single-use
+- `userHandle` or `allowCredentials` should not be accepted across sessions
+
+### Browser origin confusion via `window.open`, `postMessage`, and `opener`
+
+Recent CTFs often exploit apps that trust a child window without enforcing strict origin checks.
+
+```javascript
+const w = window.open('/oauth', '_blank');
+window.addEventListener('message', e => {
+  if (e.data.token) localStorage.setItem('token', e.data.token);
+});
+```
+
+**Pattern:** if the app accepts `e.data` without verifying `event.origin` and `event.source`, a malicious popup can forge a token and set it in local/session storage. Use `noopener`, `noreferrer`, and `opener = null` where appropriate.
+
+**Checklist:** verify `event.origin === expectedOrigin`, bind cryptographic nonce/challenge to the specific flow, and prefer PKCE over raw token fragments in URL hashes.
+
+### LLM / AI tool-call prompt injection
+
+The dangerous case is not only the model being tricked into printing secret text, but rather being allowed to call privileged tools in the wrong context.
+
+**Red flags:**
+- tool choice is `auto` without a policy gate
+- tool descriptions expose secrets or internal metadata
+- untrusted docs are inserted into the model context without sanitization
+
+**Mitigation:** verify tool calls in a policy layer, require allowlisted arguments, and force explicit user confirmation for sensitive actions.
+
+### SSRF parser confusion with hostname normalization
+
+Classic SSRF stays effective, but many modern tooling stacks disagree on the authority or host normalization.
+
+```text
+http://localhost@127.0.0.1
+http://127.0.0.1.nip.io
+http://127.0.0.1.xip.io
+http://0
+http://0x7f.0.0.1
+http://[::1]
+http://localhost.localdomain
+```
+
+**Why it matters:** `urllib.parse`, `curl`, Node's `URL`, and backend frameworks may disagree on whether the host is `localhost`, `127.0.0.1`, or a loopback alias. WAFs often block the obvious IP but allow a hostname that resolves to the local service.
+
+### GraphQL aliasing and nested-query confusion
+
+GraphQL is not magic: the bug usually comes from alias collisions, nested query merging, or missing auth binding after a mutated operation is built.
+
+**Red flags:**
+- `alias` names collide with existing fields
+- batched queries share one auth context but not one policy scope
+- custom directives or dynamic fields are mixed into the same payload
+
+**Quick proof:** use `alias` and nested fields to duplicate the same object under different names and see whether a single request gives the app more data than expected.
+
+### OAuth/OIDC `redirect_uri` and `state` reuse
+
+A lot of recent SSO challenges are really callback confusion bugs.
+
+**Typical failure:** `state` or `nonce` is present but not bound to a specific `client_id`, browser session, or `redirect_uri`; the backend accepts the callback across different tenants or subdomains.
+
+**Checklist:** validate exact matching for `client_id`, `redirect_uri`, `state`, and `nonce`; reject reused state values; enforce exact host/path checks rather than suffix/prefix checks.
+
+### WebSocket and SSE auth confusion
+
+Apps sometimes validate auth during handshake but never re-check the session on each message.
+
+**Pattern:** after role change or logout, the WS/SSE stream still accepts old tokens or unverified event payloads. Use `curl -N` and raw socket clients to verify whether the server revalidates session state across the stream.
+
+### Cookie boundary issues: SameSite, partitioning, and cross-subdomain leakage
+
+A lot of web challenges hide a basic trust-boundary bug behind cookie policy details.
+
+**Checks:**
+- `Set-Cookie` missing `SameSite` or using too-broad `Domain=`
+- sibling subdomains sharing auth cookies unexpectedly
+- user-controlled pages on the parent domain reading cookies meant for another app
+
+### Cache poisoning via ETag, Range, and `Vary`
+
+The cache layer is often a hidden trust boundary.
+
+**Patterns:** responses vary by headers but the server does not include them in `Vary`; a stale cached response is served after a crafted `If-None-Match` or partial `Range` request; CDN strips or rewrites `Host` or `X-Forwarded-Host` inconsistently.
+
+### Blob / File / data: URL exfiltration and renderer confusion
+
+The browser can pull active content from `blob:`, `data:`, and `file:` URLs, and many apps wrongly trust those contexts.
+
+**Checklist:** inspect `blob:` and `data:` flows in iframes, workers, and nested windows; look for `URL.createObjectURL` flows or same-origin handlers that do not enforce strict `origin`/`source` checks; verify whether a user-controlled MIME type flips text into active script.
+
+### SSRF + internal service pivot via localhost and metadata endpoints
+
+Modern CTF tasks frequently combine SSRF with local service discovery.
+
+```text
+http://169.254.169.254/
+http://metadata.google.internal/
+http://localhost:3000/
+http://host.docker.internal/
+http://127.0.0.1:2375/
+http://127.0.0.1:9200/
+http://127.0.0.1:6379/
+```
+
+**Why it matters:** many challenge apps expose internal admin services or debugging ports on loopback; metadata endpoints often leak instance metadata or another stage of the exploit.
+
+### Next.js / React edge rendering and RSC trust boundary mistakes
+
+Framework bugs are often just a new wrapper around the old problem: passing user-controlled state into a trusted server-render path.
+
+**Signs:** server components or flight data are serialized into the client; request headers or cookies are used as props without sanitization; route params are reflected into trusted HTML or component trees.
+
+**Quick tests:** inspect `RSC`/`Flight` headers, request cookies in server-rendered routes, and whether the app trusts a custom response generated on the server without verifying origin or auth policy.
+
+### Open redirect, login poisoning, and callback confusion with multi-tenant SSO
+
+Not every auth bug is JWT forgery. Many are just callback path confusion.
+
+**Pattern:** login page accepts an attacker-controlled redirect target, then uses the redirected user context to resolve the authenticated account; or the app compares only a suffix/prefix of the redirect URL instead of the full canonical value.
+
+**Checklist:** compare callback parameters, not just redirect URLs; check whether the backend binds callback state to a specific tenant or user before trust; test wildcard subdomains and multi-tenant hostnames.
+
+---
 
 ## Apache CVE-2012-0053 HttpOnly Cookie Leak
 
@@ -494,17 +639,4 @@ Server builds XML from headers without escaping. Inject `</ip><admin>true</admin
 ## Common Flag Locations
 
 Files: `/flag.txt`, `/flag`, `/app/flag.txt`, `/home/*/flag*`. Env: `/proc/self/environ`. DB: `flag`, `flags`, `secret` tables. Headers: `x-flag`, `x-archive-tag`, `x-proof`. DOM: `display:none` elements, `data-*` attributes.
-
-**Variant (distilled: dis2 easy_time, 2026-08-08) — decoy env flags on dynamic-flag platforms:**
-- On platforms that inject the flag via environment (GZCTF & similar), an entrypoint script may persist the real value to a file and then *overwrite* the env var with a decoy (e.g. `GZCTF_FLAG=no_FLAG`). `phpinfo()`/`env` showing a placeholder-shaped value is a **signal to keep digging, not an answer**.
-- Next move: read entrypoint/startup scripts (`/docker-entrypoint.sh`, `/app/*entrypoint*`, supervisord configs, `.bashrc` of service users) to find where the real value was written (commonly under `/tmp` or `/flag*`), then read that path.
-- **Verification discipline:** never save the first candidate you see. Read it twice via independent requests; on the second read also have the *target* hash the file (`sha256sum PATH; cat PATH`) and compare against a locally computed hash of the candidate bytes (mind the trailing newline). Attachment docker-compose can also differ from the real k8s deployment — confirm mounts/writability on the live target via `/proc/mounts` before relying on them.
-
-## GZCTF Dynamic Flag: Trust $GZCTF_FLAG over /flag (distilled: dis4 shiro-rememberme, 2026-08-08)
-
-On GZCTF-hosted challenges the real per-team flag is injected via the `GZCTF_FLAG` environment variable; the on-disk `/flag` can be a truncated decoy (observed: a root-owned 21-byte prefix of the real value). After getting RCE:
-
-- Collect both: `cat /flag* 2>/dev/null` and `printenv | grep -i flag`
-- If they differ, compare bytes, not eyeballs: `stat -c '%s %U' /flag`, `od -An -tx1 /flag`, `printenv GZCTF_FLAG | od -An -tx1` — this distinguishes truncated file vs symlink vs control chars vs terminal display issues
-- Submit the platform-injected env value (check it is well-formed, closed `flag{...}`), and re-verify against the live target rather than a local reproduction
-- Same discipline for other dynamic-flag platforms: the env/injected value beats any file baked into the image
+See pat-reference.md for bulk payload wordlists per category.

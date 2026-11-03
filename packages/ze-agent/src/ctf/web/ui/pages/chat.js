@@ -113,7 +113,7 @@ export async function mount(el, params) {
 	const HERO_SUB = {
 		chat: "和 ze-agent 自由对话 — 支持 bash / read / write / edit 工具，直接操作当前工作目录",
 		solve: "描述题目后发送即启动一次解题运行；方向用左侧 chip 选择，target 可在方向弹层底部填",
-		platform: "中心协调器监控题目、公告与 hint；先单 Agent GoT，未解出自动升级为完整多 Agent 森林",
+		platform: "中心协调器监控题目、公告与 hint；主 agent 先独立侦察解题，明确卡住后自动进入 HERO-GoT",
 	};
 	const CATEGORIES = ["web", "pwn", "re", "crypto", "misc", "pentest"];
 	const storedMode = localStorage.getItem("ze-chat-mode");
@@ -232,7 +232,7 @@ export async function mount(el, params) {
 			h(
 				"div",
 				{ class: "mono small muted" },
-				`exercise ${exercise.exerciseId} · ${exercise.solverStage === "forest" ? "多 Agent 回退" : "单根 GoT"}${exercise.runID ? ` · run ${shortRunID(exercise.runID)}` : ""}`,
+				`exercise ${exercise.exerciseId} · ${exercise.solverStage === "solo-hero" ? "主 agent → HERO" : exercise.solverStage === "hero" ? "HERO-GoT" : exercise.solverStage === "forest" ? "多 Agent 回退" : "单根 GoT"}${exercise.runID ? ` · run ${shortRunID(exercise.runID)}` : ""}`,
 			),
 			exercise.lastError ? h("div", { class: "problem" }, exercise.lastError) : null,
 			h(
@@ -813,7 +813,7 @@ export async function mount(el, params) {
 				return;
 			}
 		}
-		const body = { category: solveCategory, description: text };
+		const body = { category: solveCategory, description: text, orchestrationMode: "solo-hero" };
 		if (solveTarget.trim()) body.target = solveTarget.trim();
 		// F25：flag 数量 —— Auto 传 0（开放槽位），非默认数量才带上
 		if (solveFlagAuto) body.flagCount = 0;

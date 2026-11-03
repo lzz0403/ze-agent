@@ -91,6 +91,15 @@ export function projectionFor(
 		})
 		.sort(byNewestFirst)
 		.slice(0, caps.globalRecords);
+	const globalFailures =
+		forest?.hero === undefined
+			? []
+			: Object.values(forest.trees)
+					.filter((candidate) => candidate.root !== tree.root)
+					.flatMap((candidate) => Object.values(candidate.records))
+					.filter((record) => record.kind === "exhaustion")
+					.sort(byNewestFirst)
+					.slice(0, 12);
 
 	return {
 		lineage,
@@ -101,11 +110,17 @@ export function projectionFor(
 		sharedFacts: [...(forest?.sharedFacts ?? [])].sort((a, b) => b.ts - a.ts).slice(0, caps.sharedFacts),
 		synthesisEvidence: synthesisEvidence(tree, agentID).slice(-caps.synthesisEvidence),
 		directions: [...(forest?.directions ?? [])]
-			.filter((direction) => direction.tree === undefined || direction.tree === tree.root)
+			.filter(
+				(direction) =>
+					direction.mainOnly !== true &&
+					(direction.tree === undefined || direction.tree === tree.root) &&
+					(direction.agent === undefined || direction.agent === agentID),
+			)
 			.sort((a, b) => b.at - a.at)
 			.slice(0, caps.directions),
 		toolEvidence: toolEvidence.slice(0, caps.toolEvidence),
 		globalRecords,
+		...(forest?.hero !== undefined ? { heroHypotheses: forest.hero.hypotheses, globalFailures } : {}),
 	};
 }
 

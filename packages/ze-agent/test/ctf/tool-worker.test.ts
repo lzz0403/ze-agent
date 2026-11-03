@@ -10,7 +10,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +22,7 @@ import { DockerWorker } from "../../src/ctf/tool-worker/docker-worker.ts";
 import { WorkerExecutionEnv } from "../../src/ctf/tool-worker/env.ts";
 import { LocalToolWorker } from "../../src/ctf/tool-worker/local-worker.ts";
 import { ToolWorkerManager } from "../../src/ctf/tool-worker/manager.ts";
+import { agentWorkspaceDir, sharedSourceDir, stageProofArtifacts } from "../../src/ctf/tool-worker/workspace.ts";
 
 const DAEMON_SCRIPT = fileURLToPath(new URL("../../scripts/tool-worker-daemon.mjs", import.meta.url));
 
@@ -233,6 +234,32 @@ describe("DockerWorker", () => {
 		expect(fakeDaemonRequests.at(-1)).toMatchObject({ command: "pwd", cwd: "/workspace/t1-a0" });
 	});
 
+	it("mounts only the agent directory writable and a filtered source snapshot read-only", async () => {
+		const privateDir = agentWorkspaceDir(worktree, join(worktree, ".ctf", "run-1"), "t1/a0");
+		const otherDir = agentWorkspaceDir(worktree, join(worktree, ".ctf", "run-1"), "t2/a0");
+		await mkdir(privateDir, { recursive: true });
+		await mkdir(otherDir, { recursive: true });
+		await writeFile(join(worktree, "source.txt"), "source");
+		await writeFile(join(otherDir, "secret.sh"), "private");
+		const sourceDir = await sharedSourceDir(join(worktree, ".ctf", "run-1"), worktree);
+		const docker = fakeDocker();
+		const worker = new DockerWorker({ image: "img", workdir: privateDir, sourceDir, runner: docker.runner });
+		await worker.exec("pwd", { cwd: privateDir });
+		const run = docker.calls.find((args) => args[0] === "run")!;
+		expect(run).toContain(`type=bind,src=${privateDir.replaceAll("\\", "/")},dst=/workspace`);
+		expect(run).toContain(`type=bind,src=${sourceDir.replaceAll("\\", "/")},dst=/source,readonly`);
+		expect(fakeDaemonRequests.at(-1)?.cwd).toBe("/workspace");
+		expect(await readFile(join(sourceDir, "source.txt"), "utf8")).toBe("source");
+		await expect(stat(join(sourceDir, "agent-runs"))).rejects.toMatchObject({ code: "ENOENT" });
+		const runDir = join(worktree, ".ctf", "run-1");
+		await mkdir(join(runDir, "exploit"), { recursive: true });
+		await writeFile(join(runDir, "exploit", "proof.sh"), "proof");
+		await writeFile(join(runDir, "forest.json"), "private-blackboard");
+		await stageProofArtifacts(runDir, sourceDir);
+		expect(await readFile(join(sourceDir, "__proof", "exploit", "proof.sh"), "utf8")).toBe("proof");
+		await expect(stat(join(sourceDir, "__proof", "forest.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it("maps non-zero exits, daemon errors and timeouts", async () => {
 		const worker = new DockerWorker({ image: "img", workdir: worktree, runner: fakeDocker().runner });
 		expect(expectOk(await worker.exec("fail")).exitCode).toBe(5);
@@ -340,6 +367,26 @@ describe("ToolWorkerManager", () => {
 		expect(status.effective).toBe("docker");
 	});
 
+	it("wakes Docker Desktop in explicit docker mode when the daemon is stopped", async () => {
+		let ready = false;
+		const calls: string[] = [];
+		const runner: DockerRunner = async (args) => {
+			calls.push(args[0]);
+			if (args[0] === "desktop") {
+				ready = true;
+				return { code: 0, stdout: "", stderr: "" };
+			}
+			if (args[0] === "info")
+				return ready ? { code: 0, stdout: "29\n", stderr: "" } : { code: 1, stdout: "", stderr: "daemon stopped" };
+			return { code: 0, stdout: "sha\n", stderr: "" };
+		};
+		const manager = new ToolWorkerManager({ mode: "docker", runner, env: {} });
+		cleanup.push(() => manager.dispose());
+		const status = await manager.status();
+		expect(status.effective).toBe("docker");
+		expect(calls).toEqual(["info", "desktop", "info", "image"]);
+	});
+
 	it("setMode switches at runtime; local disposes docker workers", async () => {
 		await startFakeDaemon();
 		echoDaemon();
@@ -397,6 +444,26 @@ describe("ToolWorkerManager", () => {
 		// The disposed workdir lazily boots a fresh container on next use.
 		await manager.warm(worktree);
 		expect(docker.calls.filter((args) => args[0] === "run")).toHaveLength(3);
+	});
+
+	it("isolates run containers from chat sessions using the same workspace", async () => {
+		await startFakeDaemon();
+		echoDaemon();
+		const docker = fakeDocker();
+		const manager = new ToolWorkerManager({ mode: "docker", runner: docker.runner, env: {} });
+		cleanup.push(() => manager.dispose());
+		const chat = await manager.forWorkdir(worktree);
+		const runA = await manager.forWorkdir(worktree, "run-a");
+		const runB = await manager.forWorkdir(worktree, "run-b");
+		expect(runA).not.toBe(chat);
+		expect(runB).not.toBe(runA);
+		await Promise.all([chat.warm?.(), runA.warm?.(), runB.warm?.()]);
+		expect((await manager.status()).workers).toHaveLength(3);
+		await manager.disposeFor(worktree, "run-a");
+		expect((await manager.status()).workers).toHaveLength(2);
+		expect(await manager.forWorkdir(worktree)).toBe(chat);
+		expect(await manager.forWorkdir(worktree, "run-b")).toBe(runB);
+		expect(docker.calls.filter((args) => args[0] === "rm")).toHaveLength(1);
 	});
 });
 

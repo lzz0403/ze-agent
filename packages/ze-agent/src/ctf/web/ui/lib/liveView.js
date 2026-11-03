@@ -31,13 +31,16 @@ export async function fetchLiveHistory(runID, { agent, beforeSeq, limit } = {}) 
 }
 
 /** F24: SSE 从 after 续传（避开回放突刺）；onFrame 逐帧回调，返回关闭函数。 */
-export function openLiveStream(runID, after, onFrame) {
+export function openLiveStream(runID, after, onFrame, onStatus = () => {}) {
 	const params = new URLSearchParams();
 	if (Number.isInteger(after) && after > 0) params.set("after", String(after));
 	const token = getToken();
 	if (token) params.set("token", token);
 	const query = params.toString();
 	const source = new EventSource(`/api/runs/${encodeURIComponent(runID)}/live${query ? `?${query}` : ""}`);
+	source.onopen = () => onStatus("connected");
+	source.onerror = () => onStatus("reconnecting");
+	source.addEventListener("heartbeat", () => onStatus("connected"));
 	source.onmessage = (message) => {
 		try {
 			onFrame(JSON.parse(message.data));
@@ -71,6 +74,11 @@ export class LiveFeed {
 		if (event.type === "closed") {
 			this.end(agent.id, ts);
 			this.sep(`${liveAgentLabel(agent.id)} 已关闭`);
+			return;
+		}
+		if (event.type === "retry") {
+			this.end(agent.id, ts);
+			this.sep(`${liveAgentLabel(agent.id)} 模型错误：${event.message}；${Math.ceil(event.delayMs / 1000)} 秒后重试 ${event.attempt}/${event.maxAttempts}`);
 			return;
 		}
 		let segment = this.current.get(agent.id);

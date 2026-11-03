@@ -14,10 +14,12 @@
  * before it, mirroring how the CLI input layer intercepts `revive`).
  */
 
-import { stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { BlackboardStore, type RunInfo } from "../blackboard.ts";
 import { CHALLENGE_CATEGORIES, type ChallengeCategory, isChallengeCategory } from "../challenge.ts";
-import { parseBudgetOverrides, resolveBudgets } from "../config.ts";
+import { parseBudgetOverrides, resolveBudgets, type WebSearchSettings } from "../config.ts";
 import type { OrchestrationMode } from "../engine.ts";
 import { type ConfirmedScope, deriveTargetFromDescription, generateRunID } from "../intake.ts";
 import type { AgentHarness, Api, Model, Models, Skill } from "../pi.ts";
@@ -52,9 +54,13 @@ export interface WizardSpec {
 	/** F23: chat session workspace — the run executes there when provided. */
 	readonly workdir?: string;
 	readonly scope: readonly string[];
+	/** Platform-only hard denylist for entry addresses owned by sibling challenges. */
+	readonly deniedScope: readonly string[];
 	readonly constraints: readonly string[];
 	/** §6.1: optional flag format regex; non-matching candidates fail the gate. */
 	readonly flagTemplate?: string;
+	/** Extraction-only flag regex; does not participate in proof validation. */
+	readonly flagDetectionPattern?: string;
 	/** F13: number of operator-confirmed flag slots (default 1, max 32). */
 	readonly flagCount?: number;
 	readonly budgets: Partial<Budgets>;
@@ -65,6 +71,7 @@ export interface WizardSpec {
 		readonly verify?: string;
 	};
 	readonly orchestrationMode?: OrchestrationMode;
+	readonly platformExerciseId?: string;
 }
 
 function stringListProblem(key: string, value: unknown): string | undefined {
@@ -117,6 +124,12 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 		else scope = (doc.scope as string[]).map((entry) => entry.trim());
 	}
 	if (target === undefined && scope.length > 0) problems.push(`"scope" requires a non-empty "target"`);
+	let deniedScope: string[] = [];
+	if (doc.deniedScope !== undefined) {
+		const problem = stringListProblem("deniedScope", doc.deniedScope);
+		if (problem !== undefined) problems.push(problem);
+		else deniedScope = (doc.deniedScope as string[]).map((entry) => entry.trim());
+	}
 	let constraints: string[] = [];
 	if (doc.constraints !== undefined) {
 		const problem = stringListProblem("constraints", doc.constraints);
@@ -137,6 +150,26 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 			}
 		}
 	}
+	let flagDetectionPattern: string | undefined;
+	if (doc.flagDetectionPattern !== undefined) {
+		if (typeof doc.flagDetectionPattern !== "string" || doc.flagDetectionPattern.trim() === "") {
+			problems.push(`"flagDetectionPattern" must be a non-empty regex string when provided`);
+		} else {
+			try {
+				new RegExp(doc.flagDetectionPattern.trim());
+				flagDetectionPattern = doc.flagDetectionPattern.trim();
+			} catch (cause) {
+				problems.push(`"flagDetectionPattern" does not compile as a regex — ${(cause as Error).message}`);
+			}
+		}
+	}
+
+	let platformExerciseId: string | undefined;
+	if (doc.platformExerciseId !== undefined) {
+		if (typeof doc.platformExerciseId !== "string" || doc.platformExerciseId.trim() === "")
+			problems.push(`"platformExerciseId" must be a non-empty string when provided`);
+		else platformExerciseId = doc.platformExerciseId.trim();
+	}
 
 	let flagCount: number | undefined;
 	if (doc.flagCount !== undefined) {
@@ -154,8 +187,13 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 
 	let orchestrationMode: OrchestrationMode | undefined;
 	if (doc.orchestrationMode !== undefined) {
-		if (doc.orchestrationMode !== "forest" && doc.orchestrationMode !== "focused")
-			problems.push(`"orchestrationMode" must be "forest" or "focused" when provided`);
+		if (
+			doc.orchestrationMode !== "forest" &&
+			doc.orchestrationMode !== "focused" &&
+			doc.orchestrationMode !== "hero" &&
+			doc.orchestrationMode !== "solo-hero"
+		)
+			problems.push(`"orchestrationMode" must be "forest", "focused", "hero", or "solo-hero" when provided`);
 		else orchestrationMode = doc.orchestrationMode;
 	}
 
@@ -194,12 +232,15 @@ export function validateWizardPayload(raw: unknown): { spec?: WizardSpec; proble
 			...(target !== undefined ? { target } : {}),
 			...(workdir !== undefined ? { workdir } : {}),
 			scope,
+			deniedScope,
 			constraints,
 			...(flagTemplate !== undefined ? { flagTemplate } : {}),
+			...(flagDetectionPattern !== undefined ? { flagDetectionPattern } : {}),
 			...(flagCount !== undefined ? { flagCount } : {}),
 			budgets,
 			roleModels,
 			...(orchestrationMode !== undefined ? { orchestrationMode } : {}),
+			...(platformExerciseId !== undefined ? { platformExerciseId } : {}),
 		},
 		problems: [],
 	};
@@ -219,6 +260,8 @@ interface ManagedRun {
 	readonly waiters: ((line: string | undefined) => void)[];
 	pendingQuestion?: string;
 	result?: RunConsoleResult;
+	lastModelError?: string;
+	countsTowardCap: boolean;
 	task: Promise<void>;
 }
 
@@ -229,6 +272,8 @@ export interface RunManagerOptions {
 	/** §13.9 global run cap; launches beyond it are refused with the reason. */
 	readonly maxConcurrentRuns: number;
 	readonly skills: readonly Skill[];
+	/** Resolve the current library for each new run; the result stays fixed for that run. */
+	readonly refreshSkills?: () => Promise<readonly Skill[]>;
 	/** The shared Models registry (§13.9); launches are refused when absent. */
 	readonly live?: LiveRoleModels | { readonly models: Models; readonly model: Model<Api> };
 	readonly liveApi?: LiveApiConfig;
@@ -238,6 +283,7 @@ export interface RunManagerOptions {
 	readonly cliBudgets?: readonly string[];
 	/** Tool-worker layer: run bash routes through it when docker is enabled. */
 	readonly workers?: ToolWorkerManager;
+	readonly webSearch?: WebSearchSettings;
 	/** Live agent stream hub (the 实况 view); absent → runs are not tapped. */
 	readonly liveHub?: LiveHub;
 	/** runID clock / suffix (tests). */
@@ -250,6 +296,7 @@ interface LaunchConfig {
 	readonly maxConcurrentRuns: number;
 	readonly liveApi: LiveApiConfig;
 	readonly roleModels: RoleModelNames;
+	readonly webSearch?: WebSearchSettings;
 }
 
 export class RunManager implements SupervisorApi {
@@ -301,6 +348,7 @@ export class RunManager implements SupervisorApi {
 					...(resolved.treeModel !== undefined ? { tree: resolved.treeModel } : {}),
 					...(resolved.verifyModel !== undefined ? { verify: resolved.verifyModel } : {}),
 				},
+				...(resolved.webSearch !== undefined ? { webSearch: resolved.webSearch } : {}),
 			};
 		} catch {
 			return undefined;
@@ -309,7 +357,7 @@ export class RunManager implements SupervisorApi {
 
 	/** Active run count — the cap gate's measure (§13.9). */
 	get activeCount(): number {
-		return this.runs.size;
+		return [...this.runs.values()].filter((managed) => managed.countsTowardCap).length;
 	}
 
 	/**
@@ -375,6 +423,7 @@ export class RunManager implements SupervisorApi {
 		const liveApi: LiveApiConfig = forced?.liveApi ?? launchConfig?.liveApi ?? this.options.liveApi ?? {};
 		const bootModels: RoleModelNames =
 			forced?.roleModels ?? launchConfig?.roleModels ?? this.options.roleModels ?? {};
+		const webSearch = launchConfig?.webSearch ?? this.options.webSearch;
 
 		// Models: the shared boot registry, or a per-run build when the wizard
 		// overrides a role model (§13.9 shares one registry by default).
@@ -414,17 +463,31 @@ export class RunManager implements SupervisorApi {
 		// await in this method: createRun yields to the event loop, and two
 		// concurrent launch() calls would otherwise both pass the check and
 		// exceed maxConcurrentRuns.
-		if (this.runs.size + this.pendingLaunches >= maxConcurrentRuns) {
+		const activeRuns = this.activeCount;
+		if (activeRuns + this.pendingLaunches >= maxConcurrentRuns) {
 			return {
 				ok: false,
 				problems: [
-					`run cap reached: ${this.runs.size + this.pendingLaunches}/${maxConcurrentRuns} active runs ` +
+					`run cap reached: ${activeRuns + this.pendingLaunches}/${maxConcurrentRuns} active runs ` +
 						`(maxConcurrentRuns) — abort a run or raise the cap in settings`,
 				],
 			};
 		}
 		this.pendingLaunches++;
 		try {
+			let skills = this.options.skills;
+			if (this.options.refreshSkills !== undefined) {
+				try {
+					skills = await this.options.refreshSkills();
+				} catch (error) {
+					return {
+						ok: false,
+						problems: [
+							`skill library could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
+						],
+					};
+				}
+			}
 			const budgets: Budgets = { ...baseBudgets, ...spec.budgets };
 			// §13.9/F21: an empty wizard target is derived from the description
 			// (first URL or host:port wins) so remote categories get the remote
@@ -437,9 +500,12 @@ export class RunManager implements SupervisorApi {
 				description: spec.description,
 				...(target !== undefined ? { target } : {}),
 				allowed: spec.scope,
+				...(spec.deniedScope.length > 0 ? { denied: spec.deniedScope } : {}),
 				constraints: spec.constraints,
 				...(spec.flagTemplate !== undefined ? { flagTemplate: spec.flagTemplate } : {}),
+				...(spec.flagDetectionPattern !== undefined ? { flagDetectionPattern: spec.flagDetectionPattern } : {}),
 				...(spec.flagCount !== undefined ? { flagCount: spec.flagCount } : {}),
+				...(spec.platformExerciseId !== undefined ? { platformExerciseId: spec.platformExerciseId } : {}),
 			};
 			const now = this.options.now ?? (() => new Date());
 			const random = this.options.random ?? (() => Math.random().toString(36).slice(2, 6));
@@ -460,6 +526,7 @@ export class RunManager implements SupervisorApi {
 				ctl,
 				lines: [],
 				waiters: [],
+				countsTowardCap: true,
 				task: Promise.resolve(),
 			};
 			ctl.signal.addEventListener(
@@ -477,7 +544,8 @@ export class RunManager implements SupervisorApi {
 						scope,
 						budgets,
 						...(spec.orchestrationMode !== undefined ? { orchestrationMode: spec.orchestrationMode } : {}),
-						skills: this.options.skills,
+						skills,
+						...(webSearch !== undefined ? { webSearch } : {}),
 						...(spec.workdir !== undefined ? { execWorktree: spec.workdir } : {}),
 						...(this.options.workers !== undefined ? { workers: this.options.workers } : {}),
 						nextLine: () => {
@@ -498,6 +566,11 @@ export class RunManager implements SupervisorApi {
 									onAgentHarnessClosed: (agentID: string) => this.options.liveHub!.detach(runID, agentID),
 								}
 							: {}),
+						onAgentRetry: (ref, attempt, maxAttempts, delayMs, reason) =>
+							this.options.liveHub?.reportRetry(runID, ref, attempt, maxAttempts, delayMs, reason),
+						onAgentFailure: (_ref, reason) => {
+							managed.lastModelError = reason;
+						},
 						onAsk: (question) => {
 							managed.pendingQuestion = question;
 							this.publish(runID, question !== undefined ? "ask" : "console", question ?? "question answered");
@@ -508,22 +581,35 @@ export class RunManager implements SupervisorApi {
 					managed.result = {
 						...(result?.end !== undefined ? { end: result.end } : {}),
 						...(result?.flag !== undefined ? { flag: result.flag } : {}),
+						...(result?.end === "error" && managed.lastModelError !== undefined
+							? { errorMessage: managed.lastModelError }
+							: {}),
 						finishedAt: Date.now(),
 					};
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
-					managed.result = { end: "error", finishedAt: Date.now() };
+					managed.result = { end: "error", errorMessage: message, finishedAt: Date.now() };
 					this.publish(runID, "error", `run failed: ${message}`);
 				} finally {
-					if (managed.result !== undefined) this.finished.set(runID, managed.result);
+					if (managed.result !== undefined) {
+						this.finished.set(runID, managed.result);
+						try {
+							await writeFile(
+								join(store.run.runDir, "console-result.json"),
+								JSON.stringify(managed.result),
+								"utf8",
+							);
+						} catch {
+							// The in-memory result still closes this run if its folder is unavailable.
+						}
+					}
 					this.options.liveHub?.finish(runID);
 					this.runs.delete(runID);
-					// Every run owns a distinct worker key, so its challenge container can
-					// always be removed as soon as the run (including writeup) finishes.
+					// Each run owns its worker even when a chat uses the same folder.
 					if (this.options.workers !== undefined) {
-						const workspaceDir = runWorkspaceDir(store.run.runDir);
+						const workspaceDir = spec.workdir ?? runWorkspaceDir(store.run.runDir);
 						try {
-							await this.options.workers.disposeFor(workspaceDir);
+							await this.options.workers.disposeFor(workspaceDir, store.run.runDir);
 							this.publish(runID, "console", `challenge container stopped for ${workspaceDir}`);
 						} catch {
 							// best-effort: worker teardown must not fail the run
@@ -541,7 +627,8 @@ export class RunManager implements SupervisorApi {
 					`target derived from the description: ${derivedTarget} (launch with an explicit target to override)`,
 				);
 			}
-			this.publish(runID, "run", `run ${runID} launched from the wizard`);
+			this.publish(runID, "console", `execution workspace: ${spec.workdir ?? runWorkspaceDir(store.run.runDir)}`);
+			this.publish(runID, "run", `run ${runID} launched`);
 			return { ok: true, runID };
 		} finally {
 			this.pendingLaunches--;
@@ -555,6 +642,11 @@ export class RunManager implements SupervisorApi {
 		if (active === undefined) return { ok: false, error: "run is starting — the engine is not ready yet" };
 		if (active.engine.pause === undefined) return { ok: false, error: "this engine does not support pausing" };
 		return active.engine.pause();
+	}
+
+	releasePlatformCapacity(runID: string): void {
+		const managed = this.runs.get(runID);
+		if (managed !== undefined) managed.countsTowardCap = false;
 	}
 
 	async resumePlatform(runID: string): Promise<{ ok: boolean; error?: string }> {
@@ -601,7 +693,17 @@ export class RunManager implements SupervisorApi {
 				...(managed.result !== undefined ? { result: managed.result } : {}),
 			};
 		}
-		const finished = this.finished.get(runID);
+		let finished = this.finished.get(runID);
+		if (finished === undefined && /^run-[\w-]+$/.test(runID)) {
+			try {
+				const saved = JSON.parse(
+					readFileSync(join(this.options.worktree, ".ctf", runID, "console-result.json"), "utf8"),
+				) as RunConsoleResult;
+				if (typeof saved.finishedAt === "number") finished = saved;
+			} catch {
+				// Older runs have no saved console result.
+			}
+		}
 		return { active: false, ...(finished !== undefined ? { result: finished } : {}) };
 	}
 

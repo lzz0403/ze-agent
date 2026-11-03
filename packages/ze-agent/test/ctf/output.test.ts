@@ -39,6 +39,30 @@ describe("normalizeTurnOutput (§14.12, §17)", () => {
 		);
 	});
 
+	it("accepts a reusable foothold fact for the shared penetration blackboard", () => {
+		const raw = {
+			action: "executed",
+			facts: [
+				{
+					factType: "foothold",
+					subject: "foothold:entry:user",
+					asset: "asset:entry",
+					method: "ssh-key",
+					sessionId: "session:ssh:entry",
+					persistence: "reusable",
+					footholdStatus: "verified",
+					evidence: ["t1/r1"],
+				},
+			],
+		};
+		const result = normalizeTurnOutput(raw, ctx());
+		expect(result.ok).toBe(true);
+		expect(isSchemaValid(raw)).toBe(true);
+		expect(result.records).toContainEqual(
+			expect.objectContaining({ kind: "fact", payload: expect.objectContaining({ factType: "foothold" }) }),
+		);
+	});
+
 	it("rejects structured facts that attempt to smuggle free-form fields", () => {
 		const raw = {
 			action: "executed",

@@ -443,8 +443,7 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 			{
 				token: "go-token",
 				api: "opencode-go",
-				// Dedicated mode deliberately ignores stale generic-gateway fields.
-				baseUrl: "https://old-gateway.example/v1/chat/completions",
+				baseUrl: "https://opencode.ai/inference/go/openai/v1/chat/completions",
 				baseUrlMode: "exact",
 			},
 		);
@@ -452,7 +451,7 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 			id: "deepseek-v4.1-flash",
 			provider: "opencode-go",
 			api: "openai-completions",
-			baseUrl: "https://opencode.ai/zen/go/v1",
+			baseUrl: "https://opencode.ai/inference/go/openai/v1/chat/completions",
 		});
 
 		const luna = createLiveModelsFromEnv(
@@ -461,6 +460,17 @@ describe("createLiveModelsFromEnv (§14.18 model API precedence)", () => {
 		);
 		expect(luna?.mainModel.api).toBe("openai-responses");
 		expect(luna?.mainModel.provider).toBe("opencode-go");
+		expect(luna?.mainModel.baseUrl).toBe("https://opencode.ai/zen/go/v1");
+		const proxied = createLiveModelsFromEnv(
+			{ default: "deepseek-v4.1-flash" },
+			{
+				token: "go-token",
+				api: "opencode-go",
+				baseUrl: "https://match.example/llm-gateway/proxy/e/code",
+				baseUrlMode: "base",
+			},
+		);
+		expect(proxied?.mainModel.baseUrl).toBe("https://match.example/llm-gateway/proxy/e/code");
 	});
 
 	it("opencode-go replaces static identity headers with the current agent session", () => {

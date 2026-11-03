@@ -60,7 +60,7 @@ export async function raw(path) {
 	return response;
 }
 
-export const api = (path) => request(path);
+export const api = (path, options = {}) => request(path, options);
 export const post = (path, body = {}) => request(path, { method: "POST", body: JSON.stringify(body) });
 export const put = (path, body = {}) => request(path, { method: "PUT", body: JSON.stringify(body) });
 export const del = (path) => request(path, { method: "DELETE" });

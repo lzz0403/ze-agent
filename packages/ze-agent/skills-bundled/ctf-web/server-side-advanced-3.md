@@ -123,14 +123,3 @@ Authorization: Basic YmlnYnJvdGhlcjo0UWozcmM0WmhOUUt2N1J6
 **Key insight:** Any SSRF where the client library uses per-request credentials (`requests.auth`, `urllib3 auth_header`, Python `http.client` default credentials) leaks them if the attacker picks the target URL. Strip `Authorization` on redirects and never attach credentials by default.
 
 **References:** ASIS CTF Finals 2018 — Gunshop 2, writeup 12420
-
----
-
-**Variant — feeding attacker-controlled data + reachability triage (distilled: dis5 ekko-exec, 2026-08-08):**
-
-Same primitive (server fetches an attacker-specified URL), different goal: the app parses the fetched body for a business check (e.g. an admin-configurable "time API" whose JSON `date` field must satisfy a year/format check). Zero-cost way to serve the exact JSON without hosting anything: public echo services that turn query params into top-level JSON fields, e.g. `https://httpbin.org/response-headers?<FIELD>=<NEEDED_VALUE>` or a regional equivalent.
-
-Pitfalls:
-
-- **Timeout ≠ check failed.** Triage reachability separately: (1) restore the default URL — if the feature works again, the app itself is healthy; (2) candidate URL reachable from YOUR machine but the target never connects back → egress restriction. Public echo hosts and reverse tunnels (ngrok / localhost.run style) that work for you may be unreachable from the target's region or network; swap to a service the target can actually reach, and confirm the new URL locally before pointing the app at it.
-- **Hanging requests:** a server-side `requests.get(url)` without `timeout=` blocks for tens of seconds on unreachable hosts — don't misread the hang as an app crash or a failed precondition.

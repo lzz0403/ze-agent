@@ -56,6 +56,8 @@ export interface IdeaRevival {
 export interface IdeaPayload {
 	readonly title: string;
 	readonly prompt: string;
+	/** HERO-GoT: observable prediction attached to this step. */
+	readonly expectedObservation?: string;
 	readonly fingerprint: string; // normalizeIdeaKey(title + prompt), per-tree dedup
 	readonly parentStep: string; // the step this idea extends; must be the author's own step (§2.3)
 	readonly status: IdeaStatus;
@@ -109,6 +111,8 @@ export interface ToolEvidencePayload {
 	readonly outputSha256: string;
 	readonly isError: boolean;
 	readonly fullOutputPath?: string;
+	readonly runID?: string;
+	readonly exerciseId?: string;
 }
 
 export interface FlagVerification {
@@ -119,7 +123,15 @@ export interface FlagVerification {
 	readonly at: number;
 }
 
-export type SharedFactType = "asset" | "service" | "finding" | "access" | "route" | "credential" | "session";
+export type SharedFactType =
+	| "asset"
+	| "service"
+	| "finding"
+	| "access"
+	| "route"
+	| "credential"
+	| "session"
+	| "foothold";
 
 export interface SharedFactPayload {
 	readonly factType: SharedFactType;
@@ -149,6 +161,11 @@ export interface SharedFactPayload {
 	readonly endpoint?: string;
 	readonly credentialId?: string;
 	readonly sessionStatus?: "active" | "expired" | "closed";
+	/** A session/artifact handle, never a raw command or secret. */
+	readonly sessionId?: string;
+	readonly executionRef?: string;
+	readonly persistence?: "ephemeral" | "reusable" | "persistent";
+	readonly footholdStatus?: "established" | "verified" | "lost" | "closed";
 }
 
 export interface SharedFactSource {
@@ -173,7 +190,7 @@ export interface SharedFact {
 
 export interface AssetGraphNode {
 	readonly id: string;
-	readonly kind: "asset" | "service" | "finding" | "access" | "credential" | "session";
+	readonly kind: "asset" | "service" | "finding" | "access" | "credential" | "session" | "foothold";
 	readonly label: string;
 	readonly factKeys: readonly string[];
 	readonly data: Record<string, string | number>;
@@ -190,6 +207,36 @@ export interface AssetGraphEdge {
 export interface AssetGraph {
 	readonly nodes: readonly AssetGraphNode[];
 	readonly edges: readonly AssetGraphEdge[];
+	readonly inventory: readonly AssetInventoryEntry[];
+}
+
+export interface AssetInventoryService {
+	readonly id: string;
+	readonly port?: number;
+	readonly protocol?: NonNullable<SharedFactPayload["protocol"]>;
+	readonly service: string;
+	readonly version?: string;
+}
+
+export interface AssetInventoryFoothold {
+	readonly id: string;
+	readonly method: string;
+	readonly level?: NonNullable<SharedFactPayload["level"]>;
+	readonly persistence: NonNullable<SharedFactPayload["persistence"]>;
+	readonly status: NonNullable<SharedFactPayload["footholdStatus"]>;
+	readonly endpoint?: string;
+	readonly sessionId?: string;
+	readonly executionRef?: string;
+}
+
+export interface AssetInventoryEntry {
+	readonly id: string;
+	readonly address: string;
+	readonly assetType?: NonNullable<SharedFactPayload["assetType"]>;
+	readonly services: readonly AssetInventoryService[];
+	readonly footholds: readonly AssetInventoryFoothold[];
+	readonly reachableFrom: readonly string[];
+	readonly reaches: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +289,27 @@ export interface SeedProposal {
 	readonly priority: number;
 }
 
+/** Evidence-linked, run-level hypothesis. Assessments remain agent reports, not verified ground truth. */
+export interface HeroHypothesis {
+	readonly id: string;
+	readonly title: string;
+	readonly rationale: string;
+	readonly expectedObservation: string;
+	readonly priority: number;
+	readonly tree: string;
+	readonly status: "untested" | "supported" | "refuted" | "inconclusive";
+	readonly actualObservation?: string;
+	readonly evidenceRefs?: readonly string[];
+	readonly assessedBy?: string;
+	readonly updatedAt: number;
+}
+
+export interface HeroState {
+	readonly hypotheses: readonly HeroHypothesis[];
+	/** Increments on evidence-linked hypothesis updates and newly shared failures. */
+	readonly revision: number;
+}
+
 /**
  * §14.9/F12: a flag candidate that passed the deterministic gate and now
  * waits on the operator. Nothing halts until `confirmFlag` lands.
@@ -251,6 +319,8 @@ export interface PendingFlag {
 	readonly tree: string; // root agent ID of the tree carrying the record
 	readonly candidateFlag: string;
 	readonly command: string; // the claimed proof command, for the operator's re-check
+	readonly runID?: string;
+	readonly exerciseId?: string;
 	/** F13 multi-slot mode: the flag1..flagN slot the candidate declares (if any). */
 	readonly slot?: string;
 	/** F14 soft context for the operator and the digest's claimed-surface list. */
@@ -281,6 +351,8 @@ export interface FlagSlot {
 	readonly flag: string;
 	readonly tree: string; // root agent ID of the tree that submitted the flag
 	readonly recordId: string; // the blackboard flag record that was confirmed
+	readonly runID?: string;
+	readonly exerciseId?: string;
 	/** F14 soft context carried over from the candidate (for the digest/UI). */
 	readonly target?: string;
 	readonly port?: string;
@@ -293,6 +365,8 @@ export interface OperatorDirection {
 	readonly id: string;
 	readonly text: string;
 	readonly tree?: string;
+	readonly agent?: string;
+	readonly mainOnly?: boolean;
 	readonly at: number;
 	/** Set after the main agent has used this direction for one reseeding pass. */
 	readonly seededAt?: number;
@@ -337,6 +411,24 @@ export interface SessionEntity {
 	readonly ts: number;
 }
 
+/** Latest evidence-backed state for one reusable entry point into a target. */
+export interface FootholdEntity {
+	readonly id: string;
+	readonly tree: string;
+	readonly recordId: string;
+	readonly asset: string;
+	readonly method: string;
+	readonly level?: NonNullable<SharedFactPayload["level"]>;
+	readonly persistence: NonNullable<SharedFactPayload["persistence"]>;
+	readonly status: NonNullable<SharedFactPayload["footholdStatus"]>;
+	readonly endpoint?: string;
+	readonly sessionId?: string;
+	readonly credentialId?: string;
+	readonly executionRef?: string;
+	readonly refs: readonly string[];
+	readonly ts: number;
+}
+
 export type CampaignPhase =
 	| "seeding"
 	| "running"
@@ -353,10 +445,22 @@ export interface CampaignState {
 	readonly reason?: string;
 }
 
+export interface PlatformCompletion {
+	readonly exerciseId: string;
+	readonly acceptedAt: number;
+	readonly correctFlagCount: number;
+	readonly totalFlagCount: number;
+	readonly recordId?: string;
+	readonly matchedFlagIndex?: number;
+}
+
 export interface Forest {
 	readonly runID: string;
 	readonly trees: Record<string, Tree>;
 	readonly budgets: Budgets;
+	/** The solo-to-HERO run stage; absent for legacy orchestration modes. */
+	readonly solverStage?: "solo" | "hero";
+	readonly primarySolverRoot?: string;
 	readonly flag?: string;
 	/**
 	 * F25: the run's flag-slot mode as launched (absent/1 = single slot, N>1 =
@@ -370,6 +474,7 @@ export interface Forest {
 	readonly finishedAt?: number;
 	/** Seeds that lost the §3.1 priority truncation, kept for later planting. */
 	readonly leftoverSeeds?: readonly SeedProposal[];
+	readonly hero?: HeroState;
 	/** §14.9/F12: gate-passed candidates awaiting operator confirmation. */
 	readonly pendingFlags?: readonly PendingFlag[];
 	/** §14.9/F12: operator-rejected candidates (rejection sticks to the string). */
@@ -386,6 +491,10 @@ export interface Forest {
 	readonly flagVerifications?: readonly FlagVerification[];
 	readonly credentials?: readonly CredentialEntity[];
 	readonly sessions?: readonly SessionEntity[];
+	/** Reusable, evidence-backed target entry points, latest state per subject. */
+	readonly footholds?: readonly FootholdEntity[];
+	/** Authoritative platform completion, recorded only after its target container has stopped. */
+	readonly platformCompletion?: PlatformCompletion;
 	readonly campaign?: CampaignState;
 }
 
@@ -483,4 +592,7 @@ export interface Projection {
 	 * records through the engine, giving the run one logical blackboard.
 	 */
 	readonly globalRecords?: readonly BlackboardRecord[];
+	/** HERO-GoT run-level hypothesis states and cross-tree reported failures. */
+	readonly heroHypotheses?: readonly HeroHypothesis[];
+	readonly globalFailures?: readonly BlackboardRecord[];
 }

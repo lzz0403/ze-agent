@@ -216,12 +216,14 @@ export async function mount(el) {
 	);
 	const syncModelAdapterFields = () => {
 		const managed = apiSelect.value === "opencode-go";
-		baseUrlInput.disabled = managed;
 		baseUrlModeSelect.disabled = managed;
-		baseUrlInput.placeholder = managed ? "由 OpenCode Go 模型目录自动选择" : "";
+		if (managed) baseUrlModeSelect.value = "exact";
+		baseUrlInput.placeholder = managed ? "留空使用模型目录端点，或填写完整请求 URL" : "";
 	};
 	apiSelect.addEventListener("change", syncModelAdapterFields);
 	syncModelAdapterFields();
+	const webSearchEnabled = h("input", { name: "webSearchEnabled", type: "checkbox", checked: config.webSearch?.enabled === true });
+	const webSearchToken = h("input", { name: "webSearchToken", type: "password", autocomplete: "off", placeholder: config.webSearch?.token ? "留空保持现有密钥" : "DeepSeek Search API Key" });
 	const modelPanel = h(
 		"div",
 		{ class: "settings-panel" },
@@ -235,11 +237,18 @@ export async function mount(el) {
 			"div",
 			{ class: "settings-group" },
 			h("div", { class: "settings-group-title" }, "网关与凭据"),
-			row("Base URL", "OpenCode Go 专用适配会按模型自动选择端点。", baseUrlInput),
+			row("Base URL", "OpenCode Go 留空时按模型自动选择端点；填写完整请求 URL 时沿用会话标识请求头。", baseUrlInput),
 			row("URL 模式", "完整请求 URL 不追加协议后缀；基础 URL 由协议追加标准路径。", baseUrlModeSelect),
 			row("API 适配器", "OpenCode Go 会自动选择 messages、chat/completions 或 responses，并为每个 Agent 会话发送稳定会话标识。", apiSelect),
 			row("Token", "token 优先于 credentials。", h("div", { class: "settings-token" }, tokenRadios, tokenInput)),
 			row("Credentials 文件", "JSON 文件，内含 access_token。", textInput("credentials", config.credentials)),
+		),
+		h("div", { class: "settings-group" },
+			h("div", { class: "settings-group-title" }, "网页搜索与抓取"),
+			row("启用 Web Search", "主 Agent、树 Agent 与普通/平台解题 Run 共用；关闭时不会向模型提供搜索工具。", webSearchEnabled),
+			row("Search API 地址", "DeepSeek 官方地址；与上方模型 Base URL 独立。", textInput("webSearchBaseUrl", config.webSearch?.baseUrl ?? "https://api.deepseek.com")),
+			row("Search API Key", "与模型 Token 独立；留空保持现有密钥。", webSearchToken),
+			h("div", { class: "small muted" }, "启用后可调用 web_search 和 web_fetch。保存后重启服务生效；搜索请求由 DeepSeek 按次计费。"),
 		),
 	);
 
@@ -265,6 +274,26 @@ export async function mount(el) {
 		type: "checkbox",
 		checked: config.mode === "platform" || (!config.mode && !!config.platform),
 	});
+	const platformProviderSelect = selectInput("platformProvider", [["tsec", "TSec Benchmark"], ["slab-match", "Slab Match"]], config.platform?.provider || "tsec");
+	const flagFormats = ["content", "wrapped", "both"];
+	const flagFormatLabels = ["只交内容", "带括号提交", "两种都试"];
+	const initialFlagFormat = config.platform?.flagSubmissionFormat ?? (platformProviderSelect.value === "slab-match" ? "content" : "wrapped");
+	const flagFormatSlider = h("input", { name: "platformFlagFormat", type: "range", min: "0", max: "2", step: "1", value: String(flagFormats.indexOf(initialFlagFormat)), "aria-label": "平台 Flag 提交格式" });
+	const flagFormatValue = h("strong", { class: "platform-flag-format-value" });
+	let flagFormatTouched = false;
+	const syncFlagFormat = () => {
+		flagFormatValue.textContent = flagFormatLabels[Number(flagFormatSlider.value)];
+	};
+	flagFormatSlider.addEventListener("input", () => { flagFormatTouched = true; syncFlagFormat(); });
+	syncFlagFormat();
+	const flagFormatControl = h("div", { class: "platform-flag-format" }, flagFormatValue, flagFormatSlider,
+		h("div", { class: "platform-flag-format-labels" }, flagFormatLabels.map((label) => h("span", {}, label))));
+	const slabGatewayEnabled = h("input", { name: "slabGatewayEnabled", type: "checkbox", checked: config.platform?.useGateway === true });
+	const slabGatewayBody = h("div", { class: "settings-group" },
+		row("网关 URL", "复制比赛控制台给出的完整网关 URL；模型名称、API Key 和 URL 模式继续使用“模型与 API”中的配置。", textInput("slabGatewayUrl", config.platform?.gatewayUrl)),
+	);
+	slabGatewayBody.hidden = !slabGatewayEnabled.checked;
+	slabGatewayEnabled.addEventListener("change", () => { slabGatewayBody.hidden = !slabGatewayEnabled.checked; });
 	const platformApiSelect = selectInput(
 		"platformApi",
 		[
@@ -285,9 +314,9 @@ export async function mount(el) {
 	const platformBaseUrlInput = textInput("platformBaseUrl", config.platformModel?.baseUrl);
 	const syncPlatformAdapterFields = () => {
 		const managed = platformApiSelect.value === "opencode-go";
-		platformBaseUrlInput.disabled = managed;
 		platformBaseModeSelect.disabled = managed;
-		platformBaseUrlInput.placeholder = managed ? "由 OpenCode Go 模型目录自动选择" : "";
+		if (managed) platformBaseModeSelect.value = "exact";
+		platformBaseUrlInput.placeholder = managed ? "留空使用模型目录端点，或填写完整请求 URL" : "";
 	};
 	platformApiSelect.addEventListener("change", syncPlatformAdapterFields);
 	syncPlatformAdapterFields();
@@ -301,7 +330,7 @@ export async function mount(el) {
 		{ class: "settings-group" },
 		h("div", { class: "settings-group-title" }, "中心调度专用模型网关"),
 		row("模型", "仅启用独立网关时使用；否则继承上方默认模型。", textInput("platformModel", config.platformModel?.model)),
-		row("Gateway URL", "OpenCode Go 专用适配无需填写。", platformBaseUrlInput),
+		row("Gateway URL", "OpenCode Go 可选完整请求 URL；留空使用模型目录端点。", platformBaseUrlInput),
 		row("URL 模式", "", platformBaseModeSelect),
 		row("请求适配器", "", platformApiSelect),
 		row("模型 API Key", config.platformModel?.token ? "留空保持现有 API Key。" : "与 credentials 二选一。", textInput("platformToken", "", "password")),
@@ -311,26 +340,50 @@ export async function mount(el) {
 	platformGatewayEnabled.addEventListener("change", () => {
 		platformGatewayBody.hidden = !platformGatewayEnabled.checked;
 	});
+	const tsecFields = h("div", { class: "settings-group" },
+		row("Benchmark Token", config.platform?.benchmarkToken ? "留空保持现有 BENCHMARK_TOKEN。" : "仅协调器持有。", textInput("platformBenchmarkToken", "", "password")),
+	);
+	const slabFields = h("div", { class: "settings-group" },
+		row("Agent AccessKey", config.platform?.accessKey ? "留空保持现有 AccessKey。只用于比赛 API，不发送给模型网关。" : "从比赛控制台获取。", textInput("platformAccessKey", "", "password")),
+		row("使用比赛模型网关", "默认关闭，直接调用自己的模型 API；开启后只替换模型 Base URL。", slabGatewayEnabled),
+	);
+	const tsecGatewayToggleGroup = h("div", { class: "settings-group" },
+		row("使用独立模型网关", "不勾选时，中心调度和解题 run 直接继承默认模型与 API 配置。", platformGatewayEnabled),
+	);
+	const syncPlatformProvider = () => {
+		const slab = platformProviderSelect.value === "slab-match";
+		if (config.platform?.flagSubmissionFormat === undefined && !flagFormatTouched) {
+			flagFormatSlider.value = slab ? "0" : "1";
+			syncFlagFormat();
+		}
+		tsecFields.hidden = slab;
+		tsecGatewayToggleGroup.hidden = slab;
+		platformGatewayBody.hidden = slab || !platformGatewayEnabled.checked;
+		slabFields.hidden = !slab;
+		slabGatewayBody.hidden = !slab || !slabGatewayEnabled.checked;
+	};
+	platformProviderSelect.addEventListener("change", syncPlatformProvider);
 	const platformBody = h(
 		"div",
 		{},
 		h(
 			"div",
 			{ class: "settings-group" },
-			h("div", { class: "settings-group-title" }, "TSec Benchmark API"),
-			row("Benchmark Base URL", "TSecBench 创建跑分任务后下发。", textInput("platformBenchmarkBaseUrl", config.platform?.baseUrl)),
-			row("Benchmark Token", config.platform?.benchmarkToken ? "留空保持现有 BENCHMARK_TOKEN。" : "仅协调器持有。", textInput("platformBenchmarkToken", "", "password")),
+			h("div", { class: "settings-group-title" }, "比赛平台 API"),
+			row("平台类型", "切换后保存设置并重启服务；各平台题目与状态互不混用。", platformProviderSelect),
+			row("Flag 提交格式", "仅用于平台调度。两种都试时，平台明确拒绝第一种格式后才提交第二种；平台报错仍等待人工确认。", flagFormatControl),
+			row("平台地址", "TSec 填 Benchmark Base URL；Slab Match 填服务器地址或完整 /slab-match/api/v1/agent 地址。", textInput("platformBenchmarkBaseUrl", config.platform?.baseUrl)),
 			row("轮询间隔（秒）", "", textInput("platformPollIntervalSec", config.platform?.pollIntervalSec ?? 30, "number")),
-			row("最大并发题目数", "平台硬限制最多同时启动 3 道题；保存后重启 supervisor 生效。", textInput("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 3, "number")),
+			row("最大并发题目数", "当前上限 3 道；保存后重启服务生效。", textInput("platformMaxConcurrentExercises", config.platform?.maxConcurrentExercises ?? 3, "number")),
 			row("自动启动环境", "", h("input", { name: "platformAutoStart", type: "checkbox", checked: config.platform?.autoStartEnvironments !== false })),
 		),
-		h(
-			"div",
-			{ class: "settings-group" },
-			row("使用独立模型网关", "不勾选时，中心调度和解题 run 直接继承默认模型与 API 配置。", platformGatewayEnabled),
-		),
+		tsecFields,
+		slabFields,
+		slabGatewayBody,
+		tsecGatewayToggleGroup,
 		platformGatewayBody,
 	);
+	syncPlatformProvider();
 	platformBody.hidden = !enabled.checked;
 	enabled.addEventListener("change", () => {
 		platformBody.hidden = !enabled.checked;
@@ -434,8 +487,13 @@ export async function mount(el) {
 		doc.mode = enabled.checked ? "platform" : "normal";
 		for (const [key] of MODEL_FIELDS) if (values[key]?.trim()) doc[key] = values[key].trim();
 		if (values.api === "opencode-go") {
-			delete doc.baseUrl;
-			delete doc.baseUrlMode;
+			if (values.baseUrl?.trim()) {
+				doc.baseUrl = values.baseUrl.trim();
+				doc.baseUrlMode = "exact";
+			} else {
+				delete doc.baseUrl;
+				delete doc.baseUrlMode;
+			}
 		} else {
 			if (values.baseUrl?.trim()) doc.baseUrl = values.baseUrl.trim();
 			if (values.baseUrlMode === "exact") doc.baseUrlMode = "exact";
@@ -449,6 +507,12 @@ export async function mount(el) {
 		if (tokenMode.current === "set" && tokenInput.value.trim()) doc.token = tokenInput.value.trim();
 		// tokenMode "remove": key absent → dropped; "keep": carry the old value back.
 		if (tokenMode.current === "keep" && config.token !== undefined) doc.token = config.token;
+		const searchToken = webSearchToken.value.trim() || config.webSearch?.token;
+		doc.webSearch = {
+			enabled: values.webSearchEnabled === "on",
+			...(String(values.webSearchBaseUrl || "").trim() ? { baseUrl: String(values.webSearchBaseUrl).trim() } : {}),
+			...(searchToken ? { token: searchToken } : {}),
+		};
 		const budgets = {};
 		for (const [key] of BUDGET_KEYS) if (values[key]?.trim()) budgets[key] = Number(values[key]);
 		if (Object.keys(budgets).length) doc.budgets = budgets;
@@ -460,22 +524,30 @@ export async function mount(el) {
 		if (Object.keys(workerDoc).length) doc.toolWorker = workerDoc;
 		else delete doc.toolWorker;
 		if (enabled.checked) {
+			const slab = values.platformProvider === "slab-match";
 			doc.platform = {
+				provider: slab ? "slab-match" : "tsec",
+				flagSubmissionFormat: flagFormats[Number(values.platformFlagFormat)] || (slab ? "content" : "wrapped"),
 				baseUrl: String(values.platformBenchmarkBaseUrl || "").trim(),
-				benchmarkToken:
-					String(values.platformBenchmarkToken || "").trim() || config.platform?.benchmarkToken || "",
+				...(slab
+					? { accessKey: String(values.platformAccessKey || "").trim() || config.platform?.accessKey || "",
+						useGateway: values.slabGatewayEnabled === "on",
+						...(String(values.slabGatewayUrl || "").trim() ? { gatewayUrl: String(values.slabGatewayUrl).trim() } : {}) }
+					: { benchmarkToken: String(values.platformBenchmarkToken || "").trim() || config.platform?.benchmarkToken || "" }),
 				pollIntervalSec: Number(values.platformPollIntervalSec || 30),
 				autoStartEnvironments: values.platformAutoStart === "on",
 				maxConcurrentExercises: Number(values.platformMaxConcurrentExercises || 3),
 			};
-			if (values.platformGatewayEnabled === "on") {
+			if (!slab && values.platformGatewayEnabled === "on") {
 				const platformApi = ["openai", "opencode-go"].includes(values.platformApi)
 					? values.platformApi
 					: "anthropic";
 				doc.platformModel = {
 					model: String(values.platformModel || "").trim(),
 					...(platformApi === "opencode-go"
-						? {}
+						? (String(values.platformBaseUrl || "").trim()
+							? { baseUrl: String(values.platformBaseUrl).trim(), baseUrlMode: "exact" }
+							: {})
 						: {
 								baseUrl: String(values.platformBaseUrl || "").trim(),
 								baseUrlMode: values.platformBaseUrlMode === "base" ? "base" : "exact",

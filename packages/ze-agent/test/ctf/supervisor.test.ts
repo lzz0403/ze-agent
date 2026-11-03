@@ -131,9 +131,17 @@ describe("wizard payload validation (§13.9)", () => {
 	});
 
 	it("rejects an unknown orchestration mode", () => {
+		const hero = validateWizardPayload({ category: "web", description: "x", orchestrationMode: "hero" });
+		expect(hero.problems).toEqual([]);
+		expect(hero.spec?.orchestrationMode).toBe("hero");
+		const soloHero = validateWizardPayload({ category: "web", description: "x", orchestrationMode: "solo-hero" });
+		expect(soloHero.problems).toEqual([]);
+		expect(soloHero.spec?.orchestrationMode).toBe("solo-hero");
 		const result = validateWizardPayload({ category: "web", description: "x", orchestrationMode: "swarm" });
 		expect(result.spec).toBeUndefined();
-		expect(result.problems).toContain('"orchestrationMode" must be "forest" or "focused" when provided');
+		expect(result.problems).toContain(
+			'"orchestrationMode" must be "forest", "focused", "hero", or "solo-hero" when provided',
+		);
 	});
 
 	it("accepts a compiling flagTemplate and rejects a broken one (§6.1)", () => {
@@ -212,6 +220,50 @@ async function getJSON(plane: WebControlPlane, path: string): Promise<unknown> {
 }
 
 describe("supervisor launches (§13.9)", () => {
+	it("loads the current skill library into a new run's main agent", async () => {
+		const { models, model, calls } = createScriptedModels({
+			main: [submit(seedProposalsPayload(["seed A", 9]), "submit_seeds")],
+			"t1/a0": [exhausted],
+		});
+		const refreshSkills = vi.fn(async () => [
+			{
+				name: "ctf-web",
+				description: "Web challenge playbook",
+				content: "Inspect routes before exploitation",
+				filePath: join(worktree, "skills", "ctf-web", "SKILL.md"),
+			},
+			{
+				name: "fresh-skill",
+				description: "Freshly installed tradecraft",
+				content: "Use the new method",
+				filePath: join(worktree, "skills", "fresh-skill", "SKILL.md"),
+			},
+		]);
+		const manager = new RunManager({
+			worktree,
+			budgets: TEST_BUDGETS,
+			maxConcurrentRuns: 1,
+			skills: [],
+			refreshSkills,
+			live: { models, model },
+		});
+		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
+		manager.attachControlPlane(plane);
+		try {
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			expect(launched.status).toBe(201);
+			await waitFor(() => (calls.get("main")?.length ?? 0) > 0);
+			expect(refreshSkills).toHaveBeenCalledOnce();
+			expect(calls.get("main")?.[0]?.systemPrompt).toContain("fresh-skill: Freshly installed tradecraft");
+			expect(calls.get("main")?.[0]?.systemPrompt).toContain('<skill name="ctf-web"');
+			expect(calls.get("main")?.[0]?.systemPrompt).toContain("Inspect routes before exploitation");
+			expect(calls.get("main")?.[0]?.systemPrompt).not.toContain('<skill name="fresh-skill"');
+		} finally {
+			await manager.shutdown();
+			await plane.close();
+		}
+	});
+
 	it("refuses an invalid wizard payload with the problem list", async () => {
 		const { manager, plane } = await makeRig({});
 		try {
@@ -388,6 +440,7 @@ describe("supervisor launches (§13.9)", () => {
 				killAgent: vi.fn(async () => ({ ok: true, killed: [] })),
 				updateBudgets: vi.fn(async () => ({ ok: true })),
 				confirmFlag: vi.fn(async () => ({ ok: true })),
+				completePlatformSolved: vi.fn(async () => ({ ok: true })),
 				rejectFlag: vi.fn(async () => ({ ok: true })),
 				flagQueue: () => ({ pending: [], rejected: [], flagCount: 1, slots: [], trees: [] }),
 			});
@@ -516,7 +569,7 @@ describe("supervisor launches (§13.9)", () => {
 		};
 		const { manager, plane } = await makeRig(scripts, 1);
 		try {
-			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb", orchestrationMode: "forest" });
 			const { runID } = (await launched.json()) as { runID: string };
 
 			await waitFor(async () => {
@@ -724,22 +777,27 @@ describe("chat-launched runs (F23)", () => {
 		};
 	}
 
-	function fakeWorkerManager(disposeFor: (workdir: string) => Promise<void>) {
-		// The run path only touches forWorkdir (per-agent bash) and disposeFor.
-		return { forWorkdir: async () => undefined, disposeFor } as never;
+	function fakeWorkerManager(
+		disposeFor: (workdir: string, isolationKey?: string) => Promise<void>,
+		forWorkdir: (workdir: string, isolationKey?: string, sourceDir?: string) => Promise<undefined>,
+		disposeRun: (runDir: string) => Promise<void>,
+	) {
+		return { forWorkdir, disposeFor, disposeRun } as never;
 	}
 
 	it("stops the run-specific challenge worker when the run ends", async () => {
 		const sessionWs = await mkdtemp(join(tmpdir(), "ze-f23-ws-"));
 		const { models, model } = createScriptedModels(finishingScripts());
-		const disposeFor = vi.fn(async (_workdir: string) => {});
+		const disposeFor = vi.fn(async (_workdir: string, _isolationKey?: string) => {});
+		const disposeRun = vi.fn(async (_runDir: string) => {});
+		const forWorkdir = vi.fn(async (_workdir: string, _isolationKey?: string, _sourceDir?: string) => undefined);
 		const manager = new RunManager({
 			worktree,
 			budgets: TEST_BUDGETS,
 			maxConcurrentRuns: 1,
 			skills: [],
 			live: { models, model },
-			workers: fakeWorkerManager(disposeFor),
+			workers: fakeWorkerManager(disposeFor, forWorkdir, disposeRun),
 		});
 		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
 		manager.attachControlPlane(plane);
@@ -747,6 +805,7 @@ describe("chat-launched runs (F23)", () => {
 			const launched = await post(plane, "/api/runs", {
 				target: "https://target.htb",
 				workdir: sessionWs,
+				orchestrationMode: "forest",
 			});
 			expect(launched.status).toBe(201);
 			const { runID } = (await launched.json()) as { runID: string };
@@ -758,8 +817,14 @@ describe("chat-launched runs (F23)", () => {
 			const managed = runs.get(runID)!;
 			expect(managed.workdir).toBe(sessionWs);
 			await managed.task;
+			expect(forWorkdir).toHaveBeenCalled();
+			for (const call of forWorkdir.mock.calls) {
+				expect(call[0]).toMatch(/(?:scout|t\d+|verify|writeup)树[\\/]/);
+				expect(call.slice(1)).toEqual([managed.run.runDir, join(managed.run.runDir, "shared-source")]);
+			}
+			expect(disposeRun).toHaveBeenCalledWith(managed.run.runDir);
 			expect(disposeFor).toHaveBeenCalledTimes(1);
-			expect(disposeFor).toHaveBeenCalledWith(runWorkspaceDir(managed.run.runDir));
+			expect(disposeFor).toHaveBeenCalledWith(sessionWs, managed.run.runDir);
 			const view = (await getJSON(plane, `/api/runs/${runID}/console`)) as {
 				active: boolean;
 				result?: { end?: string };
@@ -775,19 +840,21 @@ describe("chat-launched runs (F23)", () => {
 
 	it("also stops a wizard run's isolated challenge worker", async () => {
 		const { models, model } = createScriptedModels(finishingScripts());
-		const disposeFor = vi.fn(async (_workdir: string) => {});
+		const disposeFor = vi.fn(async (_workdir: string, _isolationKey?: string) => {});
+		const disposeRun = vi.fn(async (_runDir: string) => {});
+		const forWorkdir = vi.fn(async (_workdir: string, _isolationKey?: string, _sourceDir?: string) => undefined);
 		const manager = new RunManager({
 			worktree,
 			budgets: TEST_BUDGETS,
 			maxConcurrentRuns: 1,
 			skills: [],
 			live: { models, model },
-			workers: fakeWorkerManager(disposeFor),
+			workers: fakeWorkerManager(disposeFor, forWorkdir, disposeRun),
 		});
 		const plane = await startWebControlPlane({ worktree, port: 0, supervisor: manager });
 		manager.attachControlPlane(plane);
 		try {
-			const launched = await post(plane, "/api/runs", { target: "https://target.htb" });
+			const launched = await post(plane, "/api/runs", { target: "https://target.htb", orchestrationMode: "forest" });
 			expect(launched.status).toBe(201);
 			const { runID } = (await launched.json()) as { runID: string };
 			const runs = (
@@ -798,8 +865,14 @@ describe("chat-launched runs (F23)", () => {
 			const managed = runs.get(runID)!;
 			expect(managed.workdir).toBeUndefined();
 			await managed.task;
+			expect(forWorkdir).toHaveBeenCalled();
+			for (const call of forWorkdir.mock.calls) {
+				expect(call[0]).toMatch(/(?:scout|t\d+|verify|writeup)树[\\/]/);
+				expect(call.slice(1)).toEqual([managed.run.runDir, join(managed.run.runDir, "shared-source")]);
+			}
+			expect(disposeRun).toHaveBeenCalledWith(managed.run.runDir);
 			expect(disposeFor).toHaveBeenCalledOnce();
-			expect(disposeFor).toHaveBeenCalledWith(runWorkspaceDir(managed.run.runDir));
+			expect(disposeFor).toHaveBeenCalledWith(runWorkspaceDir(managed.run.runDir), managed.run.runDir);
 		} finally {
 			await manager.shutdown();
 			await plane.close();

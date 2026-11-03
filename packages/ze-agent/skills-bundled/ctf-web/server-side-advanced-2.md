@@ -393,13 +393,6 @@ admin_cookie = f"{cookie_random}-209"
 
 **Key insight:** Timestamps used as PRNG seeds for session tokens create a deterministic oracle. If the login timestamp is leaked (via SQLi, error messages, or API responses), the full token is reproducible. This pattern appears whenever session randomness depends on a single predictable seed value (time, PID, counter). Check for `random.seed(time())` or `srand(time(NULL))` in session generation code.
 
-**Variant — float seeds, composite tokens, shared-instance drift (distilled: dis5 ekko-exec, 2026-08-08):**
-
-- **Float seeds:** `random.seed(SERVER_START_TIME)` takes the raw IEEE-754 float — reproduce it bit-exactly, never round to `int()`. When an info-leak endpoint (e.g. `/server_info`) returns the server start time, copy the full decimal precision straight from the JSON.
-- **Composite tokens (UUIDv8-style):** before predicting, read the *exact* stdlib/library source and enumerate every PRNG draw per token: bit count per draw, call order, fixed version/variant bits, byte order. For CPython `uuid.uuid8(a=...)`: `a` is the username right-padded with NUL to 6 bytes read big-endian; each token then draws `getrandbits(12)` and `getrandbits(62)` in that order from the global `random`. Quick self-check: the candidate's first 48 bits must equal the padded-username hex — wrong hex means wrong assembly order.
-- **Shared-instance drift:** other requests may have consumed the global MT19937 stream. Try index 0 first, then step forward by the *complete* draw sequence of one business operation, using the business success response (e.g. "password reset OK" flash) as the oracle. Trigger the victim's token generation (`POST /forgot_password`) immediately before submitting candidates to shrink the drift window.
-- **Version red herring:** the advertised Python version lacking an API (e.g. stock 3.13 has no `uuid.uuid8`) does not prove the route is broken — deployments backport or patch. Cross-check observed behavior against the official implementation source instead of assuming.
-
 ---
 
 ## SSRF via parse_url/curl URL Parsing Discrepancy (33C3 CTF 2016)

@@ -40,9 +40,17 @@ import {
 	createSaveArtifactTool,
 	type RunnerToolContext,
 } from "./agent-runner.ts";
-import { agentWorkDir } from "./blackboard.ts";
+import type { WebSearchSettings } from "./config.ts";
 import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
+import {
+	MODEL_IDLE_TIMEOUT_MS,
+	modelRetryDelayMs,
+	promptWithModelWatchdog,
+	retryableModelError,
+	TRANSIENT_MODEL_RETRIES,
+	waitForModelRetry,
+} from "./model-health.ts";
 import {
 	AgentHarness,
 	type AgentHarnessStreamOptions,
@@ -63,12 +71,13 @@ import {
 import { mainAgentSystemPrompt, renderPatrolTurn, renderSeedRouteTurn, renderSeedScoutTurn } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
-import { runWorkspaceDir, workerContainerCwd } from "./tool-worker/workspace.ts";
+import { agentWorkspaceDir, sharedSourceDir } from "./tool-worker/workspace.ts";
 import { normalizeIdeaKey } from "./tree/fingerprint.ts";
 import { ideaPayloadOf } from "./tree/merge.ts";
 import { stalledTrees, wakeTarget } from "./tree/projection.ts";
 import type { Budgets, Forest, SeedProposal } from "./tree/types.ts";
 import type { LiveAgentRef } from "./web/live.ts";
+import { createWebSearchTools } from "./web-search.ts";
 
 // ---------------------------------------------------------------------------
 // The main-agent output contracts (submit_seeds / patrol_decision)
@@ -143,9 +152,19 @@ export type MainPhase =
 	| { readonly kind: "router" }
 	| { readonly kind: "patrol" };
 
-const SCOUT_TOOLS = ["bash", "read", "write", "edit", "save_artifact", "load_skill", "submit_seeds"];
-const ROUTER_TOOLS = ["submit_seeds"];
-const PATROL_TOOLS = ["patrol_decision"];
+const SCOUT_TOOLS = [
+	"bash",
+	"read",
+	"write",
+	"edit",
+	"save_artifact",
+	"load_skill",
+	"web_search",
+	"web_fetch",
+	"submit_seeds",
+];
+const ROUTER_TOOLS = ["web_search", "web_fetch", "submit_seeds"];
+const PATROL_TOOLS = ["web_search", "web_fetch", "patrol_decision"];
 
 /**
  * §13.10.5: one Scout bash command never outlives the per-command cap. An
@@ -421,6 +440,24 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 		`budgets: trees ${trees.length}/${forest.budgets.maxTrees}, agents ${agentCount}/${forest.budgets.maxTotalNodes}` +
 			(forest.flag !== undefined ? `, flag: ${forest.flag}` : ""),
 	);
+	if (forest.hero !== undefined) {
+		lines.push(
+			`HERO-GoT evidence revision ${forest.hero.revision}; replan when a prediction is refuted or new evidence changes the best next probe:`,
+		);
+		for (const hypothesis of forest.hero.hypotheses)
+			lines.push(
+				`  ${hypothesis.tree} ${hypothesis.title} [${hypothesis.status}] priority ${hypothesis.priority}; expected: ${hypothesis.expectedObservation || "unspecified"}; actual: ${hypothesis.actualObservation ?? "unobserved"}; evidence: ${(hypothesis.evidenceRefs ?? []).join(", ") || "none"}`,
+			);
+		const failures = trees
+			.flatMap((tree) => Object.values(tree.records))
+			.filter((record) => record.kind === "exhaustion")
+			.sort((a, b) => b.ts - a.ts)
+			.slice(0, 12);
+		if (failures.length > 0) {
+			lines.push("reported failed attempts (not independently verified; avoid repeat work and test alternatives):");
+			for (const record of failures) lines.push(`  ${record.id} ${record.tree}: ${JSON.stringify(record.payload)}`);
+		}
+	}
 
 	// F13/F14 multi-slot mode: per-tree slot occupancy — every tree fills its
 	// own flag1..flagN; the run ends when every tree is complete. F25 auto
@@ -467,11 +504,14 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 		}
 	}
 
-	if ((forest.directions ?? []).length > 0) {
+	const mainDirections = (forest.directions ?? []).filter(
+		(direction) => direction.tree === undefined && direction.agent === undefined,
+	);
+	if (mainDirections.length > 0) {
 		lines.push("operator directions (explicit guidance; unseeded entries still require a reseeding pass):");
-		for (const direction of [...(forest.directions ?? [])].sort((a, b) => b.at - a.at).slice(0, 8)) {
+		for (const direction of [...mainDirections].sort((a, b) => b.at - a.at).slice(0, 8)) {
 			lines.push(
-				`  ${direction.id}${direction.tree ? ` for ${direction.tree}` : " globally"}${direction.seededAt === undefined ? " [unseeded]" : " [seeded]"}: ${direction.text}`,
+				`  ${direction.id}${direction.mainOnly ? " for main" : " globally"}${direction.seededAt === undefined ? " [unseeded]" : " [seeded]"}: ${direction.text}`,
 			);
 		}
 	}
@@ -569,16 +609,29 @@ export function forestDigest(forest: Forest, now: number, windowSec: number, fla
 export interface MainAgentDeps {
 	readonly worktree: string;
 	readonly runDir: string;
+	readonly execWorktree?: string;
 	readonly scope: ConfirmedScope;
 	readonly skills: readonly Skill[];
+	readonly preloadedSkills?: readonly Skill[];
 	readonly models: Models;
 	readonly model: Model<any>;
 	readonly budgets: Budgets;
+	readonly webSearch?: WebSearchSettings;
+	readonly heroMode?: boolean;
 	/** Tool-worker layer; docker workers replace the per-command container boundary. */
 	readonly workers?: ToolWorkerManager;
 	/** Live stream tap (web 实况 view): fired when the main harness is created/discarded. */
 	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
 	readonly onAgentHarnessClosed?: (agentID: string) => void;
+	readonly onAgentRetry?: (
+		ref: LiveAgentRef,
+		attempt: number,
+		maxAttempts: number,
+		delayMs: number,
+		reason: string,
+	) => void;
+	readonly onAgentFailure?: (ref: LiveAgentRef, reason: string) => void;
+	readonly signal?: AbortSignal;
 }
 
 interface MainHandle {
@@ -599,13 +652,12 @@ export class MainAgent {
 	private async harness(): Promise<MainHandle> {
 		if (this.handle) return this.handle;
 		const { deps } = this;
-		const workspaceDir = runWorkspaceDir(deps.runDir);
-		const workDir = agentWorkDir(deps.runDir, "scout");
+		const workspaceDir = deps.execWorktree ?? deps.worktree;
+		const workDir = agentWorkspaceDir(workspaceDir, deps.runDir, "scout");
 		await mkdir(workDir, { recursive: true });
 		const host = new NodeExecutionEnv({ cwd: workDir });
-		// Tool-worker layer (same rule as the tree agents): a docker worker
-		// is keyed by this challenge's workspace, never the shared worktree.
-		const worker = await deps.workers?.forWorkdir(workspaceDir);
+		const sourceDir = deps.workers === undefined ? undefined : await sharedSourceDir(deps.runDir, workspaceDir);
+		const worker = await deps.workers?.forWorkdir(workDir, deps.runDir, sourceDir);
 		const viaWorker = worker?.kind === "docker" ? worker : undefined;
 		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "main", "sessions");
@@ -639,10 +691,11 @@ export class MainAgent {
 			createSubmitSeedsTool(),
 			createPatrolDecisionTool(),
 			createLoadSkillTool(),
+			...createWebSearchTools<RunnerToolContext>(deps.webSearch),
 		];
 		const streamOptions: AgentHarnessStreamOptions = {
 			timeoutMs: deps.budgets.agentTurnTimeoutSec * 1000,
-			maxRetries: 1,
+			maxRetries: 0,
 		};
 		const handle: MainHandle = {
 			harness: new AgentHarness({
@@ -654,9 +707,10 @@ export class MainAgent {
 				systemPrompt: mainAgentSystemPrompt(
 					deps.scope,
 					deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
-					viaWorker === undefined
-						? executionWorkDir(deps.scope, workDir)
-						: workerContainerCwd(workspaceDir, workDir),
+					viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : workDir,
+					deps.heroMode === true,
+					viaWorker !== undefined,
+					deps.preloadedSkills,
 				),
 				streamOptions,
 				activeToolNames: [
@@ -668,10 +722,11 @@ export class MainAgent {
 					"submit_seeds",
 					"patrol_decision",
 					"load_skill",
+					...(deps.webSearch?.enabled ? ["web_search", "web_fetch"] : []),
 				],
 			}),
 		};
-		const policy = createPolicyHook(deps.scope);
+		const policy = createPolicyHook(deps.scope, () => [], { workspaceDir, ownDir: workDir });
 		handle.harness.on("tool_call", (event) => policy(event));
 		handle.harness.on("tool_result", (event) => {
 			if (event.toolName === "submit_seeds" || event.toolName === "patrol_decision") {
@@ -702,7 +757,11 @@ export class MainAgent {
 	 */
 	private async enterPhase(handle: MainHandle, phase: MainPhase, tools: readonly string[]): Promise<void> {
 		handle.phase = phase;
-		await handle.harness.setActiveTools([...tools]);
+		await handle.harness.setActiveTools(
+			this.deps.webSearch?.enabled
+				? [...tools]
+				: tools.filter((name) => name !== "web_search" && name !== "web_fetch"),
+		);
 	}
 
 	/**
@@ -717,15 +776,39 @@ export class MainAgent {
 	 */
 	private async turn(handle: MainHandle, promptText: string, expectedTool: string): Promise<unknown | undefined> {
 		handle.captured = undefined;
-		try {
-			await handle.harness.prompt(promptText);
-			// The hook mutates `captured` out of band; TS narrowed it to undefined
-			// at the reset above, so re-read it through the declared field type.
-			const captured = handle.captured as MainHandle["captured"];
-			if (captured?.toolName === expectedTool) return captured.details;
-			return undefined;
-		} catch {
-			return undefined;
+		for (let retry = 0; ; retry++) {
+			let idleTimedOut = false;
+			let reason: string | undefined;
+			try {
+				const message = await promptWithModelWatchdog(
+					handle.harness,
+					retry === 0
+						? promptText
+						: "Continue from the previous model interruption. Preserve completed work and submit the requested result.",
+					() => {
+						idleTimedOut = true;
+					},
+					Math.min(MODEL_IDLE_TIMEOUT_MS, this.deps.budgets.agentTurnTimeoutSec * 1000),
+				);
+				const captured = handle.captured as MainHandle["captured"];
+				if (captured?.toolName === expectedTool) return captured.details;
+				reason = idleTimedOut
+					? "model stream idle"
+					: message.stopReason === "error"
+						? message.errorMessage
+						: undefined;
+			} catch (error) {
+				reason = idleTimedOut ? "model stream idle" : error instanceof Error ? error.message : String(error);
+			}
+			if (reason === undefined) return undefined;
+			if (!retryableModelError(reason) || retry >= TRANSIENT_MODEL_RETRIES || this.deps.signal?.aborted) {
+				this.deps.onAgentFailure?.({ id: "main", role: "main" }, reason);
+				return undefined;
+			}
+			const attempt = retry + 1;
+			const delayMs = modelRetryDelayMs(attempt);
+			this.deps.onAgentRetry?.({ id: "main", role: "main" }, attempt, TRANSIENT_MODEL_RETRIES, delayMs, reason);
+			if (!(await waitForModelRetry(delayMs, this.deps.signal))) return undefined;
 		}
 	}
 
@@ -742,20 +825,28 @@ export class MainAgent {
 		options: { direction?: string; claimed?: readonly string[] },
 	): Promise<unknown | undefined> {
 		await this.enterPhase(handle, { kind: "scout", toolCalls: 0 }, SCOUT_TOOLS);
-		return this.turn(handle, renderSeedScoutTurn(this.deps.scope, this.deps.budgets, options), "submit_seeds");
+		return this.turn(
+			handle,
+			renderSeedScoutTurn(this.deps.scope, this.deps.budgets, { ...options, heroMode: this.deps.heroMode }),
+			"submit_seeds",
+		);
 	}
 
 	/**
-	 * The Router pass (§13.10.5): same session as the Scout, but only
-	 * submit_seeds is active — no further probing. `strict` is the §14.17
-	 * re-ask after an empty answer and never restores the recon tools.
+	 * The Router pass (§13.10.5): same session as the Scout, with submit_seeds
+	 * and optional web references. Local reconnaissance tools stay disabled.
+	 * `strict` is the §14.17 re-ask after an empty answer.
 	 */
 	private async runRouter(
 		handle: MainHandle,
 		options: { strict?: boolean; direction?: string },
 	): Promise<unknown | undefined> {
 		await this.enterPhase(handle, { kind: "router" }, ROUTER_TOOLS);
-		return this.turn(handle, renderSeedRouteTurn(this.deps.scope, this.deps.budgets, options), "submit_seeds");
+		return this.turn(
+			handle,
+			renderSeedRouteTurn(this.deps.scope, this.deps.budgets, { ...options, heroMode: this.deps.heroMode }),
+			"submit_seeds",
+		);
 	}
 
 	/**
@@ -791,7 +882,7 @@ export class MainAgent {
 	async patrolDecision(digest: string): Promise<ParsedPatrolDecision | undefined> {
 		const handle = await this.harness();
 		await this.enterPhase(handle, { kind: "patrol" }, PATROL_TOOLS);
-		const details = await this.turn(handle, renderPatrolTurn(digest), "patrol_decision");
+		const details = await this.turn(handle, renderPatrolTurn(digest, this.deps.heroMode), "patrol_decision");
 		if (details === undefined) return undefined;
 		return parsePatrolDecision(details);
 	}

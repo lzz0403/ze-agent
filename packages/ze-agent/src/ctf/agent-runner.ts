@@ -15,11 +15,20 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { agentWorkDir } from "./blackboard.ts";
+import { existsSync, realpathSync } from "node:fs";
+import { mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import type { WebSearchSettings } from "./config.ts";
 import { createIsolatedBashTool, executionWorkDir } from "./container-boundary.ts";
 import type { ConfirmedScope } from "./intake.ts";
+import {
+	MODEL_IDLE_TIMEOUT_MS,
+	modelRetryDelayMs,
+	promptWithModelWatchdog,
+	retryableModelError,
+	TRANSIENT_MODEL_RETRIES,
+	waitForModelRetry,
+} from "./model-health.ts";
 import { type SubmitTurnResultInput, SubmitTurnResultSchema } from "./output.ts";
 import {
 	AgentHarness,
@@ -40,13 +49,14 @@ import {
 	Type,
 	type Usage,
 } from "./pi.ts";
-import { treeAgentSystemPrompt } from "./prompts.ts";
+import { primarySolverSystemPrompt, treeAgentSystemPrompt } from "./prompts.ts";
 import { WorkerExecutionEnv } from "./tool-worker/env.ts";
 import type { ToolWorkerManager } from "./tool-worker/manager.ts";
-import { runWorkspaceDir, workerContainerCwd } from "./tool-worker/workspace.ts";
+import { agentWorkspaceDir, sharedSourceDir } from "./tool-worker/workspace.ts";
 import { safeArtifactPath } from "./tree/paths.ts";
-import type { Budgets, TreeAgent } from "./tree/types.ts";
+import type { BlackboardRecord, Budgets, SharedFactPayload, TreeAgent } from "./tree/types.ts";
 import type { LiveAgentRef } from "./web/live.ts";
+import { createWebSearchTools } from "./web-search.ts";
 
 // ---------------------------------------------------------------------------
 // toolContext shared by every engine tool (§13.6)
@@ -85,21 +95,46 @@ export function createSubmitTurnResultTool(): CtfTool<typeof SubmitTurnResultSch
 	};
 }
 
-const LoadSkillSchema = Type.Object({ name: Type.String({ description: "Skill name from the system prompt index" }) });
+const LoadSkillSchema = Type.Object({
+	name: Type.String({ description: "Skill name from the system prompt index" }),
+	path: Type.Optional(Type.String({ description: "Optional file path relative to that skill's SKILL.md directory" })),
+});
 
 /** §13.7: pull one skill body on demand — unloaded skills cost no context. */
-export function createLoadSkillTool(): CtfTool<typeof LoadSkillSchema, { name: string; found: boolean }> {
+export function createLoadSkillTool(): CtfTool<
+	typeof LoadSkillSchema,
+	{ name: string; found: boolean; path?: string }
+> {
 	return {
 		name: "load_skill",
 		label: "Load skill",
 		description:
-			"Load the full body of one skill from your library by name (see the skill index in your system prompt).",
+			"Load a skill by name, or read one of its referenced text attachments with a path relative to its SKILL.md directory.",
 		parameters: LoadSkillSchema,
 		execute: async (_toolCallId, params, _signal, _onUpdate, context) => {
 			const skill = context.skills.find((entry) => entry.name === params.name);
 			if (!skill) {
 				const available = context.skills.map((entry) => entry.name).join(", ") || "(none)";
 				throw new Error(`no skill named "${params.name}" — available: ${available}`);
+			}
+			if (params.path !== undefined) {
+				const root = dirname(skill.filePath);
+				const path = resolve(root, params.path);
+				if (!within(root, path) || path === root)
+					throw new Error("skill attachment path escapes its skill directory");
+				const info = await stat(path);
+				if (!info.isFile() || info.size > 256 * 1024)
+					throw new Error("skill attachment must be a text file under 256 KiB");
+				const content = await readFile(path, "utf8");
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `<skill-file name="${skill.name}" path="${params.path}">\n${content}\n</skill-file>`,
+						},
+					],
+					details: { name: skill.name, found: true, path: params.path },
+				};
 			}
 			return {
 				content: [
@@ -151,7 +186,48 @@ export function createSaveArtifactTool(): CtfTool<typeof SaveArtifactSchema, { p
 
 const CTF_PATH_PATTERN = /(^|[\s/\\"'`])\.ctf([/\\]|$)/;
 
-type ScopeMatcher = { kind: "host"; host: string } | { kind: "cidr"; base: number; mask: number };
+export interface AgentWorkspaceAccess {
+	readonly workspaceDir: string;
+	readonly ownDir: string;
+	readonly proofDir?: string;
+}
+
+function canonicalTarget(path: string): string {
+	let parent = resolve(path);
+	const missing: string[] = [];
+	while (!existsSync(parent)) {
+		const next = dirname(parent);
+		if (next === parent) break;
+		missing.unshift(basename(parent));
+		parent = next;
+	}
+	return resolve(existsSync(parent) ? realpathSync(parent) : parent, ...missing);
+}
+
+function within(root: string, path: string): boolean {
+	const base = process.platform === "win32" ? canonicalTarget(root).toLowerCase() : canonicalTarget(root);
+	const candidate = process.platform === "win32" ? canonicalTarget(path).toLowerCase() : canonicalTarget(path);
+	return candidate === base || candidate.startsWith(`${base}${sep}`);
+}
+
+function workspacePathAllowed(path: string, tool: string, access: AgentWorkspaceAccess): boolean {
+	const target = resolve(access.ownDir, path);
+	if (within(access.ownDir, target)) return true;
+	if (tool === "read" && access.proofDir !== undefined && within(access.proofDir, target)) {
+		const first = relative(canonicalTarget(access.proofDir), canonicalTarget(target)).split(sep)[0];
+		return ["exploit", "mirror", "source", "local-lab"].includes(first);
+	}
+	if (tool !== "read" || !within(access.workspaceDir, target)) return false;
+	const first = relative(canonicalTarget(access.workspaceDir), canonicalTarget(target)).split(sep)[0];
+	return first !== "agent-runs" && !/^(?:t\d+|scout|verify|writeup)树$/i.test(first);
+}
+
+type ScopeMatcher = { kind: "host"; host: string; port?: number } | { kind: "cidr"; base: number; mask: number };
+
+interface NetworkEndpoint {
+	readonly host: string;
+	readonly port?: number;
+}
 
 function ipv4ToInt(ip: string): number | undefined {
 	const parts = ip.split(".");
@@ -165,9 +241,33 @@ function ipv4ToInt(ip: string): number | undefined {
 	return value >>> 0;
 }
 
-/** Compile the confirmed scope into host/CIDR matchers (target included). */
-export function scopeMatchers(scope: ConfirmedScope): ScopeMatcher[] {
-	const entries = [...(scope.target !== undefined ? [scope.target] : []), ...scope.allowed];
+function defaultUrlPort(protocol: string): number | undefined {
+	if (protocol === "http:") return 80;
+	if (protocol === "https:") return 443;
+	if (protocol === "ftp:") return 21;
+	if (protocol === "ssh:") return 22;
+	return undefined;
+}
+
+function scopeEntryEndpoint(raw: string): NetworkEndpoint | undefined {
+	const entry = raw.trim().toLowerCase().replace(/\.$/, "");
+	if (entry === "" || (!entry.includes("://") && entry.includes("/"))) return undefined;
+	try {
+		const url = new URL(entry.includes("://") ? entry : `http://${entry}`);
+		const port =
+			url.port === "" ? (entry.includes("://") ? defaultUrlPort(url.protocol) : undefined) : Number(url.port);
+		return {
+			host: url.hostname.toLowerCase().replace(/\.$/, ""),
+			...(port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535 ? { port } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** Compile the confirmed scope into host/port/CIDR matchers (target included). */
+export function scopeMatchers(scope: ConfirmedScope, runtimeAllowed: readonly string[] = []): ScopeMatcher[] {
+	const entries = [...(scope.target !== undefined ? [scope.target] : []), ...scope.allowed, ...runtimeAllowed];
 	const matchers: ScopeMatcher[] = [];
 	for (const raw of entries) {
 		const entry = raw.trim().toLowerCase().replace(/\.$/, "");
@@ -182,13 +282,8 @@ export function scopeMatchers(scope: ConfirmedScope): ScopeMatcher[] {
 			}
 			continue;
 		}
-		let host = entry;
-		try {
-			host = new URL(entry.includes("://") ? entry : `http://${entry}`).hostname.toLowerCase();
-		} catch {
-			// not URL-shaped — keep the raw entry as a host literal
-		}
-		if (host) matchers.push({ kind: "host", host });
+		const endpoint = scopeEntryEndpoint(entry);
+		if (endpoint !== undefined) matchers.push({ kind: "host", ...endpoint });
 	}
 	return matchers;
 }
@@ -201,6 +296,20 @@ export function hostAllowed(host: string, matchers: readonly ScopeMatcher[]): bo
 			if (normalized === matcher.host || normalized.endsWith(`.${matcher.host}`)) return true;
 		} else if (ip !== undefined) {
 			if ((ip & matcher.mask) === matcher.base) return true;
+		}
+	}
+	return false;
+}
+
+function endpointAllowed(endpoint: NetworkEndpoint, matchers: readonly ScopeMatcher[]): boolean {
+	const normalized = endpoint.host.trim().toLowerCase().replace(/\.$/, "");
+	const ip = ipv4ToInt(normalized);
+	for (const matcher of matchers) {
+		if (matcher.kind === "host") {
+			if (normalized !== matcher.host && !normalized.endsWith(`.${matcher.host}`)) continue;
+			if (matcher.port === undefined || matcher.port === endpoint.port) return true;
+		} else if (ip !== undefined && (ip & matcher.mask) === matcher.base) {
+			return true;
 		}
 	}
 	return false;
@@ -291,19 +400,76 @@ export function extractHosts(command: string): string[] {
 	return [...hosts];
 }
 
+function commandEndpoints(command: string): NetworkEndpoint[] {
+	const endpoints = new Map<string, NetworkEndpoint>();
+	const add = (host: string, port?: number) => {
+		const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+		if (normalized === "") return;
+		const endpoint = { host: normalized, ...(port !== undefined ? { port } : {}) };
+		endpoints.set(`${normalized}:${port ?? "*"}`, endpoint);
+	};
+	for (const match of command.matchAll(/[a-z][a-z0-9+.-]*:\/\/[^\s"']+/gi)) {
+		try {
+			const url = new URL(match[0]);
+			const port = url.port === "" ? defaultUrlPort(url.protocol) : Number(url.port);
+			add(url.hostname, port);
+		} catch {
+			// malformed URLs are handled by the remaining host extraction
+		}
+	}
+	for (const match of command.matchAll(/\b((?:\d{1,3}\.){3}\d{1,3}|[a-z0-9][a-z0-9.-]*\.[a-z]{2,}):(\d{1,5})\b/gi)) {
+		const port = Number(match[2]);
+		if (port >= 1 && port <= 65535) add(match[1], port);
+	}
+	const firstWord = (command.trim().split(/\s+/, 1)[0] ?? "").replace(/^.*\//, "").toLowerCase();
+	let toolPort: number | undefined;
+	if (firstWord === "ssh" || firstWord === "nmap" || firstWord === "masscan" || firstWord === "rustscan") {
+		const match = /(?:^|\s)-p\s*(\d{1,5})(?:\s|$)/i.exec(command);
+		if (match !== null) toolPort = Number(match[1]);
+		else if (firstWord === "ssh") toolPort = 22;
+	} else if (firstWord === "ftp") toolPort = 21;
+	else if (firstWord === "telnet") toolPort = 23;
+	if (firstWord === "nc" || firstWord === "ncat" || firstWord === "telnet") {
+		for (const host of extractHosts(command)) {
+			const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const match = new RegExp(`${escaped}\\s+(\\d{1,5})(?:\\s|$)`, "i").exec(command);
+			if (match !== null) toolPort = Number(match[1]);
+		}
+	}
+	for (const host of extractHosts(command)) {
+		const alreadySpecific = [...endpoints.values()].some((endpoint) => endpoint.host === host);
+		if (alreadySpecific) continue;
+		const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const adjacent = new RegExp(`${escaped}\\s+(\\d{1,5})(?:\\s|$)`, "i").exec(command);
+		const adjacentPort = adjacent === null ? undefined : Number(adjacent[1]);
+		add(host, adjacentPort !== undefined && adjacentPort <= 65535 ? adjacentPort : toolPort);
+	}
+	return [...endpoints.values()];
+}
+
 /** Out-of-scope block reason, or undefined when every host is in scope. */
-export function scopeViolation(command: string, scope: ConfirmedScope): string | undefined {
+export function scopeViolation(
+	command: string,
+	scope: ConfirmedScope,
+	runtimeAllowed: readonly string[] = [],
+): string | undefined {
 	if (scope.target === undefined) {
 		// No explicit target: the challenge description is the scope document —
 		// the agent derives the target from it. §17 only gates DEFINED scopes.
 		return undefined;
 	}
-	const matchers = scopeMatchers(scope);
-	for (const host of extractHosts(command)) {
-		if (!hostAllowed(host, matchers)) {
-			return `out-of-scope host "${host}" — the confirmed scope only covers ${[
+	const matchers = scopeMatchers(scope, runtimeAllowed);
+	const denied = (scope.denied ?? []).flatMap((entry) => scopeMatchers({ ...scope, target: entry, allowed: [] }));
+	for (const endpoint of commandEndpoints(command)) {
+		if (hostAllowed(endpoint.host, denied)) {
+			return `out-of-scope host "${endpoint.host}" — it belongs to another platform challenge (§17)`;
+		}
+		if (!endpointAllowed(endpoint, matchers)) {
+			const rendered = `${endpoint.host}${endpoint.port === undefined ? "" : `:${endpoint.port}`}`;
+			return `out-of-scope endpoint "${rendered}" — the confirmed scope only covers ${[
 				...(scope.target !== undefined ? [scope.target] : []),
 				...scope.allowed,
+				...runtimeAllowed,
 			].join(", ")} (§17)`;
 		}
 	}
@@ -321,6 +487,8 @@ const DANGEROUS_PATTERNS: readonly { pattern: RegExp; reason: string }[] = [
 /** The §13.6 policy layer, one `tool_call` hook per tree-agent harness. */
 export function createPolicyHook(
 	scope: ConfirmedScope,
+	runtimeAllowed: () => readonly string[] = () => [],
+	access?: AgentWorkspaceAccess,
 ): (event: { toolName: string; input: Record<string, unknown> }) => { block: boolean; reason: string } | undefined {
 	return (event) => {
 		if (event.toolName === "bash") {
@@ -331,14 +499,23 @@ export function createPolicyHook(
 			for (const { pattern, reason } of DANGEROUS_PATTERNS) {
 				if (pattern.test(command)) return { block: true, reason: `dangerous command denied: ${reason}` };
 			}
-			const violation = scopeViolation(command, scope);
+			const violation = scopeViolation(command, scope, runtimeAllowed());
 			if (violation) return { block: true, reason: violation };
 			return undefined;
 		}
 		if (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit") {
 			const path = String(event.input.path ?? "");
-			if (CTF_PATH_PATTERN.test(path)) {
+			if (
+				CTF_PATH_PATTERN.test(path) &&
+				!(access !== undefined && workspacePathAllowed(path, event.toolName, access))
+			) {
 				return { block: true, reason: "blackboard files under .ctf/ are off-limits to agents (§14.4)" };
+			}
+			if (access !== undefined && !workspacePathAllowed(path, event.toolName, access)) {
+				return {
+					block: true,
+					reason: "agent files are private; read source workspace or use your own tree/agent directory",
+				};
 			}
 		}
 		return undefined;
@@ -357,11 +534,13 @@ export type TurnOutcome =
 			readonly rejections: readonly string[];
 			readonly toolEvidence: readonly CapturedToolEvidence[];
 	  }
-	| { readonly type: "parseFailure"; readonly reason: string }
-	| { readonly type: "infraFailure"; readonly reason: string };
+	| { readonly type: "parseFailure"; readonly reason: string; readonly toolEvidence: readonly CapturedToolEvidence[] }
+	| { readonly type: "infraFailure"; readonly reason: string; readonly toolEvidence: readonly CapturedToolEvidence[] };
 
 export interface SubmissionValidation {
 	readonly rejections: readonly string[];
+	/** A valid flag proof may end the turn even when unrelated records were rejected. */
+	readonly accept?: boolean;
 }
 
 export interface CapturedToolEvidence {
@@ -371,6 +550,14 @@ export interface CapturedToolEvidence {
 	readonly outputSha256: string;
 	readonly isError: boolean;
 	readonly fullOutputPath?: string;
+	readonly runID?: string;
+	readonly exerciseId?: string;
+}
+
+const EVIDENCE_CHUNK_BYTES = 128 * 1024;
+
+function redactEvidence(value: string): string {
+	return value.replace(/(authorization|token|password|passwd|secret|cookie)(["'\s:=]+)[^\s,"'}]+/gi, "$1$2[REDACTED]");
 }
 
 export type ValidateSubmission = (details: unknown) => SubmissionValidation;
@@ -393,11 +580,17 @@ export interface AgentHandle {
 export interface AgentRunnerDeps {
 	readonly worktree: string;
 	readonly runDir: string;
+	readonly execWorktree?: string;
 	readonly scope: ConfirmedScope;
 	readonly skills: readonly Skill[];
+	readonly preloadedSkills?: readonly Skill[];
 	readonly models: Models;
 	readonly model: Model<any>;
+	/** The solo stage uses the main model; HERO tree agents keep the tree model. */
+	readonly primarySolverModel?: Model<any>;
+	readonly primarySolver?: boolean;
 	readonly budgets: Budgets;
+	readonly webSearch?: WebSearchSettings;
 	/** Tool-worker layer; docker workers replace the per-command container boundary. */
 	readonly workers?: ToolWorkerManager;
 	/** System prompt override (tests); defaults to treeAgentSystemPrompt. */
@@ -407,14 +600,69 @@ export interface AgentRunnerDeps {
 	/** Live stream tap (web 实况 view): fired when an agent harness is created/discarded. */
 	readonly onAgentHarness?: (ref: LiveAgentRef, harness: AgentHarness<any>) => void;
 	readonly onAgentHarnessClosed?: (agentID: string) => void;
+	readonly onAgentRetry?: (
+		ref: LiveAgentRef,
+		attempt: number,
+		maxAttempts: number,
+		delayMs: number,
+		reason: string,
+	) => void;
+	readonly onAgentFailure?: (ref: LiveAgentRef, reason: string) => void;
+	readonly signal?: AbortSignal;
 }
 
 export class AgentRunner {
 	private readonly handles = new Map<string, AgentHandle>();
 	private readonly deps: AgentRunnerDeps;
+	private readonly runtimeAllowed = new Set<string>();
+	private readonly discoveredAssets = new Map<string, string>();
 
 	constructor(deps: AgentRunnerDeps) {
 		this.deps = deps;
+	}
+
+	/** Promote only evidence-backed pentest routes whose source is already authorized. */
+	authorizeDiscoveredScope(records: readonly BlackboardRecord[]): string[] {
+		if (this.deps.scope.category !== "pentest") return [];
+		for (const record of records) {
+			if (record.kind !== "fact") continue;
+			const fact = record.payload as unknown as SharedFactPayload;
+			if (fact.factType !== "asset" || fact.address === undefined) continue;
+			if (scopeEntryEndpoint(fact.address) !== undefined) this.discoveredAssets.set(fact.subject, fact.address);
+		}
+		const added: string[] = [];
+		let changed = true;
+		while (changed) {
+			changed = false;
+			const allowedMatchers = scopeMatchers(this.deps.scope, [...this.runtimeAllowed]);
+			const deniedMatchers = (this.deps.scope.denied ?? []).flatMap((entry) =>
+				scopeMatchers({ ...this.deps.scope, target: entry, allowed: [] }),
+			);
+			for (const record of records) {
+				if (record.kind !== "fact") continue;
+				const fact = record.payload as unknown as SharedFactPayload;
+				if (fact.factType !== "route" || !["reachable", "proxies-to"].includes(fact.relation ?? "")) continue;
+				const fromValue = fact.from === undefined ? undefined : (this.discoveredAssets.get(fact.from) ?? fact.from);
+				const from = fromValue === undefined ? undefined : scopeEntryEndpoint(fromValue);
+				if (from === undefined || !endpointAllowed(from, allowedMatchers)) continue;
+				const destination =
+					fact.to === undefined ? undefined : (this.discoveredAssets.get(fact.to) ?? fact.to).trim();
+				if (destination === undefined || destination === "") continue;
+				const endpoint = scopeEntryEndpoint(destination);
+				if (endpoint !== undefined && hostAllowed(endpoint.host, deniedMatchers)) continue;
+				const candidate = /^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(destination) ? destination : endpoint?.host;
+				if (
+					candidate === undefined ||
+					scopeMatchers({ ...this.deps.scope, target: candidate, allowed: [] }).length === 0
+				)
+					continue;
+				if (this.runtimeAllowed.has(candidate)) continue;
+				this.runtimeAllowed.add(candidate);
+				added.push(candidate);
+				changed = true;
+			}
+		}
+		return added;
 	}
 
 	/** Persistent harness per agent (§14.1); created on first use. */
@@ -426,17 +674,43 @@ export class AgentRunner {
 		return handle;
 	}
 
+	private async evidenceSnapshot(handle: AgentHandle): Promise<CapturedToolEvidence[]> {
+		return Promise.all(
+			handle.toolEvidence.map(async (evidence) => {
+				if (evidence.fullOutputPath === undefined) return evidence;
+				try {
+					const info = await stat(evidence.fullOutputPath);
+					const file = await open(evidence.fullOutputPath, "r");
+					try {
+						const first = Buffer.alloc(Math.min(EVIDENCE_CHUNK_BYTES, info.size));
+						const firstRead = await file.read(first, 0, first.length, 0);
+						let text = first.subarray(0, firstRead.bytesRead).toString("utf8");
+						if (info.size > EVIDENCE_CHUNK_BYTES) {
+							const tailSize = Math.min(EVIDENCE_CHUNK_BYTES, info.size - EVIDENCE_CHUNK_BYTES);
+							const tail = Buffer.alloc(tailSize);
+							const tailRead = await file.read(tail, 0, tail.length, Math.max(0, info.size - tailSize));
+							text += `\n[... ${info.size - firstRead.bytesRead - tailRead.bytesRead} bytes omitted ...]\n`;
+							text += tail.subarray(0, tailRead.bytesRead).toString("utf8");
+						}
+						return { ...evidence, outputPreview: redactEvidence(text) };
+					} finally {
+						await file.close();
+					}
+				} catch {
+					return evidence;
+				}
+			}),
+		);
+	}
+
 	private async createHarness(agent: TreeAgent, sessionId: string): Promise<AgentHandle> {
 		const { deps } = this;
-		const workspaceDir = runWorkspaceDir(deps.runDir);
-		// F17: every role keeps its own default cwd inside the run workspace.
-		const workDir = agentWorkDir(deps.runDir, agent.id);
+		const workspaceDir = deps.execWorktree ?? deps.worktree;
+		const workDir = agentWorkspaceDir(workspaceDir, deps.runDir, agent.id);
 		await mkdir(workDir, { recursive: true });
 		const host = new NodeExecutionEnv({ cwd: workDir });
-		// Tool-worker layer: when a docker worker is enabled, bash executes inside
-		// one long-lived container for this challenge run. Other challenges have
-		// different workspace keys and therefore different containers.
-		const worker = await deps.workers?.forWorkdir(workspaceDir);
+		const sourceDir = deps.workers === undefined ? undefined : await sharedSourceDir(deps.runDir, workspaceDir);
+		const worker = await deps.workers?.forWorkdir(workDir, deps.runDir, sourceDir);
 		const viaWorker = worker?.kind === "docker" ? worker : undefined;
 		const env: ExecutionEnv = viaWorker === undefined ? host : new WorkerExecutionEnv(host, viaWorker);
 		const sessionsRoot = join(deps.runDir, "trees", agent.tree, "sessions");
@@ -464,30 +738,34 @@ export class AgentRunner {
 			createSubmitTurnResultTool(),
 			createLoadSkillTool(),
 			createSaveArtifactTool(),
+			...createWebSearchTools<RunnerToolContext>(deps.webSearch),
 		];
 		const streamOptions: AgentHarnessStreamOptions = {
 			timeoutMs: deps.budgets.agentTurnTimeoutSec * 1000,
-			maxRetries: 1,
+			maxRetries: 0,
+		};
+		const primarySolver = deps.primarySolver === true && agent.id === "t1/a0";
+		const promptContext = {
+			agentID: agent.id,
+			lineage: agent.lineage,
+			scope: deps.scope,
+			skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
+			preloadedSkills: deps.preloadedSkills,
+			workDir: viaWorker === undefined ? executionWorkDir(deps.scope, workDir) : workDir,
+			containerized: viaWorker !== undefined,
 		};
 		const systemPrompt = deps.systemPromptFor
 			? deps.systemPromptFor(agent)
-			: treeAgentSystemPrompt({
-					agentID: agent.id,
-					lineage: agent.lineage,
-					scope: deps.scope,
-					skills: deps.skills.map((skill) => ({ name: skill.name, description: skill.description })),
-					workDir:
-						viaWorker === undefined
-							? executionWorkDir(deps.scope, workDir)
-							: workerContainerCwd(workspaceDir, workDir),
-				});
+			: primarySolver
+				? primarySolverSystemPrompt(promptContext)
+				: treeAgentSystemPrompt(promptContext);
 
 		const handle: AgentHandle = {
 			agentID: agent.id,
 			harness: new AgentHarness({
 				session,
 				models: deps.models,
-				model: deps.model,
+				model: primarySolver ? (deps.primarySolverModel ?? deps.model) : deps.model,
 				tools,
 				toolContext,
 				systemPrompt,
@@ -500,28 +778,23 @@ export class AgentRunner {
 			toolEvidence: [],
 		};
 
-		const policy = createPolicyHook(deps.scope);
+		const policy = createPolicyHook(deps.scope, () => [...this.runtimeAllowed], { workspaceDir, ownDir: workDir });
 		handle.harness.on("tool_call", (event) => policy(event));
 		handle.harness.on("tool_result", (event) => {
 			if (event.toolName !== "submit_turn_result" && event.toolName !== "load_skill") {
-				const redact = (value: string) =>
-					value
-						.replace(
-							/(authorization|token|password|passwd|secret|cookie)(["'\s:=]+)[^\s,"'}]+/gi,
-							"$1$2[REDACTED]",
-						)
-						.slice(0, 2048);
 				const output = event.content
 					.map((item) => (item.type === "text" ? item.text : "[image output]"))
 					.join("\n");
 				const details = event.details as { fullOutputPath?: unknown } | undefined;
 				handle.toolEvidence.push({
 					tool: event.toolName,
-					input: redact(JSON.stringify(event.input)).slice(0, 1024),
-					outputPreview: redact(output),
+					input: redactEvidence(JSON.stringify(event.input)).slice(0, 1024),
+					outputPreview: redactEvidence(output).slice(0, 64 * 1024),
 					outputSha256: createHash("sha256").update(output).digest("hex"),
 					isError: event.isError,
 					...(typeof details?.fullOutputPath === "string" ? { fullOutputPath: details.fullOutputPath } : {}),
+					runID: deps.runDir.split(/[\\/]/).pop() ?? deps.runDir,
+					...(deps.scope.platformExerciseId !== undefined ? { exerciseId: deps.scope.platformExerciseId } : {}),
 				});
 			}
 			if (event.toolName !== "submit_turn_result") return undefined;
@@ -529,7 +802,8 @@ export class AgentRunner {
 			handle.submitCount++;
 			const validation = handle.validateSubmission?.(event.details) ?? { rejections: [] };
 			handle.rejections = validation.rejections;
-			if (validation.rejections.length === 0 || handle.submitCount >= 3) return { terminate: true };
+			if (validation.accept === true || validation.rejections.length === 0 || handle.submitCount >= 3)
+				return { terminate: true };
 			return {
 				content: [
 					{
@@ -543,7 +817,7 @@ export class AgentRunner {
 				terminate: false,
 			};
 		});
-		deps.onAgentHarness?.({ id: agent.id, tree: agent.tree, role: "tree" }, handle.harness);
+		deps.onAgentHarness?.({ id: agent.id, tree: agent.tree, role: primarySolver ? "main" : "tree" }, handle.harness);
 		return handle;
 	}
 
@@ -567,6 +841,7 @@ export class AgentRunner {
 		handle.toolEvidence = [];
 		handle.timeoutAbortFailure = undefined;
 		let timedOut = false;
+		let idleTimedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			// shutdown may win this race. abort() then rejects with invalid_state;
@@ -580,10 +855,22 @@ export class AgentRunner {
 		}, effectiveTimeout);
 		handle.turnTimer = timer;
 		try {
-			let message = await handle.harness.prompt(promptText);
+			let message = await promptWithModelWatchdog(
+				handle.harness,
+				promptText,
+				() => {
+					idleTimedOut = true;
+				},
+				Math.min(MODEL_IDLE_TIMEOUT_MS, effectiveTimeout),
+			);
 			if (handle.captured === undefined && message.stopReason === "stop") {
-				message = await handle.harness.prompt(
+				message = await promptWithModelWatchdog(
+					handle.harness,
 					"You ended without submit_turn_result. Call submit_turn_result now with what you have; empty collections are allowed.",
+					() => {
+						idleTimedOut = true;
+					},
+					Math.min(MODEL_IDLE_TIMEOUT_MS, effectiveTimeout),
 				);
 			}
 			if (handle.captured !== undefined) {
@@ -592,27 +879,43 @@ export class AgentRunner {
 					details: handle.captured as SubmitTurnResultInput,
 					usage: message.usage,
 					rejections: handle.rejections,
-					toolEvidence: [...handle.toolEvidence],
+					toolEvidence: await this.evidenceSnapshot(handle),
 				};
 			}
 			if (message.stopReason === "error") {
-				return { type: "infraFailure", reason: message.errorMessage ?? "provider error" };
+				return {
+					type: "infraFailure",
+					reason: idleTimedOut
+						? `model stream idle for ${Math.min(MODEL_IDLE_TIMEOUT_MS, effectiveTimeout)}ms`
+						: (message.errorMessage ?? "provider error"),
+					toolEvidence: await this.evidenceSnapshot(handle),
+				};
 			}
 			if (message.stopReason === "aborted") {
 				const abortFailure = handle.timeoutAbortFailure;
 				return {
 					type: "infraFailure",
-					reason: timedOut
-						? `turn timeout after ${effectiveTimeout}ms (§14.15)${abortFailure === undefined ? "" : `; abort failed: ${abortFailure}`}`
-						: "turn aborted",
+					reason: idleTimedOut
+						? `model stream idle for ${Math.min(MODEL_IDLE_TIMEOUT_MS, effectiveTimeout)}ms`
+						: timedOut
+							? `turn timeout after ${effectiveTimeout}ms (§14.15)${abortFailure === undefined ? "" : `; abort failed: ${abortFailure}`}`
+							: "turn aborted",
+					toolEvidence: await this.evidenceSnapshot(handle),
 				};
 			}
 			return {
 				type: "parseFailure",
 				reason: `turn ended without submit_turn_result (stopReason "${message.stopReason}") — §14.14`,
+				toolEvidence: await this.evidenceSnapshot(handle),
 			};
 		} catch (error) {
-			return { type: "infraFailure", reason: (error as Error).message };
+			return {
+				type: "infraFailure",
+				reason: idleTimedOut
+					? `model stream idle for ${Math.min(MODEL_IDLE_TIMEOUT_MS, effectiveTimeout)}ms`
+					: (error as Error).message,
+				toolEvidence: await this.evidenceSnapshot(handle),
+			};
 		} finally {
 			clearTimeout(timer);
 			if (handle.turnTimer === timer) handle.turnTimer = undefined;
@@ -622,10 +925,9 @@ export class AgentRunner {
 	}
 
 	/**
-	 * The §14.14 respawn loop: on parse/infra failure the turn is retried in a
-	 * FRESH harness for the same idea (the failed session is discarded, its
-	 * file kept for forensics), up to budgets.maxAgentRespawns. The idea's
-	 * status is never touched — failure is not exhaustion (§5.5).
+	 * Retry transient provider failures on the same session with backoff. Other
+	 * failed turns use the bounded compaction/respawn budget. Failure never
+	 * counts as an exhaustion report (§5.5).
 	 */
 	async runAgentTurn(
 		agent: TreeAgent,
@@ -634,14 +936,59 @@ export class AgentRunner {
 		validateSubmission?: ValidateSubmission,
 	): Promise<{ outcome: TurnOutcome; respawns: number }> {
 		const handle = await this.handleFor(agent);
-		for (let respawns = 0; ; respawns++) {
+		const recoveredEvidence: CapturedToolEvidence[] = [];
+		let respawns = 0;
+		let transientRetries = 0;
+		for (;;) {
 			const attemptPrompt =
-				respawns === 0
-					? promptText
-					: "Continue from the compacted session after the failed attempt. Work only on the most valuable half of the remaining scope, preserve prior evidence, and submit partial results early with submit_turn_result.";
-			const outcome = await this.runTurn(handle, attemptPrompt, timeoutMs, validateSubmission);
-			if (outcome.type === "records" || respawns >= this.deps.budgets.maxAgentRespawns) {
-				if (outcome.type !== "records") this.discardHandle(agent.id);
+				transientRetries > 0 && respawns === 0
+					? "Continue from the interrupted model request. Preserve completed tools and evidence, and submit partial results early with submit_turn_result."
+					: respawns === 0
+						? promptText
+						: "Continue from the compacted session after the failed attempt. Work only on the most valuable half of the remaining scope, preserve prior evidence, and submit partial results early with submit_turn_result.";
+			const current = await this.runTurn(handle, attemptPrompt, timeoutMs, validateSubmission);
+			recoveredEvidence.push(...current.toolEvidence);
+			const outcome: TurnOutcome = { ...current, toolEvidence: [...recoveredEvidence] };
+			if (
+				outcome.type === "infraFailure" &&
+				retryableModelError(outcome.reason) &&
+				transientRetries < TRANSIENT_MODEL_RETRIES &&
+				!this.deps.signal?.aborted
+			) {
+				transientRetries++;
+				const delayMs = modelRetryDelayMs(transientRetries);
+				this.deps.onAgentRetry?.(
+					{
+						id: agent.id,
+						tree: agent.tree,
+						role: this.deps.primarySolver && agent.id === "t1/a0" ? "main" : "tree",
+					},
+					transientRetries,
+					TRANSIENT_MODEL_RETRIES,
+					delayMs,
+					outcome.reason,
+				);
+				if (await waitForModelRetry(delayMs, this.deps.signal)) continue;
+			}
+			if (
+				outcome.type === "records" ||
+				(outcome.type === "infraFailure" &&
+					retryableModelError(outcome.reason) &&
+					transientRetries >= TRANSIENT_MODEL_RETRIES) ||
+				respawns >= this.deps.budgets.maxAgentRespawns ||
+				this.deps.signal?.aborted
+			) {
+				if (outcome.type !== "records") {
+					this.deps.onAgentFailure?.(
+						{
+							id: agent.id,
+							tree: agent.tree,
+							role: this.deps.primarySolver && agent.id === "t1/a0" ? "main" : "tree",
+						},
+						outcome.reason,
+					);
+					this.discardHandle(agent.id);
+				}
 				return { outcome, respawns };
 			}
 			try {
@@ -651,6 +998,7 @@ export class AgentRunner {
 			} catch {
 				// Best effort: short or failed sessions may have nothing compactable.
 			}
+			respawns++;
 		}
 	}
 

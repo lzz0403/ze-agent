@@ -84,6 +84,21 @@ describe("resolveBudgets precedence (§9: CLI > ze-agentdev.json > defaults)", (
 });
 
 describe("validation", () => {
+	it("keeps web search configuration independent of the model API", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({
+				api: "openai",
+				webSearch: {
+					enabled: true,
+					token: "search-token",
+					baseUrl: "https://api.deepseek.com/",
+				},
+			}),
+			"test",
+		);
+		expect(parsed.webSearch).toEqual({ enabled: true, token: "search-token", baseUrl: "https://api.deepseek.com" });
+		expect(() => parseZeAgentConfig(JSON.stringify({ webSearch: { enabled: true } }), "test")).toThrow(ConfigError);
+	});
 	it("accepts explicit operating modes and rejects unknown modes", () => {
 		expect(parseZeAgentConfig(JSON.stringify({ mode: "normal" }), "test").mode).toBe("normal");
 		expect(parseZeAgentConfig(JSON.stringify({ mode: "platform" }), "test").mode).toBe("platform");
@@ -96,6 +111,79 @@ describe("validation", () => {
 			"test",
 		);
 		expect(parsed.mode).toBe("platform");
+	});
+
+	it("selects Slab Match and leaves its model gateway disabled by default", () => {
+		const parsed = parseZeAgentConfig(
+			JSON.stringify({
+				platform: { provider: "slab-match", baseUrl: "https://match.example", accessKey: "agent-key" },
+			}),
+			"test",
+		);
+		expect(parsed.mode).toBe("platform");
+		expect(parsed.platform).toMatchObject({ provider: "slab-match", accessKey: "agent-key" });
+		expect(parsed.platform?.useGateway).toBeUndefined();
+		expect(parsed.platformModel).toBeUndefined();
+	});
+
+	it("accepts only the three platform flag submission formats", () => {
+		for (const flagSubmissionFormat of ["content", "wrapped", "both"] as const) {
+			const parsed = parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						provider: "slab-match",
+						baseUrl: "https://match.example",
+						accessKey: "agent-key",
+						flagSubmissionFormat,
+					},
+				}),
+				"test",
+			);
+			expect(parsed.platform?.flagSubmissionFormat).toBe(flagSubmissionFormat);
+		}
+		expect(() =>
+			parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						provider: "slab-match",
+						baseUrl: "https://match.example",
+						accessKey: "agent-key",
+						flagSubmissionFormat: "auto",
+					},
+				}),
+				"test",
+			),
+		).toThrow(/platform.flagSubmissionFormat/);
+	});
+
+	it("requires a gateway URL only when Slab Match gateway routing is enabled", () => {
+		expect(() =>
+			parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						provider: "slab-match",
+						baseUrl: "https://match.example",
+						accessKey: "agent-key",
+						useGateway: true,
+					},
+				}),
+				"test",
+			),
+		).toThrow(/platform.gatewayUrl/);
+		expect(
+			parseZeAgentConfig(
+				JSON.stringify({
+					platform: {
+						provider: "slab-match",
+						baseUrl: "https://match.example",
+						accessKey: "agent-key",
+						useGateway: true,
+						gatewayUrl: "https://match.example/llm-gateway/proxy/e/code",
+					},
+				}),
+				"test",
+			).platform?.gatewayUrl,
+		).toBe("https://match.example/llm-gateway/proxy/e/code");
 	});
 
 	it("rejects every removed platform integration key", () => {

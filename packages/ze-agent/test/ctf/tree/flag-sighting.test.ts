@@ -5,7 +5,7 @@ import {
 	knownFlagCandidates,
 	synthesizeSightingRecords,
 } from "../../../src/ctf/tree/flag-sighting.ts";
-import type { BlackboardRecord, Forest } from "../../../src/ctf/tree/types.ts";
+import { type BlackboardRecord, DEFAULT_BUDGETS, type Forest } from "../../../src/ctf/tree/types.ts";
 import { makeObservation, makeTree } from "./helpers.ts";
 
 const FLAG = "LILCTF{4a9c6450-610a-4b2e-b034-17776ae4047f}";
@@ -109,6 +109,19 @@ describe("findFlagSightings", () => {
 		expect(sightings[0]?.marked).toBe(true);
 	});
 
+	it("uses the extraction pattern instead of a permissive platform validation template", () => {
+		const claim = makeClaim("t1/r9", "t1/a1", lineage, `ordinary prose\n${FLAG}\nmore prose`);
+		const sightings = findFlagSightings(
+			[claim],
+			{ "t1/r9": claim },
+			{
+				flagTemplate: "^[^\\r\\n]{1,4096}$",
+				flagDetectionPattern: "LILCTF\\{[0-9a-f-]+\\}",
+			},
+		);
+		expect(sightings.map((sighting) => sighting.candidate)).toEqual([FLAG]);
+	});
+
 	it("falls back to the generic shape when the template does not compile", () => {
 		const claim = makeClaim("t1/r9", "t1/a1", lineage, `the flag: ${FLAG}`);
 		const sightings = findFlagSightings([claim], { "t1/r9": claim }, { flagTemplate: "(unclosed" });
@@ -170,6 +183,8 @@ describe("knownFlagCandidates", () => {
 			payload: { status: "candidate", source: "remote", command: "curl x", candidateFlag: FLAG },
 		};
 		const forest: Forest = {
+			runID: "run-test",
+			budgets: DEFAULT_BUDGETS,
 			trees: { "t1/a0": { ...tree, records: { ...tree.records, "t1/r9": flagRecord } } },
 			pendingFlags: [{ recordId: "t1/r9", tree: "t1/a0", candidateFlag: "pending{aaaa1111}", command: "c", at: 1 }],
 			rejectedFlags: [{ recordId: "t1/r8", candidateFlag: "rejected{bbbb2222}", reason: "no", at: 1 }],

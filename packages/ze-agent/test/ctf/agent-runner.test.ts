@@ -3,7 +3,7 @@
  * (§13.6, §14.4, §14.12–14.15, §18).
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +19,7 @@ import {
 } from "../../src/ctf/agent-runner.ts";
 import { BlackboardStore } from "../../src/ctf/blackboard.ts";
 import type { ConfirmedScope } from "../../src/ctf/intake.ts";
-import type { TreeAgent } from "../../src/ctf/tree/types.ts";
+import type { BlackboardRecord, TreeAgent } from "../../src/ctf/tree/types.ts";
 import { DEFAULT_BUDGETS } from "../../src/ctf/tree/types.ts";
 import {
 	createScriptedModels,
@@ -66,12 +66,16 @@ function makeAgent(id = "t1/a0"): TreeAgent {
 	};
 }
 
-function makeRunner(scripts: Parameters<typeof createScriptedModels>[0], skills = [] as never[]) {
+function makeRunner(
+	scripts: Parameters<typeof createScriptedModels>[0],
+	skills = [] as never[],
+	scope: ConfirmedScope = SCOPE,
+) {
 	const { models, model, calls } = createScriptedModels(scripts);
 	const runner = new AgentRunner({
 		worktree,
 		runDir: store.run.runDir,
-		scope: SCOPE,
+		scope,
 		skills,
 		models,
 		model,
@@ -82,6 +86,40 @@ function makeRunner(scripts: Parameters<typeof createScriptedModels>[0], skills 
 }
 
 describe("runTurn — the §14.12 turn contract", () => {
+	it("executes tools in the explicitly selected workspace", async () => {
+		const selected = join(worktree, "selected-workspace");
+		await mkdir(selected);
+		await writeFile(join(selected, "selected-marker.txt"), "marker");
+		const { models, model } = createScriptedModels({
+			"t1/a0": [
+				() =>
+					fauxAssistantMessage(
+						fauxToolCall(
+							"bash",
+							{ command: "test -f ../../../../selected-marker.txt && pwd" },
+							{ id: "bash-selected" },
+						),
+						{ stopReason: "toolUse" },
+					),
+				submit({ action: "executed" }),
+			],
+		});
+		const runner = new AgentRunner({
+			worktree,
+			runDir: store.run.runDir,
+			execWorktree: selected,
+			scope: SCOPE,
+			skills: [],
+			models,
+			model,
+			budgets: DEFAULT_BUDGETS,
+			systemPromptFor: (agent) => `You are agent ${agent.id} in a CTF solving tree.`,
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "inspect selected folder");
+		expect(outcome.type).toBe("records");
+		expect(outcome.toolEvidence[0]?.outputPreview).toMatch(/t1树[/\\]a0/);
+	});
+
 	it("captures bounded, hashed tool evidence outside model-authored observations", async () => {
 		const { runner } = makeRunner({
 			"t1/a0": [
@@ -179,6 +217,37 @@ describe("runTurn — the §14.12 turn contract", () => {
 		expect(outcome).toMatchObject({ type: "infraFailure", reason: "upstream 500" });
 	});
 
+	it("preserves tool evidence when the provider fails after a successful command", async () => {
+		const { runner } = makeRunner({
+			"t1/a0": [
+				() =>
+					fauxAssistantMessage(fauxToolCall("bash", { command: "printf 'flag{recovered}'" }, { id: "bash-1" }), {
+						stopReason: "toolUse",
+					}),
+				providerError("provider disconnected"),
+			],
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "collect then fail");
+		expect(outcome).toMatchObject({ type: "infraFailure", reason: "provider disconnected" });
+		expect(outcome.toolEvidence).toHaveLength(1);
+		expect(outcome.toolEvidence[0]?.outputPreview).toContain("flag{recovered}");
+	});
+
+	it("ends immediately when a valid flag is accepted despite unrelated record rejections", async () => {
+		const { runner, calls } = makeRunner({
+			"t1/a0": [
+				submit({ action: "executed", flags: [{ candidateFlag: "flag{valid}" }] }),
+				submit({ action: "executed", observations: [{ summary: "should not run", source: "tool" }] }),
+			],
+		});
+		const outcome = await runner.runTurn(await runner.handleFor(makeAgent()), "submit", undefined, () => ({
+			rejections: ["facts[0]: malformed"],
+			accept: true,
+		}));
+		expect(outcome.type).toBe("records");
+		expect(calls.get("t1/a0")).toHaveLength(1);
+	});
+
 	it("clears the armed deadline before shutting down a harness", async () => {
 		vi.useFakeTimers();
 		try {
@@ -222,6 +291,7 @@ describe("runTurn — the §14.12 turn contract", () => {
 					abort: async () => {
 						throw Object.assign(new Error("AgentHarness has been shut down"), { code: "invalid_state" });
 					},
+					subscribe: () => () => {},
 				} as never,
 				sessionFile: "unused",
 				submitCount: 0,
@@ -242,7 +312,7 @@ describe("runTurn — the §14.12 turn contract", () => {
 });
 
 describe("runAgentTurn — the §14.32 salvage loop", () => {
-	it("continues on the same harness after an infrastructure failure", async () => {
+	it("retries a transient infrastructure failure on the same harness", async () => {
 		const { runner, calls } = makeRunner({
 			"t1/a0": [
 				providerError("timeout"),
@@ -258,11 +328,10 @@ describe("runAgentTurn — the §14.32 salvage loop", () => {
 		};
 		const { outcome, respawns } = await runner.runAgentTurn(agent, "do the thing");
 		expect(outcome.type).toBe("records");
-		expect(respawns).toBe(1);
-		expect(compactAttempts).toBe(1);
+		expect(respawns).toBe(0);
+		expect(compactAttempts).toBe(0);
 		expect(calls.get("t1/a0")).toHaveLength(2);
-		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("most valuable half of the remaining scope");
-		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("submit partial results early");
+		expect(lastPromptText(calls.get("t1/a0")![1])).toContain("Continue from the interrupted model request");
 	});
 
 	it("gives up after maxAgentRespawns and reports the last failure", async () => {
@@ -285,6 +354,26 @@ describe("policy hooks (§13.6, §14.4)", () => {
 		expect(call("read", { path: ".ctf/run-1/trees/t1/a0/blackboard.json" })).toMatchObject({ block: true });
 		expect(call("write", { path: "out/.ctf-hidden" })).toBeUndefined(); // not a .ctf/ segment
 		expect(call("read", { path: "notes/readme.md" })).toBeUndefined();
+	});
+
+	it("allows shared source reads while keeping agent scripts private", () => {
+		const workspaceDir = join(worktree, "challenge");
+		const runRoot = join(workspaceDir, "agent-runs", "run-f3");
+		const ownDir = join(runRoot, "t1树", "a0");
+		const privateHook = createPolicyHook(SCOPE, () => [], { workspaceDir, ownDir });
+		const check = (toolName: string, path: string) => privateHook({ toolName, input: { path } });
+		expect(check("read", join(workspaceDir, "src", "app.py"))).toBeUndefined();
+		expect(check("read", join(ownDir, "probe.py"))).toBeUndefined();
+		expect(check("write", "probe.py")).toBeUndefined();
+		expect(check("read", join(runRoot, "t2树", "a0", "probe.py"))).toMatchObject({ block: true });
+		expect(check("read", join(runRoot, "t1树", "a1", "probe.py"))).toMatchObject({ block: true });
+		expect(check("write", join(workspaceDir, "src", "app.py"))).toMatchObject({ block: true });
+		const proofDir = join(worktree, ".ctf", "run-f3");
+		const verifyHook = createPolicyHook(SCOPE, () => [], { workspaceDir, ownDir, proofDir });
+		expect(verifyHook({ toolName: "read", input: { path: join(proofDir, "exploit", "proof.sh") } })).toBeUndefined();
+		expect(verifyHook({ toolName: "read", input: { path: join(proofDir, "forest.json") } })).toMatchObject({
+			block: true,
+		});
 	});
 
 	it("blocks out-of-scope commands and allows in-scope ones", () => {
@@ -336,6 +425,82 @@ describe("scope parsing", () => {
 		expect(hostAllowed("other.htb", matchers)).toBe(false);
 		expect(scopeViolation("curl https://target.htb", SCOPE)).toBeUndefined();
 		expect(scopeViolation("curl https://other.htb", SCOPE)).toContain("out-of-scope");
+	});
+
+	it("enforces exact host and port pairs for ordinary platform CTF targets", () => {
+		const ordinary: ConfirmedScope = {
+			category: "web",
+			description: "two platform endpoints",
+			target: "http://10.1.2.3:8080",
+			allowed: ["10.1.2.3:8080", "10.1.2.4:9000"],
+			constraints: [],
+		};
+		expect(scopeViolation("curl http://10.1.2.3:8080/", ordinary)).toBeUndefined();
+		expect(scopeViolation("curl http://10.1.2.4:9000/", ordinary)).toBeUndefined();
+		expect(scopeViolation("python exploit.py 10.1.2.3 8080", ordinary)).toBeUndefined();
+		expect(scopeViolation("curl http://10.1.2.3:8081/", ordinary)).toContain("out-of-scope endpoint");
+		expect(scopeViolation("nmap 10.1.2.3", ordinary)).toContain("out-of-scope endpoint");
+	});
+
+	it("allows all ports only on exact pentest entry hosts and blocks sibling challenge hosts", () => {
+		const pentest: ConfirmedScope = {
+			category: "pentest",
+			description: "pivot from exact entries",
+			target: "10.1.2.3",
+			allowed: ["10.1.2.3", "10.1.2.4"],
+			denied: ["10.1.2.99"],
+			constraints: [],
+		};
+		expect(scopeViolation("nmap -p 1-65535 10.1.2.3", pentest)).toBeUndefined();
+		expect(scopeViolation("curl http://10.1.2.4:49152/", pentest)).toBeUndefined();
+		expect(scopeViolation("nmap 10.1.2.5", pentest)).toContain("out-of-scope endpoint");
+		expect(scopeViolation("curl http://10.1.2.99:80/", pentest)).toContain("another platform challenge");
+	});
+
+	it("promotes an internal host only from an evidence-backed route through an authorized asset", () => {
+		const pentest: ConfirmedScope = {
+			category: "pentest",
+			description: "pivot",
+			target: "10.1.2.3",
+			allowed: ["10.1.2.3"],
+			constraints: [],
+		};
+		const { runner } = makeRunner({}, [], pentest);
+		const base = {
+			tree: "t1/a0",
+			lineage: ["t1/a0"],
+			author: "t1/a0",
+			kind: "fact" as const,
+			ts: 1,
+			refs: ["t1/r1"],
+		};
+		const records: BlackboardRecord[] = [
+			{
+				...base,
+				id: "t1/r2",
+				payload: { factType: "asset", subject: "asset:entry", address: "10.1.2.3", assetType: "host" },
+			},
+			{
+				...base,
+				id: "t1/r3",
+				payload: { factType: "asset", subject: "asset:internal", address: "172.16.9.8", assetType: "host" },
+			},
+			{
+				...base,
+				id: "t1/r4",
+				payload: {
+					factType: "route",
+					subject: "route:entry-internal",
+					from: "asset:entry",
+					to: "asset:internal",
+					relation: "reachable",
+				},
+			},
+		];
+		const added = runner.authorizeDiscoveredScope(records);
+		expect(added).toEqual(["172.16.9.8"]);
+		expect(scopeViolation("nmap 172.16.9.8", pentest, added)).toBeUndefined();
+		expect(scopeViolation("nmap 172.16.9.9", pentest, added)).toContain("out-of-scope endpoint");
 	});
 });
 

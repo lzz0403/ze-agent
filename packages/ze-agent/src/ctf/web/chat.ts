@@ -19,6 +19,7 @@
 
 import { open, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import type { WebSearchSettings } from "../config.ts";
 import {
 	AgentHarness,
 	type AgentHarnessEvent,
@@ -28,6 +29,7 @@ import {
 	createReadTool,
 	createSessionRepository,
 	createWriteTool,
+	type ExecutionEnv,
 	type JsonlSessionStoreFileSystem,
 	NodeExecutionEnv,
 	type Session,
@@ -36,6 +38,7 @@ import {
 import type { LiveRoleModels } from "../run.ts";
 import { WorkerExecutionEnv } from "../tool-worker/env.ts";
 import type { ToolWorkerManager } from "../tool-worker/manager.ts";
+import { createWebSearchTools } from "../web-search.ts";
 import { translateStreamEvent } from "./live.ts";
 
 /** One SSE frame's payload, streamed to the chat page during a prompt. */
@@ -217,6 +220,7 @@ export interface ChatServiceOptions {
 	readonly worktree: string;
 	/** Re-resolves ze-agentdev.json per prompt; undefined → prompts are refused. */
 	readonly resolveLive: () => Promise<LiveRoleModels | undefined>;
+	readonly resolveWebSearch?: () => Promise<WebSearchSettings | undefined>;
 	/** Defaults to <worktree>/.ze-agent/chat-sessions. */
 	readonly sessionsRoot?: string;
 	/**
@@ -498,6 +502,7 @@ export class ChatService implements ChatApi {
 			if (
 				translated !== undefined &&
 				translated.type !== "done" &&
+				translated.type !== "retry" &&
 				translated.type !== "open" &&
 				translated.type !== "closed"
 			) {
@@ -572,6 +577,7 @@ export class ChatService implements ChatApi {
 	 * resolved ToolWorker (local or docker); the filesystem tools stay on host.
 	 */
 	private async defaultHarness(session: Session, live: LiveRoleModels, workdir: string): Promise<ChatHarnessHandle> {
+		const webSearch = await this.options.resolveWebSearch?.();
 		const host = new NodeExecutionEnv({ cwd: workdir });
 		const worker = await this.options.workers?.forWorkdir(workdir);
 		const env = worker === undefined ? host : new WorkerExecutionEnv(host, worker);
@@ -579,7 +585,13 @@ export class ChatService implements ChatApi {
 			session: session as never,
 			models: live.models,
 			model: live.mainModel,
-			tools: [createBashTool(), createReadTool(), createWriteTool(), createEditTool()],
+			tools: [
+				createBashTool(),
+				createReadTool(),
+				createWriteTool(),
+				createEditTool(),
+				...createWebSearchTools<{ env: ExecutionEnv }>(webSearch),
+			],
 			toolContext: { env },
 			systemPrompt:
 				`你是 ze-agent 的内置对话助手，工作区目录是 ${workdir}。` +

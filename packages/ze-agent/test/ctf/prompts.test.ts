@@ -224,11 +224,7 @@ describe("main-agent seed prompts (§13.10.5 Scout → Router)", () => {
 	});
 
 	it("renderSeedRouteTurn strict variant re-asks without restoring tools; direction is carried", () => {
-		const text = renderSeedRouteTurn(
-			SCOPE,
-			{ maxTrees: 6 },
-			{ strict: true, direction: "d" },
-		);
+		const text = renderSeedRouteTurn(SCOPE, { maxTrees: 6 }, { strict: true, direction: "d" });
 		expect(text).toContain("previous answer produced no valid seeds");
 		expect(text).toContain("exactly one submit_seeds call and nothing else");
 		expect(text).toContain("User direction");
@@ -261,6 +257,10 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 		expect(prompt).toContain("hunt the root flag");
 		expect(prompt).toContain("move sideways");
 		expect(prompt).toContain("Lateral conquest stays inside your tree");
+		expect(prompt).toContain("verified reusable foothold");
+		expect(prompt).toContain('footholdStatus="verified"');
+		expect(prompt).toContain("one asset fact for every evidenced host/network");
+		expect(prompt).toContain("inventory interfaces, routes, neighbors");
 
 		const web = treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: SCOPE, skills: [] });
 		expect(web).not.toContain("## Pentest playbook");
@@ -273,9 +273,47 @@ describe("F14 pentest playbook + claimed attack surface", () => {
 		expect(text).toContain('"host:port service"');
 		expect(text).toContain("Order priorities by exploitability");
 		expect(text).toContain("6 concrete per-port seeds");
+		expect(text).toContain("downstream stages unlocked by a verified foothold");
 
 		const web = renderSeedScoutTurn(SCOPE, SCOUT_BUDGETS);
 		expect(web).not.toContain("Pentest seeding doctrine");
+	});
+
+	it("the main agent schedules internal work from verified footholds", () => {
+		const prompt = mainAgentSystemPrompt(PENTEST_SCOPE, []);
+		expect(prompt).toContain("## Multi-stage penetration coordination");
+		expect(prompt).toContain("Schedule by dependency, not by flag number");
+		expect(prompt).toContain("sessionId/executionRef");
+	});
+
+	it("renders verified reusable footholds as a prominent shared entry-point section", () => {
+		const tree = makeTree();
+		const projection = {
+			...projectionFor(tree, "t1/a0"),
+			sharedFacts: [
+				{
+					key: "foothold-key",
+					tree: "t1/a0",
+					recordId: "t1/r9",
+					lineage: ["t1/a0"],
+					ts: 9,
+					payload: {
+						factType: "foothold" as const,
+						subject: "foothold:entry:user",
+						asset: "asset:entry",
+						method: "ssh-key",
+						endpoint: "10.10.0.5:22",
+						sessionId: "session:ssh:entry",
+						persistence: "reusable" as const,
+						footholdStatus: "verified" as const,
+					},
+				},
+			],
+		};
+		const text = renderProjection(projection);
+		expect(text).toContain("### Reusable footholds");
+		expect(text).toContain("session:ssh:entry");
+		expect(text).toContain("continue internal work from these");
 	});
 
 	it("the Scout turn renders the claimed attack surface only when there is one", () => {
@@ -351,7 +389,7 @@ describe("F17 forest hygiene + scratch directories", () => {
 		expect(text).toContain("overlapping ground is never planted");
 	});
 
-	it("tree/Scout/verify system prompts carry their scratch directory when given one", () => {
+	it("tree/Scout/verify system prompts carry their private directory when given one", () => {
 		const tree = treeAgentSystemPrompt({
 			agentID: "t1/a0",
 			lineage: ["t1/a0"],
@@ -359,20 +397,18 @@ describe("F17 forest hygiene + scratch directories", () => {
 			skills: [],
 			workDir: "/wt/.ctf/run-1/work/t1-a0",
 		});
-		expect(tree).toContain(
-			"- Your scratch directory is /wt/.ctf/run-1/work/t1-a0 — put ALL scripts, binaries, logs and temp files there (mkdir -p first); never write into the workspace root; proof artifacts still go through save_artifact.",
-		);
+		expect(tree).toContain("- Your private directory for file tools is /wt/.ctf/run-1/work/t1-a0.");
 		// no workDir given → the line drops out (older prompts stay byte-identical)
 		expect(treeAgentSystemPrompt({ agentID: "t1/a0", lineage: ["t1/a0"], scope: SCOPE, skills: [] })).not.toContain(
-			"scratch directory",
+			"private directory",
 		);
 
 		const scout = mainAgentSystemPrompt(SCOPE, [], "/wt/.ctf/run-1/work/scout");
-		expect(scout).toContain("- Your scratch directory is /wt/.ctf/run-1/work/scout");
-		expect(mainAgentSystemPrompt(SCOPE, [])).not.toContain("scratch directory");
+		expect(scout).toContain("- Your private directory for file tools is /wt/.ctf/run-1/work/scout");
+		expect(mainAgentSystemPrompt(SCOPE, [])).not.toContain("private directory");
 
 		const verify = verifySystemPrompt(SCOPE, "/wt/.ctf/run-1/work/verify");
-		expect(verify).toContain("Your scratch directory is /wt/.ctf/run-1/work/verify");
-		expect(verifySystemPrompt(SCOPE)).not.toContain("scratch directory");
+		expect(verify).toContain("Your private directory for file tools is /wt/.ctf/run-1/work/verify");
+		expect(verifySystemPrompt(SCOPE)).not.toContain("private directory");
 	});
 });

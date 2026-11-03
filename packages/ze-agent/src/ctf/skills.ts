@@ -18,9 +18,9 @@
  * `load_skill` tool (F3, §13.6).
  */
 
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { loadSourcedSkills, NodeExecutionEnv, type Skill, type SkillDiagnostic } from "./pi.ts";
 import { EMBEDDED_SKILLS } from "./skills-embedded.ts";
@@ -85,13 +85,31 @@ export function getBundledSkillsDir(): string {
  */
 export async function syncBundledSkills(targetDir: string = getBundledSkillsDir()): Promise<void> {
 	await mkdir(targetDir, { recursive: true });
-	for (const entry of await readdir(targetDir)) {
-		await rm(join(targetDir, entry), { recursive: true, force: true });
-	}
+	const expected = Object.keys(EMBEDDED_SKILLS);
+	const expectedSet = new Set(expected);
+	const prune = async (dir: string): Promise<void> => {
+		for (const entry of await readdir(dir, { withFileTypes: true })) {
+			const path = join(dir, entry.name);
+			const key = relative(targetDir, path).replace(/\\/g, "/");
+			if (entry.isDirectory() && expected.some((name) => name.startsWith(`${key}/`))) {
+				await prune(path);
+			} else if (!entry.isFile() || !expectedSet.has(key)) {
+				await rm(path, { recursive: true, force: true });
+			}
+		}
+	};
+	await prune(targetDir);
 	for (const [key, content] of Object.entries(EMBEDDED_SKILLS)) {
 		const path = join(targetDir, key);
 		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, content, "utf8");
+		const current = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		if (current === content) continue;
+		const temp = `${path}.tmp-${process.pid}`;
+		await writeFile(temp, content, "utf8");
+		await rename(temp, path);
 	}
 }
 
@@ -101,6 +119,8 @@ export interface DiscoveredSkills {
 	readonly skills: readonly Skill[];
 	readonly diagnostics: readonly (SkillDiagnostic & { source: SkillSource })[];
 }
+
+const discoveryLocks = new Map<string, Promise<void>>();
 
 /**
  * Discover the merged library: the bundled base (materialized to
@@ -113,16 +133,32 @@ export async function discoverSkills(
 	skillsDir: string = getUserSkillsDir(),
 	bundledDir: string = getBundledSkillsDir(),
 ): Promise<DiscoveredSkills> {
-	await syncBundledSkills(bundledDir);
-	const env = new SlashNormalizingEnv({ cwd: process.cwd() });
-	const result = await loadSourcedSkills(env, [
-		{ path: bundledDir, source: "bundled" as const },
-		{ path: skillsDir, source: "user" as const },
-	]);
-	const byName = new Map<string, Skill>();
-	for (const { skill } of result.skills) byName.set(skill.name, skill);
-	return {
-		skills: [...byName.values()],
-		diagnostics: result.diagnostics,
-	};
+	// UI reads and run launches can overlap. Keep cache replacement and loading
+	// together so one discovery cannot remove files another is still reading.
+	const key = slashes(resolve(bundledDir)).toLowerCase();
+	const previous = discoveryLocks.get(key) ?? Promise.resolve();
+	let release = () => {};
+	const gate = new Promise<void>((done) => {
+		release = done;
+	});
+	const tail = previous.then(() => gate);
+	discoveryLocks.set(key, tail);
+	await previous;
+	try {
+		await syncBundledSkills(bundledDir);
+		const env = new SlashNormalizingEnv({ cwd: process.cwd() });
+		const result = await loadSourcedSkills(env, [
+			{ path: bundledDir, source: "bundled" as const },
+			{ path: skillsDir, source: "user" as const },
+		]);
+		const byName = new Map<string, Skill>();
+		for (const { skill } of result.skills) byName.set(skill.name, skill);
+		return {
+			skills: [...byName.values()],
+			diagnostics: result.diagnostics,
+		};
+	} finally {
+		release();
+		if (discoveryLocks.get(key) === tail) discoveryLocks.delete(key);
+	}
 }

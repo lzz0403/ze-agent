@@ -36,10 +36,13 @@ import {
 	DEFAULT_BUDGETS,
 	type FlagSlot,
 	type FlagVerification,
+	type FootholdEntity,
 	type Forest,
 	type HardWallState,
+	type HeroState,
 	type OperatorDirection,
 	type PendingFlag,
+	type PlatformCompletion,
 	type RejectedFlag,
 	type SeedProposal,
 	type SessionEntity,
@@ -63,6 +66,9 @@ export interface ForestManifest {
 	readonly finishedAt?: number;
 	/** §3.1: seeds that lost the priority truncation, kept for later planting. */
 	readonly leftoverSeeds?: readonly SeedProposal[];
+	readonly solverStage?: "solo" | "hero";
+	readonly primarySolverRoot?: string;
+	readonly hero?: HeroState;
 	/** §14.9/F12: the operator flag queue survives restarts with the manifest. */
 	readonly pendingFlags?: readonly PendingFlag[];
 	readonly rejectedFlags?: readonly RejectedFlag[];
@@ -74,6 +80,8 @@ export interface ForestManifest {
 	readonly flagVerifications?: readonly FlagVerification[];
 	readonly credentials?: readonly CredentialEntity[];
 	readonly sessions?: readonly SessionEntity[];
+	readonly footholds?: readonly FootholdEntity[];
+	readonly platformCompletion?: PlatformCompletion;
 	readonly campaign?: CampaignState;
 }
 
@@ -281,12 +289,16 @@ export class BlackboardStore {
 	 * the manifest stale, and `loadForest` would silently drop the tree on
 	 * crash recovery (§14.10).
 	 */
-	addTree(tree: Tree): Promise<void> {
+	addTree(tree: Tree, hero?: HeroState): Promise<void> {
 		return this.mutate(async ({ saveTree, loadForest, saveForest }) => {
 			await saveTree(tree);
 			const forest = await loadForest();
 			if (forest.trees[tree.root] === undefined) {
-				await saveForest({ ...forest, trees: { ...forest.trees, [tree.root]: tree } });
+				await saveForest({
+					...forest,
+					trees: { ...forest.trees, [tree.root]: tree },
+					...(hero !== undefined ? { hero } : {}),
+				});
 			}
 		});
 	}
@@ -328,6 +340,9 @@ export class BlackboardStore {
 				...(manifest.startedAt !== undefined ? { startedAt: manifest.startedAt } : {}),
 				...(manifest.finishedAt !== undefined ? { finishedAt: manifest.finishedAt } : {}),
 				...(manifest.leftoverSeeds !== undefined ? { leftoverSeeds: manifest.leftoverSeeds } : {}),
+				...(manifest.solverStage !== undefined ? { solverStage: manifest.solverStage } : {}),
+				...(manifest.primarySolverRoot !== undefined ? { primarySolverRoot: manifest.primarySolverRoot } : {}),
+				...(manifest.hero !== undefined ? { hero: manifest.hero } : {}),
 				...(manifest.pendingFlags !== undefined ? { pendingFlags: manifest.pendingFlags } : {}),
 				...(manifest.rejectedFlags !== undefined ? { rejectedFlags: manifest.rejectedFlags } : {}),
 				...(manifest.flagSlots !== undefined ? { flagSlots: manifest.flagSlots } : {}),
@@ -337,6 +352,8 @@ export class BlackboardStore {
 				...(manifest.flagVerifications !== undefined ? { flagVerifications: manifest.flagVerifications } : {}),
 				...(manifest.credentials !== undefined ? { credentials: manifest.credentials } : {}),
 				...(manifest.sessions !== undefined ? { sessions: manifest.sessions } : {}),
+				...(manifest.footholds !== undefined ? { footholds: manifest.footholds } : {}),
+				...(manifest.platformCompletion !== undefined ? { platformCompletion: manifest.platformCompletion } : {}),
 				...(manifest.campaign !== undefined ? { campaign: manifest.campaign } : {}),
 			};
 			if (manifest.flag !== undefined) return { ...forest, flag: manifest.flag };
@@ -350,6 +367,9 @@ export class BlackboardStore {
 				...(forest.startedAt !== undefined ? { startedAt: forest.startedAt } : {}),
 				...(forest.finishedAt !== undefined ? { finishedAt: forest.finishedAt } : {}),
 				...(forest.leftoverSeeds !== undefined ? { leftoverSeeds: forest.leftoverSeeds } : {}),
+				...(forest.solverStage !== undefined ? { solverStage: forest.solverStage } : {}),
+				...(forest.primarySolverRoot !== undefined ? { primarySolverRoot: forest.primarySolverRoot } : {}),
+				...(forest.hero !== undefined ? { hero: forest.hero } : {}),
 				...(forest.pendingFlags !== undefined ? { pendingFlags: forest.pendingFlags } : {}),
 				...(forest.rejectedFlags !== undefined ? { rejectedFlags: forest.rejectedFlags } : {}),
 				...(forest.flagSlots !== undefined ? { flagSlots: forest.flagSlots } : {}),
@@ -359,6 +379,8 @@ export class BlackboardStore {
 				...(forest.flagVerifications !== undefined ? { flagVerifications: forest.flagVerifications } : {}),
 				...(forest.credentials !== undefined ? { credentials: forest.credentials } : {}),
 				...(forest.sessions !== undefined ? { sessions: forest.sessions } : {}),
+				...(forest.footholds !== undefined ? { footholds: forest.footholds } : {}),
+				...(forest.platformCompletion !== undefined ? { platformCompletion: forest.platformCompletion } : {}),
 				...(forest.campaign !== undefined ? { campaign: forest.campaign } : {}),
 				trees: Object.keys(forest.trees).sort(),
 			};

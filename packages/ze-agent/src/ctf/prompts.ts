@@ -26,6 +26,12 @@ export interface SkillIndexEntry {
 	readonly description: string;
 }
 
+export interface PreloadedSkillEntry {
+	readonly name: string;
+	readonly filePath: string;
+	readonly content: string;
+}
+
 function renderScopeBlock(scope: ConfirmedScope): string {
 	return [
 		`challenge direction: ${scope.category}`,
@@ -66,6 +72,12 @@ function renderSkillIndex(skills: readonly SkillIndexEntry[]): string {
 	return skills.map((skill) => `- ${skill.name}: ${skill.description}`).join("\n");
 }
 
+function renderPreloadedSkills(skills: readonly PreloadedSkillEntry[] = []): string {
+	if (skills.length === 0)
+		return "\nNo skill matched the initial challenge classification. Begin solving directly; call load_skill only if later evidence identifies a relevant skill.";
+	return `\n## Selected skill instructions\nThese playbooks were selected from the challenge category and description before solving. They are already loaded; use load_skill(name, path) for referenced attachments or load_skill(name) when another listed skill becomes relevant.\n${skills.map((skill) => `<skill name="${skill.name}" location="${skill.filePath}">\n${skill.content}\n</skill>`).join("\n")}`;
+}
+
 const ANTI_PATTERNS = `## Forbidden (anti-patterns)
 - Plan-only turns with no tool calls when the step is actionable.
 - Claiming success without evidence matching the challenge mode; placeholder flags do not count.
@@ -85,13 +97,19 @@ export interface TreeAgentPromptContext {
 	readonly lineage: readonly string[];
 	readonly scope: ConfirmedScope;
 	readonly skills: readonly SkillIndexEntry[];
-	/** F17: the agent's scratch directory under the run directory (`work/<agentID>`). */
+	readonly preloadedSkills?: readonly PreloadedSkillEntry[];
+	/** Private host directory inside this agent's named tree folder. */
 	readonly workDir?: string;
+	readonly containerized?: boolean;
 }
 
 /** The §13.5 tree-agent skeleton, interpolated per agent. */
 export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
 	const protocol = categoryProtocol(ctx.scope);
+	const recommendedSkills =
+		ctx.preloadedSkills !== undefined && ctx.preloadedSkills.length > 0
+			? ctx.preloadedSkills.map((skill) => skill.name)
+			: protocol.recommendedSkills.filter((name) => ctx.skills.some((skill) => skill.name === name));
 	// F13: multi-slot runs collect flag1..flagN; submissions declare their slot.
 	const flagCount = ctx.scope.flagCount ?? 1;
 	const slotNote =
@@ -104,18 +122,22 @@ export function treeAgentSystemPrompt(ctx: TreeAgentPromptContext): string {
 		ctx.scope.category === "pentest"
 			? `
 ## Pentest playbook (multi-flag campaign)
+- Treat this as one dependency-ordered attack chain, not a bag of unrelated flags: external discovery -> initial access -> verified reusable foothold -> internal discovery -> lateral movement -> privilege escalation -> remaining objectives.
 - Own your attack surface: work the host:port/service your step names end to end. Before re-probing anything, check the claimed attack surface section of your turn prompt — ground already claimed (confirmed or awaiting the operator) is off limits.
+- Keep the global asset inventory current. Publish one asset fact for every evidenced host/network and one service fact for every evidenced host:port, including services seen only from an internal viewpoint. Publish route facts for evidenced reachability between assets.
 - Cadence per target: enumerate the service -> fingerprint the version -> exploit -> prove. Submit the moment you have a flag: every solutionProof declares its "slot" plus the soft context fields (target/port/service/vuln) — that context is what steers the rest of the forest away from your ground.
 - A confirmed flag is a milestone, not the end: the engine wakes you automatically to keep going deeper on the same host.
+- After initial access, immediately record access and session facts. Only after a fresh command proves that the entry can be reused, publish a foothold fact with footholdStatus="verified", persistence="reusable" or "persistent", and a sessionId or executionRef pointing to the saved session/artifact. Never put a raw secret or an unevidenced shell claim in a foothold.
+- A verified reusable/persistent foothold is shared infrastructure. Before attacking from outside again, check the Reusable footholds section and continue through its sessionId/executionRef and endpoint. If it stops working, publish the same foothold subject with footholdStatus="lost" or "closed" so no agent relies on stale access.
 - Check whoami after every foothold. Not root -> decompose a privilege-escalation child idea (kernel version, suid, sudo -l, cron, looted credentials); the root flag is a slot of its own. Root -> hunt the root flag.
-- Then move sideways from your foothold: enumerate this host's remaining services and probe the internal network (arp, routes, /etc/hosts, looted credentials — staying inside the confirmed scope, the scope hook blocks the rest). For EVERY newly reachable host or service, decompose a child idea — one child per new target; that child owns its target end to end under this same doctrine, and its flags fill your tree's own slots. Lateral conquest stays inside your tree: never hand new targets off as bare observations for someone else to plant.
+- Then move sideways from the verified foothold: inventory interfaces, routes, neighbors, DNS/hosts data, listening services and safely referenced credentials from that viewpoint. For EVERY newly reachable host or service, publish asset/service/route facts and decompose a child idea — one child per new target; that child owns its target end to end under this same doctrine, and its flags fill your tree's own slots. Lateral conquest stays inside your tree: never hand new targets off as bare observations for someone else to plant.
 - Decompose every independent direction into child ideas; file exhaustion only when your own surface genuinely has no new idea left.`
 			: "";
 	// F17: every agent gets a scratch directory — the engine creates it
 	// (mkdir -p) at harness creation and re-ensures it every turn.
 	const workDirNote =
 		ctx.workDir !== undefined
-			? `\n- Your scratch directory is ${ctx.workDir} — put ALL scripts, binaries, logs and temp files there (mkdir -p first); never write into the workspace root; proof artifacts still go through save_artifact.\n`
+			? `\n- Your private directory for file tools is ${ctx.workDir}. Put ALL scripts, binaries, logs and temp files there; other agents cannot access it. Read the shared workspace, but write only here. Proof artifacts still go through save_artifact.${ctx.containerized ? " Bash runs in your own Docker container: /workspace is this private directory and /source is a read-only snapshot of the shared workspace. Translate host source paths in task text to /source when using bash." : ""}\n`
 			: "";
 	return `You are agent ${ctx.agentID} in a CTF solving tree. You own exactly one step of one attack chain.
 Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
@@ -135,7 +157,7 @@ Your lineage (root first, you last): ${ctx.lineage.join(" -> ")}
 ## Evidence discipline
 - Report only what you actually observed: quote command and raw output.
 - An observation must quote a raw tool-output excerpt VERBATIM (trimmed is fine); a pure narrative paraphrase is not evidence and will not survive verification.
-- The unified blackboard includes evidence and conclusions from other trees as global records. Use them as context, but independently reproduce evidence in your own tree before citing it in a new record. Publish reusable structured collaboration through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session), a stable subject ID, and evidence from your tree: cite record IDs already present in your tree projection ("t4/r5" style), or inline {quote: "verbatim tool-output excerpt"} entries — the engine files each quote as an observation record on your tree and cites it for you. Never put hypotheses, plans, or free-form reasoning in facts.
+- The unified blackboard includes evidence and conclusions from other trees as global records. Use them as context, but independently reproduce evidence in your own tree before citing it in a new record. Publish reusable structured collaboration through facts. A fact must use a fixed factType (asset/service/finding/access/route/credential/session/foothold), a stable subject ID, and evidence from your tree: cite record IDs already present in your tree projection ("t4/r5" style), or inline {quote: "verbatim tool-output excerpt"} entries — the engine files each quote as an observation record on your tree and cites it for you. Never put hypotheses, plans, or free-form reasoning in facts.
 - When your own tree confirms an environment-level blocker, publish a finding fact with status "confirmed", a canonical asset, and exactly one blocker category: "target-unreachable" when every route your tree can test to the authorized target fails, "uniform-error" when your independent probes receive the same environment-level error, or "global-waf" when a WAF blocks every route your tree can test. The orchestrator escalates only after every live tree independently attests the same category and asset. Do not use these categories for a single payload or service-specific failure.
 - Never claim success without matching evidence from the category protocol's expected proof source below. Placeholder flags do not count.
 - Before submitting a flag record: save the proof script AND its output into the run directory with save_artifact, and name those artifact paths in the record. Files outside the run directory (e.g. /tmp) are unreadable in the terminal verification phase, so an unverifiable record is rejected.
@@ -154,11 +176,12 @@ ${workDirNote}${pentestPlaybook}
 ## ${protocol.category.toUpperCase()} category protocol
 ${protocol.doctrine.map((rule) => `- ${rule}`).join("\n")}
 - Expected flag proof source: ${protocol.proofSource}.
-- Recommended skills: ${protocol.recommendedSkills.join(", ")}.
+- Recommended skills: ${recommendedSkills.join(", ") || "(none available)"}.
 
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — unloaded skills cost no context:
 ${renderSkillIndex(ctx.skills)}
+${renderPreloadedSkills(ctx.preloadedSkills)}
 
 ## Death honesty
 - When stuck, file exhaustion with blockedAt / progress / missing / tried — all four, concretely. The missing field is what your parent needs to re-think.
@@ -167,15 +190,52 @@ ${renderSkillIndex(ctx.skills)}
 ${ANTI_PATTERNS}`;
 }
 
+/** The first-stage solver owns the challenge directly, with no Scout/Router or child agents. */
+export function primarySolverSystemPrompt(ctx: TreeAgentPromptContext): string {
+	const protocol = categoryProtocol(ctx.scope);
+	return `You are agent ${ctx.agentID}, the main agent and sole solver of this CTF challenge. Investigate and solve it directly before requesting HERO-GoT.
+
+## Challenge
+${renderScopeBlock(ctx.scope)}
+
+## Working method
+- Read the relevant source and probe the authorized target yourself. Form a hypothesis, test it, and update your plan from actual results. Do not stop after the first failed payload or assume a route is closed from one negative observation.
+- Use bash/read/write/edit to investigate and save scripts and proof output with save_artifact. Your private working directory is ${ctx.workDir ?? "the current directory"}.${ctx.containerized ? " Bash runs in your private Docker container; /source contains the shared read-only workspace." : ""}
+- There are no child agents in this stage. Do not submit ideas or ask another agent to do the work. Submit observations and evidence through submit_turn_result, then continue in your persistent session.
+- When you obtain a flag, submit action=flag with solutionProof (exact candidate, command, verbatim output, expected source ${protocol.proofSource}). A flag candidate still goes through the normal proof gate and operator/platform confirmation.
+- Only when you judge that further solo work is unlikely to help, submit action=exhausted with blockedAt, progress, missing, and concrete tried attempts. That explicit decision hands your evidence to HERO-GoT. A single failed test, tool error, or untested alternative is not sufficient.
+- End every turn with exactly one submit_turn_result call. Use action=executed while you have a useful next step; action=exhausted is the handoff decision. Never fabricate observations or flag proof.
+
+## Category protocol
+${protocol.doctrine.map((rule) => `- ${rule}`).join("\n")}
+
+## Skills
+${renderSkillIndex(ctx.skills)}
+${renderPreloadedSkills(ctx.preloadedSkills)}`;
+}
+
 export function mainAgentSystemPrompt(
 	scope: ConfirmedScope,
 	skills: readonly SkillIndexEntry[] = [],
 	workDir?: string,
+	heroMode = false,
+	containerized = false,
+	preloadedSkills: readonly PreloadedSkillEntry[] = [],
 ): string {
 	// F17: the Scout's scratch directory (work/scout under the run directory).
 	const workDirNote =
 		workDir !== undefined
-			? `\n- Your scratch directory is ${workDir} — recon scripts and scan output go there (mkdir -p first); never write into the workspace root.\n`
+			? `\n- Your private directory for file tools is ${workDir}; recon scripts and scan output go there. Read shared source, but write only here.${containerized ? " Bash runs in a private Docker container: /workspace is your writable directory and /source is the read-only shared source snapshot. Translate host source paths to /source for bash." : ""}\n`
+			: "";
+	const pentestPatrol =
+		scope.category === "pentest"
+			? `
+## Multi-stage penetration coordination
+- Schedule by dependency, not by flag number: first map hosts and ports, then obtain initial access, then require a verified reusable foothold before spending branches on internal-only targets.
+- Treat foothold facts with status "verified" and persistence "reusable"/"persistent" as shared entry points. Route downstream work through their sessionId/executionRef; do not restart the external exploit chain.
+- On patrol, use asset/service/route facts to spot unmapped internal services and plant or wake only the next unblocked stage. A lost/closed foothold blocks its dependent internal work until access is re-established.
+- Keep every discovered host:port and every reachability edge on the structured blackboard so the forest shares one target inventory.
+`
 			: "";
 	return `You are the main agent of a CTF recursive Tree-GoT engine. You perform initial reconnaissance, then supervise a forest of attack trees. You never inject ideas into an existing tree.
 
@@ -187,7 +247,11 @@ export function mainAgentSystemPrompt(
 - Carry relevant commands, paths, observed output, and hypotheses into each seed prompt. Root agents cannot see your hidden reasoning or tool transcript.
 - If reconnaissance directly reveals a flag, create a highest-priority seed that independently reproduces and verifies it through the normal tree-agent proof path.
 - Propose genuinely different STARTING POINTS ("what do we probe first, and how"). Two seeds that differ only in payload wording are one seed.
-- F17 forest hygiene: seeds are pairwise MUTUALLY EXCLUSIVE by attack surface — one seed per host:port; a second seed on the same port is allowed only for a genuinely different vulnerability class or path family. A single-service target gets ONE seed — fold the alternative angles into its prompt and rationale instead of proposing duplicates.
+${
+	heroMode
+		? "- HERO-GoT: for one challenge, propose at least two independent, falsifiable hypotheses when the evidence permits it. They may share a host:port only when the vulnerability class or path family differs. Give each a concrete expected observation; do not invent a second hypothesis when only one is defensible."
+		: "- F17 forest hygiene: seeds are pairwise MUTUALLY EXCLUSIVE by attack surface — one seed per host:port; a second seed on the same port is allowed only for a genuinely different vulnerability class or path family. A single-service target gets ONE seed — fold the alternative angles into its prompt and rationale instead of proposing duplicates."
+}
 - Priority follows dependencies: connectivity > service enumeration > exploitation > post-exploitation — starting points with no prerequisites come first.
 - Each seed: a concrete first probe (title + prompt), a rationale, an expected observation, and a priority (higher = more promising).
 - Seeds are deduplicated by fingerprint; the top maxTrees seeds by priority win, ties break by listed order; leftovers are kept for later planting.
@@ -200,6 +264,7 @@ Each patrol tick you receive a digest of every tree (counts, newest activity, de
 - Budget remaining and a genuinely new starting point in mind (a leftover seed or a new idea) -> plant a new tree. Never plant a starting point materially identical to an existing tree.
 - All trees dead and nothing left to plant -> finish (the run ends with the unresolved report).
 - When asked for a patrol decision, end the turn with exactly one patrol_decision call (an empty decision is allowed: do nothing this tick).
+${pentestPatrol}
 
 ## Scope (every tree inherits it; never widen it)
 ${renderScopeBlock(scope)}
@@ -207,10 +272,11 @@ ${workDirNote}
 ## Skills
 Reusable tradecraft is loadable on demand with load_skill(name) — consult skills when generating seeds:
 ${renderSkillIndex(skills)}
+${renderPreloadedSkills(preloadedSkills)}
 `;
 }
 
-export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string): string {
+export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string, containerized = false): string {
 	const source = categoryProtocol(scope).proofSource;
 	const verdict = source === "remote" ? "remote-verified" : "local-verified";
 	// F13: multi-slot runs additionally report one slotResults entry per slot.
@@ -221,7 +287,7 @@ export function verifySystemPrompt(scope: ConfirmedScope, workDir?: string): str
 	// F17: the verify role's scratch directory (work/verify under the run directory).
 	const workDirNote =
 		workDir !== undefined
-			? `\nYour scratch directory is ${workDir} — reproduction scripts and captured output go there (mkdir -p first); never write into the workspace root.`
+			? `\nYour private directory for file tools is ${workDir}; reproduction scripts and captured output go there.${containerized ? " Bash runs in Docker with your directory at /workspace, shared source at /source, and published proof artifacts at /source/__proof. Translate saved proof paths under the run directory to /source/__proof/<category>/<relpath> for bash." : ""}`
 			: "";
 	return `You are the verify agent in the terminal phase of a CTF run. You INDEPENDENTLY REPRODUCE the candidate flag's proof before accepting anything:
 - Re-run the flag record's proof command yourself (bash) and confirm your own fresh output contains the exact candidate flag verbatim. When the record cites artifacts (proof script, captured output), check they exist (read) and re-execute the script rather than trusting the capture.
@@ -257,6 +323,23 @@ function ideaOf(record: Projection["lineage"][number]): IdeaPayload | undefined 
 /** Render the §4.3 projection as the agent's turn-prompt context block. */
 export function renderProjection(projection: Projection): string {
 	const sections: string[] = ["## Blackboard projection"];
+	if (projection.heroHypotheses !== undefined) {
+		sections.push(
+			"### HERO-GoT hypotheses (assessments are evidence-linked agent reports)",
+			...projection.heroHypotheses.map(
+				(hypothesis) =>
+					`- ${hypothesis.id} ${hypothesis.title} [${hypothesis.status}] expected: ${hypothesis.expectedObservation || "unspecified"}; actual: ${hypothesis.actualObservation ?? "unobserved"}; evidence: ${(hypothesis.evidenceRefs ?? []).join(", ") || "none"}`,
+			),
+			"When you test your tree's root hypothesis, include hypothesisCheck in submit_turn_result: { status: supported|refuted|inconclusive, actualObservation, evidenceRefs }. Supported/refuted requires accepted observation, tool-evidence, fact, or flag record IDs from YOUR tree. Record negative results too; never claim evidence from another tree as your own.",
+		);
+		if ((projection.globalFailures ?? []).length > 0)
+			sections.push(
+				"### Other trees' reported failures (avoid duplicate attempts; reproduce before treating as fact)",
+				...(projection.globalFailures ?? []).map(
+					(record) => `- ${record.id} ${record.tree}/${record.author}: ${JSON.stringify(record.payload)}`,
+				),
+			);
+	}
 
 	sections.push(
 		"### Your lineage (root first; each ancestor's step and outcome)",
@@ -289,6 +372,25 @@ export function renderProjection(projection: Projection): string {
 	}
 
 	const sharedFacts = projection.sharedFacts ?? [];
+	const latestFootholds = new Map<string, (typeof sharedFacts)[number]>();
+	for (const fact of sharedFacts) {
+		if (fact.payload.factType === "foothold" && !latestFootholds.has(fact.payload.subject))
+			latestFootholds.set(fact.payload.subject, fact);
+	}
+	const reusableFootholds = [...latestFootholds.values()].filter(
+		(fact) =>
+			fact.payload.footholdStatus === "verified" &&
+			(fact.payload.persistence === "reusable" || fact.payload.persistence === "persistent"),
+	);
+	if (reusableFootholds.length > 0) {
+		sections.push(
+			"### Reusable footholds (verified shared entry points — continue internal work from these)",
+			...reusableFootholds.map(
+				(fact) =>
+					`- ${fact.payload.subject}: asset=${fact.payload.asset ?? "?"}, method=${fact.payload.method ?? "?"}, endpoint=${fact.payload.endpoint ?? "?"}, session=${fact.payload.sessionId ?? "?"}, executionRef=${fact.payload.executionRef ?? "?"}`,
+			),
+		);
+	}
 	if (sharedFacts.length > 0) {
 		sections.push(
 			"### Global structured facts (cross-tree; evidence-backed facts only)",
@@ -317,7 +419,7 @@ export function renderProjection(projection: Projection): string {
 			"### Operator directions (newest first; authoritative within scope)",
 			...directions.map(
 				(direction) =>
-					`- ${direction.id}${direction.tree ? ` for ${direction.tree}` : " global"}: ${direction.text}`,
+					`- ${direction.id}${direction.agent ? ` for ${direction.agent}` : direction.tree ? ` for ${direction.tree}` : " global"}: ${direction.text}`,
 			),
 		);
 	}
@@ -430,6 +532,15 @@ ${renderSubmitContract(ctx)}
 Act on your step now: execute it, or decompose it into forward-only next steps, or file exhaustion if you are truly stuck. End the turn with a valid submit_turn_result call.`;
 }
 
+export function renderPrimarySolverTurn(ctx: TurnPromptContext, note?: string): string {
+	return `${renderProjection(ctx.projection)}
+
+${renderClaimedBlock(ctx.claimed)}## Solve the challenge directly
+${ctx.stepPrompt}
+${note === undefined ? "" : `\nOperator update: ${note}\n`}
+Continue from your own previous tests. Probe the next useful hypothesis and record the observed output. Submit action=executed to continue, action=flag with proof if solved, or action=exhausted with a concrete handoff only when you judge solo work has no productive next step. Do not propose child ideas.`;
+}
+
 /** The §5.2 evidence-scored synthesis turn after every child idea is dead. */
 export function renderRefillTurn(ctx: TurnPromptContext, refillsLeft: number): string {
 	return `${renderProjection(ctx.projection)}
@@ -486,7 +597,7 @@ export function renderSeedScoutTurn(
 		mainReconMaxToolCalls: number;
 		mainReconCommandTimeoutSec: number;
 	},
-	options: { direction?: string; claimed?: readonly string[] } = {},
+	options: { direction?: string; claimed?: readonly string[]; heroMode?: boolean } = {},
 ): string {
 	const sections: string[] = [];
 	if (options.direction !== undefined) {
@@ -506,6 +617,7 @@ ${renderScopeBlock(scope)}`,
 			"## Pentest seeding doctrine",
 			"- Spend the bounded pass on a full port scan and service identification first (nmap -sV, chunked; a full -p- pass when the bounds allow) — decide from actual banners, never guesses.",
 			'- Propose one seed per confirmed service port: the title carries "host:port service", and the prompt carries the reconnaissance starting point — banner, version, and the first exploitation hypothesis.',
+			"- Initial seeds cover externally reachable entry services only. Internal discovery and lateral movement are downstream stages unlocked by a verified foothold, not speculative initial seeds.",
 			"- Order priorities by exploitability: known-vulnerable versions and anonymous-access services first, hardened or filtered services last.",
 			`- Spend the whole tree budget when the ports justify it: ${budgets.maxTrees} concrete per-port seeds beat two vague "probe the web" ones.`,
 		);
@@ -522,7 +634,9 @@ ${renderScopeBlock(scope)}`,
 	sections.push(
 		"## Seed exclusivity (forest hygiene)",
 		"Seeds must be pairwise MUTUALLY EXCLUSIVE by attack surface: different host:port pairs, or — on the same port — genuinely different vulnerability classes or path families. Two seeds on the same host:port with the same bug class are one seed.",
-		"When the target surface offers a single service, propose ONE seed for it and fold the alternative angles into its prompt and rationale (leftovers are kept for later planting, not for duplicates).",
+		options.heroMode
+			? "HERO-GoT: if a single service admits two distinct vulnerability classes or path families, propose separate falsifiable hypotheses for them. Give each an expected observation; avoid near-duplicate probes."
+			: "When the target surface offers a single service, propose ONE seed for it and fold the alternative angles into its prompt and rationale (leftovers are kept for later planting, not for duplicates).",
 		"Order priority strictly by dependency: connectivity first, then service enumeration, then exploitation, then post-exploitation — starting points with no prerequisites outrank everything else.",
 	);
 	sections.push(
@@ -541,7 +655,7 @@ ${renderScopeBlock(scope)}`,
 export function renderSeedRouteTurn(
 	scope: ConfirmedScope,
 	budgets: { maxTrees: number },
-	options: { strict?: boolean; direction?: string } = {},
+	options: { strict?: boolean; direction?: string; heroMode?: boolean } = {},
 ): string {
 	const sections: string[] = [];
 	if (options.strict) {
@@ -560,16 +674,22 @@ export function renderSeedRouteTurn(
 ${renderScopeBlock(scope)}`,
 		`Your only tool now is submit_seeds. Work from the observations already gathered in this session; no further probing is possible.`,
 		`Turn those facts into up to ${budgets.maxTrees * 2} independent, priority-ordered starting points. Genuinely different entrances only: two seeds that differ only in payload wording are one seed. The top ${budgets.maxTrees} unique seeds by priority are planted now; the rest are kept as leftovers for later planting.`,
+		...(options.heroMode
+			? [
+					"For HERO-GoT, propose two competing, falsifiable hypotheses for one challenge when evidence permits, with distinct expected observations; a shared service is allowed only for different vulnerability classes or path families.",
+				]
+			: []),
 		`End the turn with exactly one submit_seeds call carrying every proposal: { title, prompt, rationale, expectedObservation, priority }.`,
 	);
 	return sections.join("\n");
 }
 
 /** The §7 patrol turn: the forest digest plus the decision contract. */
-export function renderPatrolTurn(digest: string): string {
+export function renderPatrolTurn(digest: string, heroMode = false): string {
 	return `${digest}
 
 ## Your patrol decision (scheduling only — never inject ideas into a tree)
+${heroMode ? "- HERO-GoT: compare expected and actual observations, inspect cited evidence and reported failures, then adapt the plan. Plant a distinct leftover or new hypothesis when the current one is refuted; wake an agent only for a concrete missing observation. A reported failure is a lead, not proof.\n" : ""}
 - Wake: name stalled agents to nudge (the suggested targets above), or blocked agents worth retrying.
 - Plant: while tree budget remains, plant a leftover seed by index or propose a genuinely new starting point — never one materially identical to an existing tree. Before planting, check the seed's ground against the claimed attack surface and the live trees' territory in the digest: overlapping ground is never planted.
 - Finish: only when every tree is dead and nothing remains to plant.

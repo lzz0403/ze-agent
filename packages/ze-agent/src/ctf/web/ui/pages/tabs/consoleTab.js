@@ -14,7 +14,7 @@ import { emptyState, statusPill } from "../../components/kit.js";
 import { toast } from "../../components/toast.js";
 
 const INPUT_HINT =
-	'直接输入自由文本可全局引导；steer [tN/a0] <方向> 可定向树 · revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit —— 挂起问题期间仍可执行明确命令，下一条非命令文本作为回答。';
+	'选择 ALL、主代理、某棵树或具体节点后，直接输入提示即可定向发送。revive / wake / kill / flag / quit 等操作命令仍可直接输入；待回答的问题使用上方独立回答框。';
 
 export async function mount(el, ctx) {
 	const { runID, stream } = ctx;
@@ -28,6 +28,7 @@ export async function mount(el, ctx) {
 	let liveClose = null;
 	let initializedActivity = false;
 	const treeDetails = new Map();
+	const targetLoads = new Set();
 	const taskSlot = h("div", { class: "wb-task-list" });
 	const taskSummary = h("div", { class: "wb-task-summary" });
 	const parallelSlot = h("div", { class: "wb-parallel" });
@@ -45,14 +46,18 @@ export async function mount(el, ctx) {
 	// --- persistent form regions (never re-created after mount) ------------
 	const input = h("input", {
 		name: "line",
-		placeholder: "输入方向，或 steer t1/a0 <方向> · revive/wake/kill/flag/quit",
+		placeholder: "输入要发送的提示或干预方向…",
 		autocomplete: "off",
 		required: true,
 	});
+	const targetSelect = h("select", { class: "wb-steer-select", "aria-label": "选择提示接收对象" },
+		h("option", { value: "all" }, "ALL · 广播给所有 Agent"),
+		h("option", { value: "main" }, "主代理 main"));
 	const sendBtn = h("button", { class: "btn primary", type: "submit" }, "发送");
 	const inputForm = h(
 		"form",
 		{ class: "card form console-input" },
+		h("div", { class: "wb-steer-target" }, h("span", { class: "small muted" }, "发送给"), targetSelect),
 		h("div", { class: "field" }, h("label", {}, "控制台输入"), input),
 		sendBtn,
 		h("details", { class: "wb-command-help" }, h("summary", {}, "命令帮助"), h("small", { class: "muted" }, INPUT_HINT)),
@@ -64,7 +69,16 @@ export async function mount(el, ctx) {
 		if (!line) return;
 		sendBtn.disabled = true;
 		try {
-			await post(`/api/runs/${encodeURIComponent(runID)}/console/input`, { line });
+			const command = /^(?:revive|wake|kill|flag|quit|exit|abort|q|steer)(?:\s|$)/i.test(line);
+			if (command) await post(`/api/runs/${encodeURIComponent(runID)}/console/input`, { line });
+			else {
+				const selected = targetSelect.value;
+				const target = selected === "main" ? { kind: "main" }
+					: selected.startsWith("tree:") ? { kind: "tree", id: selected.slice(5) }
+					: selected.startsWith("agent:") ? { kind: "agent", id: selected.slice(6) }
+					: { kind: "all" };
+				await post(`/api/runs/${encodeURIComponent(runID)}/steer`, { text: line, target });
+			}
 			input.value = "";
 			toast("已发送");
 		} catch (error) {
@@ -256,16 +270,22 @@ export async function mount(el, ctx) {
 	function renderRoster() {
 		const trees = ctx.forest?.trees ?? [];
 		if (!selectedTree && trees.length > 0) selectedTree = trees[0].root;
+		loadTargetTrees(trees);
 		const snapshot = ctx.forest?.snapshot;
 		const focus = trees.find((tree) => tree.root === selectedTree) ?? trees[0];
+		const runActive = Boolean(ctx.consoleView?.active);
 		const elapsed = ctx.forest?.startedAt ? fmtDuration((ctx.forest.finishedAt ?? Date.now()) - ctx.forest.startedAt) : "—";
+		const seedPrompt = focus?.seed?.prompt;
 		patch(taskSummary,
 			h("div", { class: "wb-run-card-top" }, h("span", { class: "wb-run-icon" }, "◎"), h("strong", {}, focus?.seed?.title || runID)),
-			h("span", { class: "wb-run-meta" }, h("i", { class: "wb-live-dot" }), ctx.consoleView?.active ? "运行中" : "已结束", ` · ${elapsed}`),
-			h("p", {}, focus?.seed?.prompt || (snapshot ? `${snapshot.runningAgents} 个代理运行中 · ${snapshot.totalRecords} 条记录` : "等待主代理播种任务")),
+			h("span", { class: "wb-run-meta" }, h("i", { class: `wb-live-dot${runActive ? "" : " ended"}` }), runActive ? "运行中" : "已结束", ` · ${elapsed}`),
+			h("p", { class: "wb-run-summary" }, seedPrompt ? truncate(seedPrompt, 150) : (snapshot ? `${snapshot.runningAgents} 个代理运行中 · ${snapshot.totalRecords} 条记录` : "等待主代理播种任务")),
+			seedPrompt ? h("a", { class: "wb-run-details-link", href: `#/runs/${encodeURIComponent(runID)}/forest` }, "查看完整任务说明 ↗") : null,
 		);
 		patch(taskSlot, trees.length ? trees.map((tree, index) => {
 			const active = tree.root === selectedTree;
+			const finished = tree.archived || tree.dead;
+			const phase = finished ? "archived" : !runActive ? "ended" : tree.activeAgents ? "active" : "waiting";
 			const detail = treeDetails.get(tree.root);
 			const agents = Object.values(detail?.agents ?? {}).sort((a, b) => (a.lineage?.length ?? 1) - (b.lineage?.length ?? 1) || a.id.localeCompare(b.id));
 			return h("div", { class: "wb-tree-group" },
@@ -278,8 +298,8 @@ export async function mount(el, ctx) {
 				showInspector("context");
 				void loadTree(tree.root);
 			} },
-				h("span", { class: `wb-phase-mark ${tree.archived ? "archived" : tree.dead ? "dead" : tree.activeAgents ? "active" : "waiting"}` }, tree.archived || tree.dead ? "✓" : tree.activeAgents ? "◌" : "○"),
-				h("span", { class: "wb-tree-text" }, h("strong", {}, `${index + 1}. ${tree.seed?.title || tree.seedIdea || tree.root}`), h("small", {}, tree.activeAgents ? "进行中" : tree.dead || tree.archived ? "已完成" : "等待中")),
+				h("span", { class: `wb-phase-mark ${phase}` }, finished ? "✓" : runActive && tree.activeAgents ? "◌" : "○"),
+				h("span", { class: "wb-tree-text" }, h("strong", {}, `${index + 1}. ${tree.seed?.title || tree.seedIdea || tree.root}`), h("small", {}, !runActive ? "已结束" : tree.activeAgents ? "进行中" : finished ? "已完成" : "等待中")),
 				h("span", { class: "wb-tree-count mono" }, String(tree.agents)),
 			),
 				active ? h("div", { class: "wb-agent-list" }, detail ? agents.map((agent, agentIndex) => {
@@ -304,6 +324,30 @@ export async function mount(el, ctx) {
 		const choice = agentSelect.value;
 		patch(agentSelect, options);
 		agentSelect.value = options.some((option) => option.value === choice) ? choice : "all";
+		renderTargets();
+	}
+
+	function renderTargets() {
+		const choice = targetSelect.value;
+		const options = [h("option", { value: "all" }, "ALL · 广播给所有 Agent"), h("option", { value: "main" }, "主代理 main")];
+		for (const tree of ctx.forest?.trees ?? []) {
+			options.push(h("option", { value: `tree:${tree.root}` }, `树 ${tree.root} · ${truncate(tree.seed?.title || tree.seedIdea || "调查树", 35)}`));
+			for (const agent of Object.values(treeDetails.get(tree.root)?.agents ?? {}))
+				options.push(h("option", { value: `agent:${agent.id}` }, `节点 ${agent.id}`));
+		}
+		patch(targetSelect, options);
+		targetSelect.value = options.some((option) => option.value === choice) ? choice : "all";
+	}
+
+	function loadTargetTrees(trees) {
+		for (const tree of trees) {
+			if (tree.root === selectedTree || treeDetails.has(tree.root) || targetLoads.has(tree.root)) continue;
+			targetLoads.add(tree.root);
+			void api(`/api/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(tree.root)}`)
+				.then((response) => { if (!disposed) { treeDetails.set(tree.root, response.tree); renderTargets(); } })
+				.catch(() => {})
+				.finally(() => targetLoads.delete(tree.root));
+		}
 	}
 
 	async function loadTree(root) {
@@ -312,6 +356,7 @@ export async function mount(el, ctx) {
 			const { tree } = await api(`/api/runs/${encodeURIComponent(runID)}/trees/${encodeURIComponent(root)}`);
 			if (disposed || token !== treeLoad || root !== selectedTree) return;
 			treeDetails.set(root, tree);
+			renderTargets();
 			activity.setRecords(Object.values(tree.records ?? {}));
 			if (!initializedActivity) {
 				initializedActivity = true;
@@ -327,12 +372,17 @@ export async function mount(el, ctx) {
 	}
 
 	function renderSuggestions(tree) {
+		if (!ctx.consoleView?.active) {
+			patch(suggestions);
+			return;
+		}
 		const ideas = Object.values(tree.records ?? {}).filter((record) => record.kind === "idea" && record.payload?.status !== "dead")
 			.sort((a, b) => b.ts - a.ts).slice(0, 3);
 		patch(suggestions, ideas.length ? h("div", { class: "wb-suggestion-inner" },
 			h("div", { class: "wb-suggestion-title" }, "下一步建议", h("span", {}, "选择后可编辑方向")),
 			h("div", { class: "wb-suggestion-actions" }, ideas.map((record) => h("button", { type: "button", onclick: () => {
-				input.value = `steer ${selectedAgent || selectedTree + "/a0"} ${record.payload.prompt || record.payload.title || ""}`;
+				targetSelect.value = selectedAgent ? `agent:${selectedAgent}` : `tree:${selectedTree}`;
+				input.value = record.payload.prompt || record.payload.title || "";
 				input.focus();
 			} }, h("strong", {}, truncate(record.payload.title || record.id, 34)), h("small", {}, truncate(record.payload.prompt || "", 60)))))
 		) : null);
@@ -400,9 +450,13 @@ export async function mount(el, ctx) {
 		}
 		// F13/F14: slot occupancy grouped per tree — slots live in a per-tree
 		// namespace, so every tree fills its own flag1..flagN.
+		const targetOf = (entry) => {
+			const target = String(entry?.target ?? "");
+			return target && entry?.port !== undefined && !/:\d+(?=[/?#]|$)/.test(target) ? `${target}:${entry.port}` : target;
+		};
 		const contextOf = (entry) =>
 			[
-				`${entry?.target ?? ""}${entry?.port !== undefined ? `:${entry.port}` : ""}` || undefined,
+				targetOf(entry) || undefined,
 				entry?.service,
 				entry?.vuln,
 			]
@@ -510,7 +564,8 @@ export async function mount(el, ctx) {
 							entry.slot ? h("span", { class: "pill small" }, entry.slot) : null,
 							h("span", { class: "flag-line mono" }, entry.candidateFlag),
 						),
-						contextOf(entry) ? h("div", { class: "muted small mono" }, `目标: ${contextOf(entry)}`) : null,
+						targetOf(entry) ? h("div", { class: "wb-flag-target" }, h("span", {}, "目标"), h("strong", { class: "mono" }, targetOf(entry))) : null,
+						(entry.service || entry.vuln) ? h("div", { class: "wb-flag-context" }, [entry.service, entry.vuln].filter(Boolean).join(" · ")) : null,
 						h("div", { class: "wb-proof-label" }, "证明命令"),
 						h("pre", { class: "wb-proof mono" }, entry.command),
 						entry.observation ? h("div", {}, h("div", { class: "wb-proof-label" }, "原始内容", h("button", { class: "wb-copy", type: "button", onclick: async () => {
@@ -616,7 +671,7 @@ export async function mount(el, ctx) {
 		sendBtn.disabled = closed;
 		input.placeholder = closed
 			? "运行已结束，控制台输入已关闭"
-			: "revive <recordID> <原因> · wake <agentID> · kill <agentID> · flag accept/reject <recordID> · quit";
+		: "输入提示，选择接收对象后发送；操作命令仍可直接输入";
 		renderRoster();
 		renderContext();
 		if (selectedTree) void loadTree(selectedTree);

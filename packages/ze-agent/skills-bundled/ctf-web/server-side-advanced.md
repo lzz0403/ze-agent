@@ -8,7 +8,6 @@
   - [Brace Stripping](#brace-stripping)
   - [Double URL Encoding](#double-url-encoding)
   - [Python os.path.join](#python-ospathjoin)
-  - [Charset Conversion After Blacklist Check (iconv UTF-16LE)](#charset-conversion-after-blacklist-check-iconv-utf-16le)
 - [Nginx Alias Traversal to Leak .env (VolgaCTF 2018)](#nginx-alias-traversal-to-leak-env-volgactf-2018)
 - [/dev/fd Symlink to Bypass /proc Filter (Google CTF 2017)](#devfd-symlink-to-bypass-proc-filter-google-ctf-2017)
 - [Unicode Homoglyph Path Traversal U+2E2E (CSAW 2017)](#unicode-homoglyph-path-traversal-u2e2e-csaw-2017)
@@ -103,23 +102,6 @@ zip -y exploit.zip file.txt
 
 ### Python os.path.join
 `os.path.join('/app/public', '/etc/passwd')` → `/etc/passwd` (absolute path ignores prefix)
-
-### Charset Conversion After Blacklist Check (iconv UTF-16LE) (distilled: dis MediaDrive, 2026-08-08)
-
-**Pattern:** The app validates a path against a keyword blacklist (`/flag|\.\.|php:|data:|expect:/i`) on the *raw input bytes*, then runs a charset conversion (`iconv($user_encoding, "UTF-8//IGNORE", $path)`) before the file API. If the source charset is attacker-controlled (e.g. from a forgeable session object), send the target path as multibyte-encoded raw bytes: the regex sees no contiguous ASCII keywords, and `iconv` reassembles the plaintext path afterwards.
-
-```python
-# "/flag" as UTF-16LE: 2f 00 66 00 6c 00 61 00 67 00
-# No byte-level "flag" or "/flag" substring -> blacklist misses.
-raw   = "/flag".encode("utf-16le")          # attacker-chosen charset = UTF-16LE
-param = "".join(f"%{b:02x}" for b in raw)   # URL-encode per byte; never type NUL bytes in a terminal
-# GET /read.php?f=%2f%00%66%00%6c%00%61%00%67%00
-# iconv("UTF-16LE", "UTF-8//IGNORE", ...) -> "/flag" -> file_get_contents("/flag")
-```
-
-**When it works:** the check runs strictly *before* the conversion/normalization step, and the sink (`file_get_contents`, `include`, ...) receives the post-conversion string with no `realpath`/directory-boundary check. A sibling endpoint that does `realpath` + prefix validation is *not* the same bug — pick the unguarded one. Other charsets to try: UTF-16BE, UTF-7, Shift-JIS/GBK trailing-byte tricks (same idea against SQL escaping: see sql-injection.md "Shift-JIS Encoding SQL Injection").
-
-**Key insight:** Compare the byte representation the security check sees with the one the dangerous API sees — any decode / charset-convert / normalize step between them is a bypass candidate.
 
 ---
 
@@ -347,22 +329,6 @@ curl "http://target/?f=/dev/fd/3"   # often a database or config file
    ```
 
 **Key insight:** Even when Werkzeug console is only reachable from localhost, the combination of SSRF + gopher protocol allows full PIN bypass and RCE. The PIN trust cookie authenticates the session without needing the actual PIN entry.
-
-**Variant — source-code SECRET_KEY is a decoy until verified (distilled: dis5 ekko-exec, 2026-08-08):**
-
-Hardcoded `SECRET_KEY` in audited source is only a *candidate* — deployments routinely replace it. Before forging anything, take a cookie the server itself issued (the `Set-Cookie` session from your own register/login) and verify the candidate key against it:
-
-```python
-s = SecureCookieSessionInterface().get_signing_serializer(app)
-s.loads(server_cookie)            # no max_age -> rules out expiry
-# BadSignature/BadTimeSignature -> deployed key differs from source; stop forging
-```
-
-`flask-unsign --verify --cookie '<server_cookie>' --secret '<candidate>'` does the same check.
-
-Pitfalls:
-- A `302 /login` after sending a forged cookie is an ambiguous signal (wrong key, timestamp issue, or insufficient claims). Pin the key question down with the verify step above first.
-- itsdangerous signatures embed a timestamp. If your clock is *behind* the server's (compare with the response `Date` header), your locally signed cookie looks like it comes "from the future" and can be rejected — or mislead root-cause analysis. Reusing the server cookie's timestamp does not fix a wrong key; only signature verification distinguishes the two.
 
 ---
 

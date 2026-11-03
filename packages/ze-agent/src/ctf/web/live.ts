@@ -51,7 +51,8 @@ export type LiveEvent =
 	| { type: "thinking"; delta: string }
 	| { type: "tool_start"; id: string; name: string; args: unknown }
 	| { type: "tool_end"; id: string; name: string; isError: boolean; output: string }
-	| { type: "done"; stopReason: string; usage?: Usage }
+	| { type: "done"; stopReason: string; errorMessage?: string; usage?: Usage }
+	| { type: "retry"; attempt: number; maxAttempts: number; delayMs: number; message: string }
 	| { type: "error"; message: string };
 
 export interface LiveFrame {
@@ -109,10 +110,11 @@ export function translateStreamEvent(event: AgentHarnessEvent): LiveEvent | unde
 		};
 	}
 	if (event.type === "turn_end") {
-		const message = event.message as { stopReason?: string; usage?: Usage };
+		const message = event.message as { stopReason?: string; errorMessage?: string; usage?: Usage };
 		return {
 			type: "done",
 			stopReason: message.stopReason ?? "unknown",
+			...(message.errorMessage !== undefined ? { errorMessage: message.errorMessage } : {}),
 			...(message.usage !== undefined ? { usage: message.usage } : {}),
 		};
 	}
@@ -229,6 +231,18 @@ export class LiveHub {
 		attachment.unsubscribe();
 		stream.attachments.delete(agentID);
 		this.emit(runID, attachment.ref, { type: "closed" });
+	}
+
+	/** Publish retry state alongside model deltas so it survives page reloads. */
+	reportRetry(
+		runID: string,
+		ref: LiveAgentRef,
+		attempt: number,
+		maxAttempts: number,
+		delayMs: number,
+		message: string,
+	): void {
+		this.emit(runID, ref, { type: "retry", attempt, maxAttempts, delayMs, message });
 	}
 
 	/**
@@ -349,7 +363,10 @@ export class LiveHub {
 		const stream = this.streams.get(runID);
 		if (stream === undefined) return;
 		stream.ended = true;
-		for (const attachment of stream.attachments.values()) attachment.unsubscribe();
+		for (const attachment of stream.attachments.values()) {
+			attachment.unsubscribe();
+			this.emit(runID, attachment.ref, { type: "closed" });
+		}
 		stream.attachments.clear();
 	}
 

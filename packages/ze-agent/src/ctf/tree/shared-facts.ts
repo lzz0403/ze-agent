@@ -28,6 +28,10 @@ export const SHARED_FACT_PAYLOAD_FIELDS = [
 	"endpoint",
 	"credentialId",
 	"sessionStatus",
+	"sessionId",
+	"executionRef",
+	"persistence",
+	"footholdStatus",
 ] as const;
 
 const SHARED_FACT_PAYLOAD_FIELD_SET = new Set<string>(SHARED_FACT_PAYLOAD_FIELDS);
@@ -50,9 +54,11 @@ export function sharedFactProblem(payload: Record<string, unknown>, refs: readon
 	}
 	if (
 		!text(payload.factType) ||
-		!["asset", "service", "finding", "access", "route", "credential", "session"].includes(payload.factType)
+		!["asset", "service", "finding", "access", "route", "credential", "session", "foothold"].includes(
+			payload.factType,
+		)
 	)
-		return "factType must be asset/service/finding/access/route/credential/session";
+		return "factType must be asset/service/finding/access/route/credential/session/foothold";
 	if (!text(payload.subject)) return "structured fact missing subject";
 	if (refs.length === 0) return "structured fact requires at least one evidence reference";
 	if (
@@ -130,6 +136,28 @@ export function sharedFactProblem(payload: Record<string, unknown>, refs: readon
 		return "invalid sessionType";
 	if (payload.factType === "session" && !["active", "expired", "closed"].includes(String(payload.sessionStatus)))
 		return "invalid session status";
+	if (
+		payload.persistence !== undefined &&
+		!["ephemeral", "reusable", "persistent"].includes(String(payload.persistence))
+	)
+		return "invalid foothold persistence";
+	if (
+		payload.footholdStatus !== undefined &&
+		!["established", "verified", "lost", "closed"].includes(String(payload.footholdStatus))
+	)
+		return "invalid foothold status";
+	if (
+		payload.factType === "foothold" &&
+		(!text(payload.asset) || !text(payload.method) || !text(payload.persistence) || !text(payload.footholdStatus))
+	)
+		return "foothold fact requires asset, method, persistence, and footholdStatus";
+	if (
+		payload.factType === "foothold" &&
+		(payload.persistence === "reusable" || payload.persistence === "persistent") &&
+		!text(payload.sessionId) &&
+		!text(payload.executionRef)
+	)
+		return "reusable foothold requires sessionId or executionRef";
 	return undefined;
 }
 
@@ -215,5 +243,26 @@ export function promoteSharedFacts(forest: Forest, tree: Tree, records: readonly
 			refs: fact.refs ?? [],
 			ts: fact.ts,
 		}));
-	return { ...forest, sharedFacts, credentials, sessions };
+	const footholdsById = new Map(
+		sharedFacts
+			.filter((fact) => fact.payload.factType === "foothold")
+			.map((fact) => [fact.payload.subject, fact] as const),
+	);
+	const footholds = [...footholdsById.values()].map((fact) => ({
+		id: fact.payload.subject,
+		tree: fact.tree,
+		recordId: fact.recordId,
+		asset: fact.payload.asset ?? "unknown",
+		method: fact.payload.method ?? "unknown",
+		...(fact.payload.level ? { level: fact.payload.level } : {}),
+		persistence: fact.payload.persistence ?? "ephemeral",
+		status: fact.payload.footholdStatus ?? "established",
+		...(fact.payload.endpoint ? { endpoint: fact.payload.endpoint } : {}),
+		...(fact.payload.sessionId ? { sessionId: fact.payload.sessionId } : {}),
+		...(fact.payload.credentialId ? { credentialId: fact.payload.credentialId } : {}),
+		...(fact.payload.executionRef ? { executionRef: fact.payload.executionRef } : {}),
+		refs: fact.refs ?? [],
+		ts: fact.ts,
+	}));
+	return { ...forest, sharedFacts, credentials, sessions, footholds };
 }

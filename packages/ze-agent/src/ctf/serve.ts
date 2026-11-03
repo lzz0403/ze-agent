@@ -59,7 +59,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 	if (live === undefined) {
 		console.error(
 			chalk.yellow(
-				resolved.platformModel === undefined
+				resolved.platform?.provider === "slab-match" || resolved.platformModel === undefined
 					? "warning: no live model configured — launches will be refused until the model/API settings " +
 							"(model, baseUrl, token or credentials) are provided via the settings view or ZE_* env"
 					: "warning: no global live model configured — ordinary wizard launches are disabled; " +
@@ -95,9 +95,11 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		budgets: resolved.budgets,
 		maxConcurrentRuns,
 		skills: skills.skills,
+		refreshSkills: async () => (await discoverSkills()).skills,
 		...(live !== undefined ? { live } : {}),
 		liveApi,
 		roleModels,
+		...(resolved.webSearch !== undefined ? { webSearch: resolved.webSearch } : {}),
 		workers: toolWorkers,
 		liveHub,
 		...(resolved.filePath !== undefined ? { configPath: resolved.filePath } : {}),
@@ -118,6 +120,7 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		chat: new ChatService({
 			worktree,
 			resolveLive: () => manager.resolveLiveModels(),
+			resolveWebSearch: async () => (await resolveBudgets({ configPath: resolved.filePath })).webSearch,
 			workers: toolWorkers,
 		}),
 		workers: toolWorkers,
@@ -129,7 +132,12 @@ export async function runSupervisor(parsed: Args): Promise<void> {
 		platform = new PlatformCoordinator({
 			worktree,
 			settings: resolved.platform,
-			...(resolved.platformModel !== undefined ? { model: resolved.platformModel } : {}),
+			...(resolved.platform.provider !== "slab-match" && resolved.platformModel !== undefined
+				? { model: resolved.platformModel }
+				: {}),
+			...(resolved.platform.provider === "slab-match" && resolved.platform.useGateway === true
+				? { gateway: { baseUrl: resolved.platform.gatewayUrl ?? "", liveApi, roleModels } }
+				: {}),
 			manager,
 			controlPlane,
 		});

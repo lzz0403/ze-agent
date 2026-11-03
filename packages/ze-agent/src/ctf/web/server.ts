@@ -168,7 +168,7 @@ async function serveUi(pathname: string): Promise<Response> {
 			return new Response(await readFile(path), {
 				headers: {
 					"content-type": type,
-					"cache-control": name === "index.html" ? "no-store" : "public, max-age=300",
+					"cache-control": "no-store",
 				},
 			});
 		} catch {
@@ -256,7 +256,7 @@ async function handleLiveSse(
 		connection: "keep-alive",
 		"x-accel-buffering": "no",
 	});
-	res.write(": connected\n\n");
+	res.write(`event: heartbeat\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
 	// Last-Event-ID (EventSource auto-reconnect) wins; ?after= anchors the
 	// initial connect so the client can fetch history first, then resume the
 	// stream without a replay burst (F24).
@@ -269,7 +269,10 @@ async function handleLiveSse(
 		},
 		Number.isFinite(lastSeq) ? lastSeq : 0,
 	);
-	const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 15_000);
+	const heartbeat = setInterval(
+		() => res.write(`event: heartbeat\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`),
+		15_000,
+	);
 	const close = () => {
 		clearInterval(heartbeat);
 		unsubscribe();

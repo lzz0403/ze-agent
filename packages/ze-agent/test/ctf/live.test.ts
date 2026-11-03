@@ -212,7 +212,7 @@ describe("LiveHub", () => {
 		expect(harness.listeners.size).toBe(0);
 		const replayed: LiveFrame[] = [];
 		hub.subscribe("run-1", (frame) => replayed.push(frame));
-		expect(replayed.map((frame) => frame.event.type)).toEqual(["open", "text"]);
+		expect(replayed.map((frame) => frame.event.type)).toEqual(["open", "text", "closed"]);
 	});
 
 	it("the ring buffer is capped (oldest frames evicted)", () => {
@@ -244,8 +244,8 @@ describe("LiveHub persistence (F22)", () => {
 		await second.load("run-1");
 		const replayed: LiveFrame[] = [];
 		second.subscribe("run-1", (frame) => replayed.push(frame));
-		expect(replayed.map((frame) => frame.event.type)).toEqual(["open", "text", "tool_start", "tool_end"]);
-		expect(replayed.map((frame) => frame.seq)).toEqual([1, 2, 3, 4]);
+		expect(replayed.map((frame) => frame.event.type)).toEqual(["open", "text", "tool_start", "tool_end", "closed"]);
+		expect(replayed.map((frame) => frame.seq)).toEqual([1, 2, 3, 4, 5]);
 	});
 
 	it("continues with monotonic seq after a cold load", async () => {
@@ -497,8 +497,8 @@ describe("GET /api/runs/:id/live", () => {
 		controlPlane = await startWebControlPlane({ worktree, port: 0, live: hub });
 		const response = await fetch(`${controlPlane.url}/api/runs/nope/live`);
 		expect(response.status).toBe(200);
-		const head = await readUntil(response.body!, (text) => text.includes("connected"));
-		expect(head).toContain(": connected");
+		const head = await readUntil(response.body!, (text) => text.includes("event: heartbeat"));
+		expect(head).toContain("event: heartbeat");
 	});
 });
 
@@ -556,6 +556,7 @@ describe("live wiring (supervisor → harness taps)", () => {
 					category: "web",
 					description: "Test the authorized web target",
 					target: "https://target.htb",
+					orchestrationMode: "forest",
 				}),
 			});
 			expect(response.status).toBe(201);

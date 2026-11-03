@@ -14,6 +14,7 @@ packages/ai/src/providers/.model-generation-*/
 
 # ze-agent CTF engine run artifacts (<worktree>/.ctf/<runID>/)
 .ctf/
+agent-runs/
 
 # Environment
 .env

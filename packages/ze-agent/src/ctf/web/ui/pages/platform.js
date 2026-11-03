@@ -5,6 +5,7 @@ import { api, post } from "../lib/api.js";
 import { formatDateTime, timeAgo } from "../lib/fmt.js";
 import { confirmDialog, copyButton, metric, sectionTitle, statusPill } from "../components/kit.js";
 import { toast } from "../components/toast.js";
+import { pickWorkspace } from "../components/workspacePicker.js";
 
 const EXERCISE_STATUS = {
 	discovered: "待启动",
@@ -25,6 +26,13 @@ const CONTAINER_STATUS = {
 	stopped: "已停止",
 };
 
+const SOLVER_STAGE_LABELS = {
+	"solo-hero": "主 agent → HERO-GoT",
+	hero: "HERO-GoT 证据驱动",
+	forest: "多 Agent 回退",
+	focused: "单根 GoT",
+};
+
 function encoded(exercise) {
 	return encodeURIComponent(exercise.exerciseId);
 }
@@ -42,6 +50,14 @@ export async function mount(el) {
 	let selectedExerciseID = null;
 	let statusFilter = "all";
 	let lastState;
+	let lastSnapshot = "";
+	let renderedListSnapshot = "";
+	let renderedInspectorSnapshot = "";
+	let disposed = false;
+	let refreshing = null;
+	const connectionNotice = h("div", { class: "problem small", hidden: true });
+	const flagDrafts = new Map();
+	let submittingExerciseID = null;
 	search.addEventListener("input", () => { const at = search.selectionStart; render(lastState); search.focus(); search.setSelectionRange(at, at); });
 	const liveFeed = h("div", { class: "event-feed-list" });
 	const directiveInput = h("textarea", {
@@ -92,6 +108,28 @@ export async function mount(el) {
 		try {
 			await post(`/api/platform/${action}`);
 			toast(action === "stop" ? "协调器已停止" : action === "start" ? "协调器已启动" : "平台状态已同步");
+		} catch (error) {
+			toast(error.message, { error: true });
+		}
+		await refresh();
+	}
+
+	async function changeWorkdir() {
+		const picked = await pickWorkspace(lastState?.workdir || "");
+		if (picked === undefined || picked === lastState?.workdir) return;
+		try {
+			await post("/api/platform/workdir", { workdir: picked });
+			toast("平台工作区已保存，新启动的题目将使用此目录");
+		} catch (error) {
+			toast(error.message, { error: true });
+		}
+		await refresh();
+	}
+
+	async function resetWorkdir() {
+		try {
+			await post("/api/platform/workdir", { workdir: null });
+			toast("已恢复每道题独立的默认工作区");
 		} catch (error) {
 			toast(error.message, { error: true });
 		}
@@ -154,12 +192,50 @@ export async function mount(el) {
 		await refresh();
 	}
 
+	async function submitFlag(exercise) {
+		const flag = (flagDrafts.get(exercise.exerciseId) || "").trim();
+		if (!flag) return toast("请输入要提交的平台 Flag", { error: true });
+		submittingExerciseID = exercise.exerciseId;
+		try {
+			const result = await post(`/api/platform/exercises/${encoded(exercise)}/submit`, { flag });
+			toast(result.accepted ? "平台已接受 Flag" : `平台拒绝 Flag：${result.message || "答案不正确"}`, { error: !result.accepted });
+			if (result.accepted) flagDrafts.delete(exercise.exerciseId);
+		} catch (error) {
+			toast(error.message, { error: true });
+		} finally {
+			submittingExerciseID = null;
+			await refresh();
+		}
+	}
+
+	async function retryFlag(exercise) {
+		const pending = exercise.pendingSubmission;
+		if (!pending) return;
+		if (!(await confirmDialog("确认再次提交", `平台上次提交报错：${pending.error}\n\n确认重试「${exercise.exerciseId}」的同一 Flag？`))) return;
+		submittingExerciseID = exercise.exerciseId;
+		try {
+			const result = await post(`/api/platform/exercises/${encoded(exercise)}/retry-submit`);
+			toast(result.accepted ? "重试成功：平台已接受 Flag" : `重试完成：平台拒绝 Flag（${result.message || "答案不正确"}）`, { error: !result.accepted });
+		} catch (error) {
+			toast(`重试失败：${error.message}`, { error: true });
+		} finally {
+			submittingExerciseID = null;
+			await refresh();
+		}
+	}
+
 	function exerciseCard(exercise) {
 		const status = exercise.status;
-		const containerOpen = ["pending", "available", "stop_pending"].includes(exercise.containerStatus);
+		const displayStatus = exercise.pendingSubmission ? "waiting" : status;
+		const displayStatusLabel = exercise.pendingSubmission ? "待确认重试" : EXERCISE_STATUS[status] ?? status;
+		const containerOpen = !exercise.runnableWithoutContainer && ["pending", "available", "stop_pending"].includes(exercise.containerStatus);
 		const canCloseContainer =
 			status === "paused" ||
 			(exercise.runID === undefined && ["solved", "exhausted", "closed", "error"].includes(status));
+		const lastSubmission = exercise.submissions?.at(-1);
+		const needsContainer = lastState?.provider === "slab-match" && !exercise.runnableWithoutContainer && exercise.containerStatus !== "available";
+		const submissionUnavailable = status === "solved" || needsContainer || submittingExerciseID === exercise.exerciseId;
+		const submitDisabled = submissionUnavailable || Boolean(exercise.pendingSubmission);
 		return h(
 			"div",
 			{ class: "card stack" },
@@ -167,22 +243,24 @@ export async function mount(el) {
 				"div",
 				{ class: "row" },
 				h("strong", { class: "mono" }, exercise.exerciseId),
-				statusPill(status, { label: EXERCISE_STATUS[status] ?? status }),
+				statusPill(displayStatus, { label: displayStatusLabel }),
 			),
 			h(
 				"div",
 				{ class: "small muted" },
 				`${exercise.categoryName} · ${exercise.difficulty} · Level ${exercise.level} · ${exercise.totalScore} 分 · ` +
-					`${exercise.solverStage === "adaptive" ? "证据驱动自适应" : exercise.solverStage === "forest" ? "多 Agent 回退" : "单根 GoT"}`,
+					`${SOLVER_STAGE_LABELS[exercise.solverStage] ?? exercise.solverStage}`,
 			),
 			h(
 				"div",
 				{ class: "small" },
-				`Flag 进度 ${exercise.correctFlagCount}/${exercise.flagCount} · 容器 ${CONTAINER_STATUS[exercise.containerStatus] ?? exercise.containerStatus}` +
+				`Flag 进度 ${exercise.correctFlagCount}/${exercise.flagCount} · ${exercise.runnableWithoutContainer ? "无需题目环境" : `容器 ${CONTAINER_STATUS[exercise.containerStatus] ?? exercise.containerStatus}`}` +
 					(exercise.awaitingWriteupSince
 						? exercise.status === "solved"
 							? " · 已夺旗，等待 writeup 后自动关闭容器"
-							: " · 解题 Run 已结束，等待 writeup 后自动关闭容器"
+							: exercise.lastError?.includes("platform rejected candidate")
+								? " · 平台拒绝后保留容器供排查"
+								: " · 解题 Run 已结束，等待 writeup 后自动关闭容器"
 						: ""),
 			),
 			h("pre", { class: "mono small", style: { whiteSpace: "pre-wrap", wordBreak: "break-word" } }, exercise.description),
@@ -195,11 +273,31 @@ export async function mount(el) {
 							h("div", { class: "row mono small" }, h("span", {}, address), copyButton(address)),
 						),
 					)
-				: h("div", { class: "small muted" }, "容器尚未返回入口地址。请确认已连接平台 VPN。"),
+			: h("div", { class: "small muted" }, exercise.runnableWithoutContainer ? "此题无需启动靶机；附件链接见题目描述。" : "容器尚未返回入口地址。请确认已连接平台 VPN。"),
 			exercise.hint
 				? h("div", { class: "card stack" }, h("strong", { class: "small" }, "已领取 Hint"), h("div", { class: "small" }, exercise.hint))
 				: null,
 			exercise.lastError ? h("div", { class: "problem" }, exercise.lastError) : null,
+			h("section", { class: "platform-flag-box stack" },
+				h("strong", { class: "small" }, "平台 Flag 提交"),
+				h("div", { class: "small muted" }, "平台回执是最终判定；自动发现的候选也会先提交到平台。"),
+				lastSubmission ? h("div", { class: `platform-flag-verdict ${lastSubmission.accepted ? "accepted" : "rejected"}` },
+					lastSubmission.accepted ? "平台已接受" : "平台已拒绝",
+					lastSubmission.message ? ` · ${lastSubmission.message}` : "",
+					` · ${formatDateTime(lastSubmission.submittedAt)}`,
+				) : null,
+				exercise.pendingSubmission ? h("div", { class: "platform-flag-retry stack" },
+					h("div", { class: "small" }, "平台提交报错，等待你确认是否重试。"),
+					h("div", { class: "mono small", style: { overflowWrap: "anywhere" } }, exercise.pendingSubmission.submittedFlag ?? exercise.pendingSubmission.candidateFlag),
+					h("button", { class: "btn small", type: "button", disabled: submissionUnavailable, onclick: () => retryFlag(exercise) }, "确认重试提交"),
+				) : null,
+				h("form", { class: "platform-flag-form", onsubmit: (event) => { event.preventDefault(); void submitFlag(exercise); } },
+					h("input", { type: "text", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "输入 Flag 后提交到平台", value: flagDrafts.get(exercise.exerciseId) || "", dataset: { flagExercise: exercise.exerciseId }, oninput: (event) => flagDrafts.set(exercise.exerciseId, event.target.value) }),
+					h("button", { class: "btn primary small", type: "submit", disabled: submitDisabled }, submittingExerciseID === exercise.exerciseId ? "提交中…" : "提交 Flag"),
+				),
+				needsContainer ? h("div", { class: "small muted" }, "动态 Flag 需在题目容器运行时提交。") : null,
+				exercise.pendingSubmission ? h("div", { class: "small muted" }, "请先确认重试上一次提交，再提交其他 Flag。") : null,
+			),
 			h(
 				"div",
 				{ class: "row" },
@@ -231,10 +329,10 @@ export async function mount(el) {
 								"只关容器",
 							)
 						: null,
-					status === "paused"
+					status === "paused" && !exercise.runnableWithoutContainer
 						? h("button", { class: "btn", onclick: () => controlContainer(exercise, "restart") }, "重启容器")
 						: null,
-					exercise.hintRequestedAt === undefined && status !== "solved"
+						lastState?.provider !== "slab-match" && exercise.hintRequestedAt === undefined && status !== "solved"
 						? h("button", { class: "btn", onclick: () => requestHint(exercise) }, "领取 Hint（会扣分）")
 						: null,
 				),
@@ -248,6 +346,8 @@ export async function mount(el) {
 	function render(state) {
 		lastState = state;
 		if (state === undefined) {
+			renderedListSnapshot = "";
+			renderedInspectorSnapshot = "";
 			patch(
 				coordinatorSlot,
 				h(
@@ -279,7 +379,7 @@ export async function mount(el) {
 		const correctFlags = exercises.reduce((total, exercise) => total + exercise.correctFlagCount, 0);
 		const totalFlags = exercises.reduce((total, exercise) => total + exercise.flagCount, 0);
 		const activeContainers = exercises.filter((exercise) =>
-			["pending", "available", "stop_pending"].includes(exercise.containerStatus),
+			!exercise.runnableWithoutContainer && ["pending", "available", "stop_pending"].includes(exercise.containerStatus),
 		).length;
 		patch(
 			coordinatorSlot,
@@ -295,9 +395,22 @@ export async function mount(el) {
 				h(
 					"div",
 					{ class: "small muted" },
-					`模型路由：${state.modelRoute === "gateway" ? "中心调度专用网关" : "默认模型"} · 最近同步：${
+						`平台：${state.provider === "slab-match" ? "Slab Match" : "TSec Benchmark"} · 模型路由：${state.modelRoute === "gateway" ? "比赛网关" : "默认模型 API"} · 最近同步：${
 						state.lastSyncedAt ? `${formatDateTime(state.lastSyncedAt)}（${timeAgo(state.lastSyncedAt)}）` : "尚未同步"
 					}`,
+				),
+				h(
+					"div",
+					{ class: "platform-workdir" },
+					h("div", { class: "platform-workdir-copy" },
+						h("strong", { class: "small" }, "解题工作区"),
+						h("span", { class: "mono small", title: state.workdir || "" }, state.workdir || "默认：每道题独立工作区"),
+						h("span", { class: "small muted" }, "更改只影响新启动的题目；正在运行的题目保持原目录。"),
+					),
+					h("div", { class: "row" },
+					state.workdir ? h("button", { class: "btn small", type: "button", onclick: () => void resetWorkdir() }, "恢复默认") : null,
+					h("button", { class: "btn small", type: "button", onclick: () => void changeWorkdir() }, "选择工作区"),
+				),
 				),
 				h(
 					"div",
@@ -314,7 +427,7 @@ export async function mount(el) {
 			metric("已完成题目", `${solved}/${exercises.length}`, "平台 is_completed"),
 			metric("Flag 进度", `${correctFlags}/${totalFlags}`, "支持一题多 Flag"),
 			metric("活跃容器", activeContainers, `平台上限 ${state.maxConcurrentExercises ?? 3}`),
-			metric("模型路由", state.modelRoute === "gateway" ? "独立网关" : "默认模型"),
+			metric("模型路由", state.modelRoute === "gateway" ? "比赛网关" : "默认 API"),
 		);
 		patch(
 			liveFeed,
@@ -338,20 +451,47 @@ export async function mount(el) {
 			const matchStatus = statusFilter === "all" || (statusFilter === "running" ? ["running", "preparing", "waiting"].includes(exercise.status) : statusFilter === "solved" ? exercise.status === "solved" : !["running", "preparing", "waiting", "solved"].includes(exercise.status));
 			return matchStatus && (!needle || [exercise.exerciseId, exercise.categoryName, exercise.description].some((value) => String(value || "").toLowerCase().includes(needle)));
 		});
+		const listSnapshot = JSON.stringify([state.exercises, statusFilter, needle, selectedExerciseID]);
+		if (listSnapshot !== renderedListSnapshot) {
+			renderedListSnapshot = listSnapshot;
 		patch(exerciseSlot,
 			h("div", { class: "platform-list-toolbar" }, h("div", { class: "suite-filter-tabs" }, filterDefs.map(([key, label]) => h("button", { class: `suite-filter-tab${statusFilter === key ? " active" : ""}`, type: "button", onclick: () => { statusFilter = key; render(lastState); } }, label, h("span", {}, String(counts[key]))))), search),
-			h("div", { class: "platform-table" }, h("div", { class: "platform-table-head" }, "题目 / ID", "分类", "难度", "分值", "状态", "Flag", "容器", "运行"), visible.length ? visible.map((exercise) => h("button", { class: `platform-table-row${selectedExerciseID === exercise.exerciseId ? " selected" : ""}`, type: "button", onclick: () => { selectedExerciseID = exercise.exerciseId; render(lastState); } }, h("span", { class: "mono" }, exercise.exerciseId), h("span", {}, exercise.categoryName || "—"), h("span", {}, exercise.difficulty || "—"), h("span", { class: "mono" }, String(exercise.totalScore ?? "—")), statusPill(exercise.status, { label: EXERCISE_STATUS[exercise.status] ?? exercise.status }), h("span", { class: "mono" }, `${exercise.correctFlagCount}/${exercise.flagCount}`), h("span", {}, CONTAINER_STATUS[exercise.containerStatus] ?? exercise.containerStatus), h("span", {}, exercise.runID ? "查看详情 →" : "—"))) : h("div", { class: "platform-empty-list" }, "没有匹配的题目。")),
+			h("div", { class: "platform-table" }, h("div", { class: "platform-table-head" }, "题目 / ID", "分类", "难度", "分值", "状态", "Flag", "容器", "运行"), visible.length ? visible.map((exercise) => h("button", { class: `platform-table-row${selectedExerciseID === exercise.exerciseId ? " selected" : ""}`, type: "button", onclick: () => { selectedExerciseID = exercise.exerciseId; render(lastState); } }, h("span", { class: "mono" }, exercise.exerciseId), h("span", {}, exercise.categoryName || "—"), h("span", {}, exercise.difficulty || "—"), h("span", { class: "mono" }, String(exercise.totalScore ?? "—")), statusPill(exercise.pendingSubmission ? "waiting" : exercise.status, { label: exercise.pendingSubmission ? "待确认重试" : EXERCISE_STATUS[exercise.status] ?? exercise.status }), h("span", { class: "mono" }, `${exercise.correctFlagCount}/${exercise.flagCount}`), h("span", {}, exercise.runnableWithoutContainer ? "无需靶机" : CONTAINER_STATUS[exercise.containerStatus] ?? exercise.containerStatus), h("span", {}, exercise.runID ? "查看详情 →" : "—"))) : h("div", { class: "platform-empty-list" }, "没有匹配的题目。")),
 		);
+		}
+		const focusedFlag = document.activeElement?.dataset?.flagExercise;
+		const caret = focusedFlag ? document.activeElement.selectionStart : null;
 		const selected = exercises.find((exercise) => exercise.exerciseId === selectedExerciseID);
-		patch(inspectorSlot, h("div", { class: "platform-inspector-head" }, "题目详情"), selected ? exerciseCard(selected) : h("div", { class: "platform-inspector-empty muted small" }, "选择一道题目查看详情。"));
+		const inspectorSnapshot = JSON.stringify([selected, state.provider, submittingExerciseID]);
+		if (inspectorSnapshot !== renderedInspectorSnapshot) {
+			renderedInspectorSnapshot = inspectorSnapshot;
+			patch(inspectorSlot, h("div", { class: "platform-inspector-head" }, "题目详情"), selected ? exerciseCard(selected) : h("div", { class: "platform-inspector-empty muted small" }, "选择一道题目查看详情。"));
+			if (focusedFlag && focusedFlag === selectedExerciseID) {
+				const input = inspectorSlot.querySelector("[data-flag-exercise]");
+				if (input) { input.focus(); if (caret !== null) input.setSelectionRange(caret, caret); }
+			}
+		}
 	}
 
 	async function refresh() {
-		try {
-			render(await api("/api/platform"));
-		} catch {
-			render(undefined);
-		}
+		if (disposed || refreshing) return refreshing;
+		refreshing = (async () => {
+			try {
+				const state = await api("/api/platform", { signal: AbortSignal.timeout(10_000) });
+				if (disposed) return;
+				connectionNotice.hidden = true;
+				const snapshot = JSON.stringify(state);
+				if (snapshot !== lastSnapshot) { lastSnapshot = snapshot; render(state); }
+			} catch (error) {
+				if (disposed) return;
+				if (error.status === 409 && lastState === undefined) { lastSnapshot = ""; render(undefined); connectionNotice.hidden = true; }
+				else {
+					connectionNotice.textContent = `平台状态暂时无法更新：${error.message || "请求超时"}。正在自动重试，已显示上次成功同步的内容。`;
+					connectionNotice.hidden = false;
+				}
+			} finally { refreshing = null; }
+		})();
+		return refreshing;
 	}
 
 	patch(
@@ -371,11 +511,13 @@ export async function mount(el) {
 				),
 			),
 		),
-		h("div", { class: "platform-main" }, coordinatorSlot, metricsSlot, sectionTitle("题目"), exerciseSlot, eventSlot),
+		h("div", { class: "platform-main" }, connectionNotice, coordinatorSlot, metricsSlot, sectionTitle("题目"), exerciseSlot, eventSlot),
 		inspectorSlot,
 	);
 
 	await refresh();
-	const timer = setInterval(refresh, 5000);
-	return () => clearInterval(timer);
+	const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
+	const onVisible = () => { if (!document.hidden) void refresh(); };
+	document.addEventListener("visibilitychange", onVisible);
+	return () => { disposed = true; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
 }

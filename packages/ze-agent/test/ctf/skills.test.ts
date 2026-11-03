@@ -2,7 +2,7 @@
  * skills.test.ts — two-layer skill library discovery tests (§13.7, §16/F2).
  */
 
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -27,19 +27,10 @@ async function dropSkill(dir: string, frontmatter: string, body = "skill body\n"
 	await writeFile(join(skillsDir, dir, "SKILL.md"), `---\n${frontmatter}\n---\n${body}`, "utf8");
 }
 
-const BUNDLED_NAMES = [
-	"binary-exploitation",
-	"cryptanalysis",
-	"ctf-web",
-	"forensics",
-	"lateral-movement",
-	"network-enumeration",
-	"privilege-escalation",
-	"re-unicorn-emulation",
-	"reverse-engineering",
-	"web-enumeration",
-	"web-exploitation",
-];
+const BUNDLED_NAMES = Object.keys(EMBEDDED_SKILLS)
+	.filter((path) => path.endsWith("/SKILL.md"))
+	.map((path) => path.slice(0, -"/SKILL.md".length))
+	.sort();
 
 describe("discoverSkills (§13.7)", () => {
 	it("creates a missing bundled-cache root recursively", async () => {
@@ -83,13 +74,27 @@ describe("discoverSkills (§13.7)", () => {
 		expect(skills.find((s) => s.name === "ctf-web")?.description).toBe("user override version");
 	});
 
-	it("fully rewrites the bundled cache on every discovery (tampering is reverted)", async () => {
+	it("restores changed files, prunes stale files, and preserves unchanged files", async () => {
 		await discoverSkills(skillsDir, bundledDir);
 		const target = join(bundledDir, "ctf-web", "SKILL.md");
 		await writeFile(target, "tampered", "utf8");
+		const unchanged = join(bundledDir, BUNDLED_NAMES[0], "SKILL.md");
+		await utimes(unchanged, new Date(0), new Date(0));
+		const stale = join(bundledDir, "stale.txt");
+		await writeFile(stale, "stale", "utf8");
 
 		await discoverSkills(skillsDir, bundledDir);
 		expect(await readFile(target, "utf8")).toBe(EMBEDDED_SKILLS["ctf-web/SKILL.md"]);
+		expect((await stat(unchanged)).mtimeMs).toBe(0);
+		await expect(stat(stale)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("serializes concurrent discovery against the same bundled cache", async () => {
+		const results = await Promise.all([discoverSkills(skillsDir, bundledDir), discoverSkills(skillsDir, bundledDir)]);
+		for (const result of results) {
+			expect(result.diagnostics).toEqual([]);
+			expect(result.skills.map((skill) => skill.name).sort()).toEqual(BUNDLED_NAMES);
+		}
 	});
 
 	it("surfaces diagnostics for malformed skills without failing discovery", async () => {

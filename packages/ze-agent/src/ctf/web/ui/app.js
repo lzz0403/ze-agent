@@ -12,7 +12,7 @@
  */
 
 import { h, patch } from "./lib/dom.js";
-import { api, del, post } from "./lib/api.js";
+import { api, del } from "./lib/api.js";
 import { getState, setState, subscribe } from "./lib/store.js";
 import { timeAgo } from "./lib/fmt.js";
 import { currentTheme, toggleTheme, onThemeChange } from "./lib/theme.js";
@@ -25,7 +25,7 @@ import * as settingsPage from "./pages/settings.js";
 import * as intakePage from "./pages/intake.js";
 import * as attentionPage from "./pages/attention.js";
 import * as platformPage from "./pages/platform.js";
-import * as runPage from "./pages/run.js";
+import * as runPage from "./pages/run.js?v=20261025-ui-fixes-3";
 import * as treePage from "./pages/tree.js";
 import * as agentPage from "./pages/agent.js";
 import * as artifactsPage from "./pages/artifacts.js";
@@ -87,8 +87,10 @@ function matchRoute(parts) {
 }
 
 let currentUnmount = null;
+let renderGeneration = 0;
 
 async function render() {
+	const generation = ++renderGeneration;
 	const parts = route();
 	const { route: matched, params } = matchRoute(parts);
 	document.body.classList.add("workbench-mode");
@@ -108,11 +110,22 @@ async function render() {
 	view.replaceChildren();
 	view.scrollTo?.(0, 0);
 	if (parts[0] !== "runs") view.append(suiteHeader(parts));
+	const host = h("div", { class: "route-host" });
+	view.append(host);
 	try {
-		currentUnmount = (await matched.page.mount(view, { ...params, tab: matched.tab })) || null;
+		const unmount = (await matched.page.mount(host, { ...params, tab: matched.tab })) || null;
+		if (generation !== renderGeneration) {
+			if (typeof unmount === "function") {
+				try { unmount(); } catch (error) { console.error(error); }
+			}
+			host.remove();
+			return;
+		}
+		currentUnmount = unmount;
 	} catch (error) {
+		if (generation !== renderGeneration) { host.remove(); return; }
 		console.error(error);
-		view.append(errorView(error));
+		host.append(errorView(error));
 	}
 }
 
@@ -147,7 +160,7 @@ function errorView(error) {
 // ---------------------------------------------------------------------------
 
 const ICON = {
-	plus: '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+	chat: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.8 3h10.4a1.3 1.3 0 011.3 1.3v6.4a1.3 1.3 0 01-1.3 1.3H7.2l-3 2.4v-2.4H2.8a1.3 1.3 0 01-1.3-1.3V4.3A1.3 1.3 0 012.8 3z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>',
 	folder:
 		'<svg viewBox="0 0 16 16" width="15" height="15"><path d="M2 4.2A1.2 1.2 0 013.2 3h2.9l1.4 1.7h5.3A1.2 1.2 0 0114 5.9v5.9a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>',
 	runs: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2" y="2" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><rect x="8.8" y="2" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><rect x="2" y="8.8" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><rect x="8.8" y="8.8" width="5.2" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
@@ -161,6 +174,7 @@ const ICON = {
 
 let sidebarSessions = null;
 let attentionBadgeEl = null;
+let sidebarSnapshot = "";
 
 /** 工作区路径的显示名（basename）。 */
 function workdirName(workdir) {
@@ -180,6 +194,9 @@ function renderSessions() {
 	}
 	const parts = route();
 	const activeID = parts[0] === "chat" ? (parts[1] ?? null) : null;
+	const snapshot = JSON.stringify([chatSessions, intake?.waiting, count, activeID, Math.floor(Date.now() / 60_000)]);
+	if (snapshot === sidebarSnapshot) return;
+	sidebarSnapshot = snapshot;
 	if (chatSessions.length === 0) {
 		patch(sidebarSessions, h("div", { class: "side-empty muted small" }, "暂无对话"));
 		return;
@@ -251,26 +268,21 @@ function buildShell() {
 	);
 	onThemeChange((theme) => (themeBtn.textContent = theme === "dark" ? "☀" : "☾"));
 
-	const newBtn = h(
+	const chatBtn = h(
 		"button",
 		{ class: "side-new", type: "button" },
-		h("span", { class: "side-new-icon", html: ICON.plus }),
-		h("span", {}, "新对话"),
+		h("span", { class: "side-new-icon", html: ICON.chat }),
+		h("span", {}, "对话"),
 	);
-	newBtn.addEventListener("click", async () => {
-		try {
-			const workdir = localStorage.getItem("ze-chat-workdir") || "";
-			const { id } = await post("/api/chat/sessions", workdir ? { workdir } : {});
-			await refreshChatSessions();
-			location.hash = `#/chat/${encodeURIComponent(id)}`;
-		} catch (error) {
-			toast(error.message, { error: true });
-		}
+	chatBtn.addEventListener("click", () => {
+		if (route()[0] === "chat") return;
+		const latest = getState().chatSessions[0];
+		location.hash = latest ? `#/chat/${encodeURIComponent(latest.id)}` : "#/chat";
 	});
 
 	sidebarSessions = h("div", { class: "side-sessions" });
 	const conversationRail = h("aside", { class: "conversation-rail" },
-		h("div", { class: "conversation-rail-head" }, h("strong", {}, "对话历史"), h("button", { class: "btn small", type: "button", onclick: () => newBtn.click() }, "+ 新建对话")),
+		h("div", { class: "conversation-rail-head" }, h("strong", {}, "对话历史"), h("button", { class: "btn small", type: "button", onclick: () => { location.hash = "#/chat"; } }, "+ 新建对话")),
 		h("div", { class: "side-label" }, "工作区与会话"),
 		sidebarSessions,
 	);
@@ -283,7 +295,7 @@ function buildShell() {
 			h("span", { class: "brand-mark" }, "澤"),
 			h("span", { class: "brand-text" }, h("h1", {}, "澤agent"), h("small", {}, "Control Plane")),
 		),
-		newBtn,
+		chatBtn,
 		h(
 			"div",
 			{ class: "side-icons" },
@@ -309,6 +321,12 @@ function buildShell() {
 
 let attentionPolling = false;
 let lastAttentionPoll = 0;
+let runsPolling = null;
+let chatsPolling = null;
+let settingsPolling = null;
+let runsSnapshot = "";
+let chatsSnapshot = "";
+let settingsSnapshot = "";
 
 async function pollAttentionBadge(runs, intake) {
 	if (attentionPolling || Date.now() - lastAttentionPoll < 15000) return;
@@ -318,55 +336,77 @@ async function pollAttentionBadge(runs, intake) {
 		const results = await Promise.all(runs.slice(0, 24).map(async (run) => {
 			const id = encodeURIComponent(run.id);
 			const [flags, forest, consoleView] = await Promise.all([
-				run.active ? api(`/api/runs/${id}/flags`).catch(() => null) : null,
-				run.active ? api(`/api/runs/${id}/forest`).catch(() => null) : null,
-				run.active ? api(`/api/runs/${id}/console`).catch(() => null) : null,
+				run.active ? api(`/api/runs/${id}/flags`, { signal: AbortSignal.timeout(8_000) }).catch(() => null) : null,
+				run.active ? api(`/api/runs/${id}/forest`, { signal: AbortSignal.timeout(8_000) }).catch(() => null) : null,
+				run.active ? api(`/api/runs/${id}/console`, { signal: AbortSignal.timeout(8_000) }).catch(() => null) : null,
 			]);
 			return (run.active ? flags?.pending?.length || 0 : 0) + (consoleView?.pendingQuestion ? 1 : 0) + (forest?.snapshot?.blockedAgents > 0 ? 1 : 0);
 		}));
-		setState({ attentionCount: results.reduce((total, count) => total + count, intake?.waiting ? 1 : 0) });
+		const attentionCount = results.reduce((total, count) => total + count, intake?.waiting ? 1 : 0);
+		if (getState().attentionCount !== attentionCount) setState({ attentionCount });
 	} finally {
 		attentionPolling = false;
 	}
 }
 
-async function pollRuns() {
-	try {
-		const data = await api("/api/runs");
-		setState({ runs: data.runs || [], intake: data.intake || null });
-		void pollAttentionBadge(data.runs || [], data.intake).catch(() => {});
-		const counter = document.querySelector(".suite-live-count");
-		if (counter) counter.textContent = `${(data.runs || []).filter((run) => run.active).length} 个运行中`;
-	} catch {
-		// transient — the next tick retries; pages show their own errors
-	}
+function pollRuns() {
+	if (runsPolling) return runsPolling;
+	runsPolling = (async () => {
+		try {
+			const data = await api("/api/runs", { signal: AbortSignal.timeout(8_000) });
+			const snapshot = JSON.stringify([data.runs || [], data.intake || null]);
+			if (snapshot !== runsSnapshot) {
+				runsSnapshot = snapshot;
+				setState({ runs: data.runs || [], intake: data.intake || null });
+			}
+			void pollAttentionBadge(data.runs || [], data.intake).catch(() => {});
+			const counter = document.querySelector(".suite-live-count");
+			if (counter) counter.textContent = `${(data.runs || []).filter((run) => run.active).length} 个运行中`;
+		} catch {
+			// transient — the next tick retries; pages keep the last good state
+		}
+	})().finally(() => { runsPolling = null; });
+	return runsPolling;
 }
 
-async function pollChatSessions() {
-	try {
-		const data = await api("/api/chat/sessions");
-		setState({ chatSessions: data.sessions || [] });
-	} catch {
-		// transient — sidebar keeps the last good list
-	}
+function pollChatSessions() {
+	if (chatsPolling) return chatsPolling;
+	chatsPolling = (async () => {
+		try {
+			const data = await api("/api/chat/sessions", { signal: AbortSignal.timeout(8_000) });
+			const snapshot = JSON.stringify(data.sessions || []);
+			if (snapshot !== chatsSnapshot) { chatsSnapshot = snapshot; setState({ chatSessions: data.sessions || [] }); }
+		} catch {
+			// transient — sidebar keeps the last good list
+		}
+	})().finally(() => { chatsPolling = null; });
+	return chatsPolling;
 }
 
-async function pollSettings() {
-	try {
-		setState({ settings: await api("/api/settings") });
-	} catch {
-		// settings page surfaces problems itself
-	}
+function pollSettings() {
+	if (settingsPolling) return settingsPolling;
+	settingsPolling = (async () => {
+		try {
+			const settings = await api("/api/settings", { signal: AbortSignal.timeout(8_000) });
+			const snapshot = JSON.stringify(settings);
+			if (snapshot !== settingsSnapshot) { settingsSnapshot = snapshot; setState({ settings }); }
+		} catch {
+			// settings page surfaces problems itself
+		}
+	})().finally(() => { settingsPolling = null; });
+	return settingsPolling;
 }
 
 function startPollers() {
 	pollRuns();
 	pollSettings();
 	pollChatSessions();
-	setInterval(pollRuns, 5000);
-	setInterval(pollChatSessions, 5000);
-	setInterval(pollSettings, 30000);
-	document.addEventListener("visibilitychange", () => !document.hidden && pollRuns());
+	setInterval(() => { if (!document.hidden) void pollRuns(); }, 5000);
+	setInterval(() => { if (!document.hidden) void pollChatSessions(); }, 5000);
+	setInterval(() => { if (!document.hidden) void pollSettings(); }, 30000);
+	document.addEventListener("visibilitychange", () => {
+		if (!document.hidden) { void pollRuns(); void pollChatSessions(); }
+	});
 }
 
 // Public for pages that mutate state (settings save, chat send, abort…).

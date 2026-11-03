@@ -5,6 +5,7 @@ import { formatClock } from "../lib/fmt.js";
 
 const MAX_ITEMS = 140;
 const HTTP_RE = /\b(?:http|fetch|request|browser|web)\b|请求/i;
+const HTTP_COMMAND_RE = /\b(?:curl|wget|Invoke-WebRequest)\b/i;
 const RECORD_LABELS = {
 	observation: "观察记录",
 	claim: "发现与判断",
@@ -63,7 +64,7 @@ function itemsFromFrames(frames) {
 			const name = start?.event?.name ?? "工具调用";
 			const args = start?.event?.args;
 			const command = jsonText(args);
-			const category = HTTP_RE.test(name) || (args && typeof args === "object" && "method" in args && "url" in args) ? "request" : "command";
+			const category = HTTP_RE.test(name) || (name === "bash" && HTTP_COMMAND_RE.test(command)) || (args && typeof args === "object" && "method" in args && "url" in args) ? "request" : "command";
 			items.push({ key: `tool:${frame.seq}`, ts: start?.ts ?? frame.ts, category, agent,
 				title: name, description: `${agent} ${e.isError ? "执行失败" : "执行完成"}`,
 				command, output: e.output, error: e.isError, frame });
@@ -140,12 +141,13 @@ export function createWorkbenchActivity({ onSelect, onCounts, footer } = {}) {
 			&& (!query || `${item.title} ${item.description} ${item.command ?? ""} ${item.output ?? ""} ${item.agent ?? ""}`.toLowerCase().includes(query)));
 		const oldSelected = [...list.children].find((child) => child.classList.contains("selected"));
 		const oldSelectedY = oldSelected?.getBoundingClientRect().top;
-		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 90;
 		const oldTop = el.scrollTop;
 		patch(list, visible.length ? visible.map(row) : h("div", { class: "wb-activity-empty" }, all.length ? "没有匹配的调查记录" : "代理开始调查后，工具输出和证据会显示在这里。"), footer);
 		const newSelected = [...list.children].find((child) => child.classList.contains("selected"));
-		if (oldSelectedY !== undefined && newSelected) el.scrollTop = oldTop + newSelected.getBoundingClientRect().top - oldSelectedY;
-		else el.scrollTop = nearBottom ? el.scrollHeight : oldTop;
+		if (nearBottom) el.scrollTop = el.scrollHeight;
+		else if (oldSelectedY !== undefined && newSelected) el.scrollTop = oldTop + newSelected.getBoundingClientRect().top - oldSelectedY;
+		else el.scrollTop = oldTop;
 	}
 
 	function schedule() {
@@ -169,8 +171,6 @@ export function createWorkbenchActivity({ onSelect, onCounts, footer } = {}) {
 			selected = item.key;
 			render();
 			onSelect?.(item);
-			const node = [...list.children].find((child) => child.classList.contains("selected"));
-			if (node) el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - Math.round(el.clientHeight * 0.5);
 		},
 		dispose() { if (renderTimer !== null) clearTimeout(renderTimer); },
 	};
