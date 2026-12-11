@@ -107,6 +107,24 @@ function environmentValue(environment: ArenaEnvironment, name: string): string |
   return value === undefined || value === '' ? undefined : value
 }
 
+/** Extract one safe machine-readable network cause without exposing request headers. */
+function networkFailureCode(error: unknown): string | undefined {
+  const pending: unknown[] = [error]
+  const seen = new Set<object>()
+  while (pending.length > 0) {
+    const current = pending.shift()
+    if (typeof current !== 'object' || current === null || seen.has(current)) continue
+    seen.add(current)
+    const code = Reflect.get(current, 'code')
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code)) return code
+    const cause = Reflect.get(current, 'cause')
+    if (cause !== undefined) pending.push(cause)
+    const errors = Reflect.get(current, 'errors')
+    if (Array.isArray(errors)) pending.push(...errors)
+  }
+  return undefined
+}
+
 /** Build the challenges API root without putting credentials in the URL. */
 function arenaApiBase(value: string): string {
   let url: URL
@@ -489,7 +507,13 @@ export class CyberArenaPlatform implements ZeContestPlatform {
       })
     } catch (error) {
       if (signal.aborted) throw signal.reason
-      throw new ZeCtfError('Cannot reach the Cyber Arena challenges API', 'ZE_CTF_PLATFORM_REQUEST_FAILED', { cause: error })
+      const code = networkFailureCode(error)
+      const diagnostic = code === undefined ? '' : ` (${code})`
+      throw new ZeCtfError(
+        `Cannot reach the Cyber Arena challenges API${diagnostic}`,
+        'ZE_CTF_PLATFORM_REQUEST_FAILED',
+        { cause: error },
+      )
     }
     if (binary && response.ok && !(response.headers.get('content-type') ?? '').includes('json')) {
       return { response, payload: new Uint8Array(await response.arrayBuffer()) }

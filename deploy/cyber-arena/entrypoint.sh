@@ -26,6 +26,7 @@ if [ "$ZE_CTF_AUTO_START_PLATFORM" = "cyber-arena" ] \
     echo "ze-agent: missing required Cyber Arena environment:$missing" >&2
     exit 78
   fi
+  /usr/local/bin/ze-agent-wait-for-arena
 fi
 
 port="${ZE_WEB_PORT:-3000}"

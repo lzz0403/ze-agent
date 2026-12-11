@@ -73,8 +73,9 @@ WORKDIR /app
 COPY --from=builder /opt/ze-agent/ /app/
 COPY --chown=node:node deploy/cyber-arena/profile/ /opt/ze-profile/
 COPY deploy/cyber-arena/entrypoint.sh /usr/local/bin/ze-agent-entrypoint
+COPY deploy/cyber-arena/wait-for-api.sh /usr/local/bin/ze-agent-wait-for-arena
 
-RUN chmod 0755 /usr/local/bin/ze-agent-entrypoint \
+RUN chmod 0755 /usr/local/bin/ze-agent-entrypoint /usr/local/bin/ze-agent-wait-for-arena \
     && mkdir -p /data/.zeagent /workspace/contest \
     && chown -R node:node /data /workspace
 

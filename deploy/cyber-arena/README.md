@@ -9,8 +9,8 @@ orchestration as part of Host initialization.
 1. Cyber Arena creates the container and injects `ARENA_SOLVER_BASE_URL` and
    `BENCHMARK_TOKEN` for the current attempt.
 2. The entrypoint initializes an isolated DSH home at `/data/.zeagent`.
-3. The `cyber-arena` adapter discovers the contest through the injected
-   sidecar endpoint.
+3. The entrypoint waits for the injected sidecar endpoint with bounded
+   exponential backoff, then the `cyber-arena` adapter discovers the contest.
 4. Ze Agent creates one contest coordinator, then one attack-expert session
    for every question. Attack experts may spawn focused subagents.
 5. Each question uses its own directory below `/workspace/contest`; every
@@ -31,7 +31,7 @@ image.
 | `ZE_CTF_AUTO_START_PLATFORM` | `cyber-arena` | Platform adapter id |
 | `ZE_CTF_AUTO_START_WORKSPACE` | `/workspace/contest` | Coordinator workspace |
 | `ZE_CTF_AUTO_START_REQUIRED` | `1` | Exit when platform startup fails |
-| `ZE_CTF_AUTO_START_TIMEOUT_MS` | `120000` | Discovery/startup deadline |
+| `ZE_CTF_AUTO_START_TIMEOUT_MS` | `120000` | Sidecar readiness and discovery/startup deadline |
 | `DSH_HOME` | `/data/.zeagent` | Isolated runtime state |
 | `ZE_WEB_PORT` | `3000` | Web UI port |
 | `ZE_WEB_HOST` | empty | Bind address; use `auto` for Docker port publishing |

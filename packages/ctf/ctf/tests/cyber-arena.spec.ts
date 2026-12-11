@@ -153,4 +153,21 @@ describe('Cyber Arena platform', () => {
       name: 'ZeCtfError', code: 'ZE_CTF_ENVIRONMENT_LIMIT',
     })
   })
+
+  it('reports a safe network failure code without exposing the attempt token', async () => {
+    const networkError = Object.assign(new Error('getaddrinfo failed'), { code: 'ENOTFOUND' })
+    const platform = new CyberArenaPlatform({
+      ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
+    }, async () => { throw new TypeError('fetch failed', { cause: networkError }) })
+
+    const failure = await platform.discover('D:\\arena', new AbortController().signal)
+      .then(() => undefined, (error: unknown) => error)
+
+    expect(failure).toMatchObject({
+      name: 'ZeCtfError',
+      code: 'ZE_CTF_PLATFORM_REQUEST_FAILED',
+      message: 'Cannot reach the Cyber Arena challenges API (ENOTFOUND)',
+    })
+    expect(String((failure as Error).message)).not.toContain('secret-attempt-token')
+  })
 })
