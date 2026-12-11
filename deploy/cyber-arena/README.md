@@ -32,6 +32,8 @@ image.
 | `ZE_CTF_AUTO_START_WORKSPACE` | `/workspace/contest` | Coordinator workspace |
 | `ZE_CTF_AUTO_START_REQUIRED` | `1` | Exit when platform startup fails |
 | `ZE_CTF_AUTO_START_TIMEOUT_MS` | `120000` | Sidecar readiness and discovery/startup deadline |
+| `ZE_CTF_DISABLED_TOOLS` | `web_search` | Comma- or whitespace-separated model tools removed before requests are sent |
+| `ZE_CTF_RUNTIME_LOGS` | `1` | Emit Agent/model/tool/retry/terminal diagnostics without prompt or argument content |
 | `DSH_HOME` | `/data/.zeagent` | Isolated runtime state |
 | `ZE_WEB_PORT` | `3000` | Web UI port |
 | `ZE_WEB_HOST` | empty | Bind address; use `auto` for Docker port publishing |
@@ -40,6 +42,13 @@ Set both `ZE_CTF_AUTO_START_PLATFORM` and `ZE_CTF_AUTO_START_WORKSPACE` to an
 empty string to start only the Web UI. Do not reuse `/workspace` between
 different platform attempts unless the persisted state intentionally belongs
 to the same attempt.
+
+Cyber Arena currently forbids `web_search`, so the image removes it from both
+the attack-expert preset and every Agent's inherited tool registry by default.
+Override `ZE_CTF_DISABLED_TOOLS` when another competition publishes a different
+tool policy. Set `ZE_CTF_RUNTIME_LOGS=0` only after diagnosing the attempt: the
+default logs include model-call counters and exact terminal reasons but omit
+prompts, tool arguments, tool outputs, and credentials.
 
 ## Local examples
 

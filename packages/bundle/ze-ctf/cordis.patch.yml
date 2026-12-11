@@ -13,6 +13,8 @@
         autoStartWorkspace: !!js process.env.ZE_CTF_AUTO_START_WORKSPACE || ''
         autoStartRequired: !!js process.env.ZE_CTF_AUTO_START_REQUIRED === '1'
         autoStartTimeoutMs: !!js Number(process.env.ZE_CTF_AUTO_START_TIMEOUT_MS || 120000)
+        disabledTools: !!js process.env.ZE_CTF_DISABLED_TOOLS || ''
+        runtimeDiagnostics: !!js process.env.ZE_CTF_RUNTIME_LOGS === '1'
 
     - id: ui-ze-ctf
       name: '@deepseek-ai/dsh-client-ui-ctf'
@@ -104,5 +106,6 @@
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
+              search: !!js Boolean(!(process.env.ZE_CTF_DISABLED_TOOLS || '').split(/[\s,]+/u).includes('web_search'))
               fetch: true
               searchTimeoutMs: 60000

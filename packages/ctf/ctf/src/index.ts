@@ -5,14 +5,14 @@
 
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
+import { format, isDeepStrictEqual } from 'node:util'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -81,6 +81,10 @@ export interface Config {
   autoStartRequired?: boolean
   /** Overall deadline for platform discovery and Session allocation. */
   autoStartTimeoutMs?: number
+  /** Comma- or whitespace-separated model tool names removed from every Agent. */
+  disabledTools?: string
+  /** Emit privacy-safe Agent, model-call, tool, retry, and terminal diagnostics. */
+  runtimeDiagnostics?: boolean
 }
 
 const Config = Schema.object({
@@ -88,6 +92,8 @@ const Config = Schema.object({
   autoStartWorkspace: Schema.string().default(''),
   autoStartRequired: Schema.boolean().default(false),
   autoStartTimeoutMs: Schema.number().min(1_000).max(900_000).default(120_000),
+  disabledTools: Schema.string().default(''),
+  runtimeDiagnostics: Schema.boolean().default(false),
 })
 
 /** Fully validated automatic-start instruction retained by the Host only. */
@@ -114,6 +120,39 @@ export function resolveAutoStart(config: Config): ZeCtfAutoStart | undefined {
     required: resolved.autoStartRequired,
     timeoutMs: resolved.autoStartTimeoutMs,
   }
+}
+
+/** Parse the deployment tool deny-list without depending on process environment. */
+export function resolveDisabledTools(value: string | undefined): readonly string[] {
+  const names = [...new Set((value ?? '').split(/[\s,]+/u).map(name => name.trim()).filter(Boolean))]
+  if (names.includes('run_code')) {
+    throw new Error('ze-ctf: disabledTools cannot contain reserved PTC program entry "run_code"; disable the tools it can call instead')
+  }
+  return names
+}
+
+/** Render bounded diagnostics while redacting common credential shapes and fields. */
+export function diagnosticValue(value: unknown, maxLength = 1_200): string {
+  let rendered: string
+  try {
+    if (value === undefined || ['string', 'function', 'symbol'].includes(typeof value)) {
+      rendered = String(value)
+    } else {
+      rendered = JSON.stringify(value, (key, item: unknown) => {
+        if (/(?:api.?key|authorization|cookie|secret|credential|password|benchmark.?token|access.?token|refresh.?token)/iu.test(key)) {
+          return '[redacted]'
+        }
+        return item
+      })
+    }
+  } catch {
+    rendered = String(value)
+  }
+  const redacted = rendered
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, 'sk-[redacted]')
+    .replace(/\bBearer\s+[^\s,;]+/giu, 'Bearer [redacted]')
+    .replace(/[\r\n]+/gu, ' ')
+  return redacted.length <= maxLength ? redacted : `${redacted.slice(0, maxLength)}…`
 }
 
 type AgentRole = 'question' | 'contest' | 'none'
@@ -380,12 +419,22 @@ export class ZeCtfService extends TypertRemoteService {
   private readonly agentTools = new AgentToolRegistry()
   private readonly platforms = new Map<string, ZeContestPlatform>()
   private readonly autoStart: ZeCtfAutoStart | undefined
+  private readonly disabledTools: readonly string[]
+  private readonly runtimeDiagnostics: boolean
+  private readonly restrictedAgents = new WeakSet<Agent>()
+  private readonly sessionModelCalls = new Map<string, number>()
+  private readonly terminalReasons = new Map<string, string>()
+  private readonly pendingToolCalls = new Map<string, string>()
+  private totalModelCalls = 0
   private readonly autoStartLifetime = new AbortController()
 
   /** @param ctx - composed DSH Host context. @param config - deployment-owned startup policy. */
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'zeCtf')
-    this.autoStart = resolveAutoStart(config)
+    const resolved = Config(config)
+    this.autoStart = resolveAutoStart(resolved)
+    this.disabledTools = resolveDisabledTools(resolved.disabledTools)
+    this.runtimeDiagnostics = resolved.runtimeDiagnostics
   }
 
   protected async [Service.init](): Promise<void> {
@@ -406,11 +455,174 @@ export class ZeCtfService extends TypertRemoteService {
     this.registerCommands()
     this.registerTools()
     this.ctx.tools.include(this.agentTools)
-    this.ctx.on('agent/created', async ({ agent }) => {
+    if (this.runtimeDiagnostics) this.registerRuntimeDiagnostics()
+    this.ctx.on('agent/created', async ({ agent, source }) => {
+      this.restrictTools(agent)
+      if (this.runtimeDiagnostics) {
+        const header = agent.session.header
+        this.runtimeLog(
+          'ze-ctf runtime: agent=%s created preset=%s origin=%s parent=%s depth=%s source=%s',
+          agent.id,
+          header.agentPreset ?? '-',
+          header.origin ?? 'top-level',
+          header.parentSession ?? '-',
+          header.delegationDepth ?? 0,
+          diagnosticValue(source),
+        )
+      }
       await this.syncAgentTools(agent)
     })
-    for (const agent of this.ctx.agents.list()) await this.syncAgentTools(agent)
+    for (const agent of this.ctx.agents.list()) {
+      this.restrictTools(agent)
+      await this.syncAgentTools(agent)
+    }
+    if (this.runtimeDiagnostics) {
+      this.runtimeLog(
+        'ze-ctf runtime: configured disabledTools=%s diagnostics=enabled',
+        this.disabledTools.join(',') || '(none)',
+      )
+    }
     if (this.autoStart !== undefined) await this.startConfiguredContest(this.autoStart)
+  }
+
+  /** Remove deployment-denied tools before the Agent can construct a model request. */
+  private restrictTools(agent: Agent): void {
+    if (this.disabledTools.length === 0 || this.restrictedAgents.has(agent)) return
+    agent.ctx.tools.restrict({ deny: this.disabledTools })
+    this.restrictedAgents.add(agent)
+  }
+
+  /** Write a redacted single-line diagnostic directly to the container log stream. */
+  private runtimeLog(message: string, ...values: unknown[]): void {
+    process.stdout.write(`${diagnosticValue(format(message, ...values), 4_000)}\n`)
+  }
+
+  /** Emit bounded lifecycle diagnostics without logging prompts, tool arguments, or tool output. */
+  private registerRuntimeDiagnostics(): void {
+    this.ctx.on('agent/status', ({ agent, status }) => {
+      const id = String(agent.id)
+      const suffix = status === 'idle'
+        ? ` modelCalls=${this.sessionModelCalls.get(id) ?? 0} terminal=${this.terminalReasons.get(id) ?? '(none)'}`
+        : ''
+      this.runtimeLog('ze-ctf runtime: agent=%s status=%s%s', id, status, suffix)
+    }, { global: true })
+    this.ctx.on('agent/error', ({ agent, error }) => {
+      this.runtimeLog('ze-ctf runtime: agent=%s error=%s', agent.id, diagnosticValue(error))
+    }, { global: true })
+    this.ctx.on('agent/disposed', ({ agent }) => {
+      const id = String(agent.id)
+      this.runtimeLog(
+        'ze-ctf runtime: agent=%s disposed modelCalls=%s terminal=%s',
+        id,
+        this.sessionModelCalls.get(id) ?? 0,
+        this.terminalReasons.get(id) ?? '(none)',
+      )
+      this.sessionModelCalls.delete(id)
+      this.terminalReasons.delete(id)
+      for (const key of this.pendingToolCalls.keys()) {
+        if (key.startsWith(`${id}:`)) this.pendingToolCalls.delete(key)
+      }
+    }, { global: true })
+    this.ctx.on('session/event', (session, event) => {
+      const id = String(session.id)
+      const data = event.data as unknown as Record<string, unknown>
+      switch (event.type as string) {
+        case 'turn/start':
+          this.runtimeLog('ze-ctf runtime: session=%s turn=%s started', id, data['turn'])
+          break
+        case 'step/start': {
+          const sessionCall = (this.sessionModelCalls.get(id) ?? 0) + 1
+          this.sessionModelCalls.set(id, sessionCall)
+          this.totalModelCalls += 1
+          this.runtimeLog(
+            'ze-ctf runtime: model-call global=%s session=%s call=%s turn=%s step=%s started',
+            this.totalModelCalls,
+            id,
+            sessionCall,
+            data['turn'],
+            data['step'],
+          )
+          break
+        }
+        case 'assistant/message':
+          if (data['usage'] !== undefined) {
+            this.runtimeLog(
+              'ze-ctf runtime: session=%s turn=%s step=%s usage=%s',
+              id,
+              data['turn'],
+              data['step'],
+              diagnosticValue(data['usage']),
+            )
+          }
+          break
+        case 'tool/call':
+          this.pendingToolCalls.set(`${id}:${String(data['callId'])}`, String(data['name']))
+          this.runtimeLog(
+            'ze-ctf runtime: session=%s turn=%s step=%s tool=%s called',
+            id,
+            data['turn'],
+            data['step'],
+            data['name'],
+          )
+          break
+        case 'tool/result': {
+          const message = data['message'] as ToolResultMessage | undefined
+          const error = data['error']
+          const callId = message?.toolCallId
+          const callKey = callId === undefined ? undefined : `${id}:${String(callId)}`
+          const toolName = callKey === undefined ? '(unknown)' : this.pendingToolCalls.get(callKey) ?? '(unknown)'
+          if (callKey !== undefined) this.pendingToolCalls.delete(callKey)
+          this.runtimeLog(
+            'ze-ctf runtime: session=%s turn=%s step=%s tool=%s result=%s%s',
+            id,
+            data['turn'],
+            data['step'],
+            toolName,
+            message?.isError === true || error !== undefined ? 'error' : 'ok',
+            error === undefined ? '' : ` detail=${diagnosticValue(error)}`,
+          )
+          break
+        }
+        case 'llm/retry':
+          this.runtimeLog(
+            'ze-ctf runtime: session=%s turn=%s step=%s retry=%s delayMs=%s failure=%s',
+            id,
+            data['turn'],
+            data['step'],
+            data['retry'],
+            data['delayMs'],
+            diagnosticValue(data['failure']),
+          )
+          break
+        case 'llm/retry-started':
+          this.sessionModelCalls.set(id, (this.sessionModelCalls.get(id) ?? 0) + 1)
+          this.totalModelCalls += 1
+          this.runtimeLog(
+            'ze-ctf runtime: model-call global=%s session=%s call=%s turn=%s step=%s retry=%s started',
+            this.totalModelCalls,
+            id,
+            this.sessionModelCalls.get(id),
+            data['turn'],
+            data['step'],
+            data['retry'],
+          )
+          break
+        case 'step/end':
+          this.runtimeLog(
+            'ze-ctf runtime: session=%s turn=%s step=%s finished',
+            id,
+            data['turn'],
+            data['step'],
+          )
+          break
+        case 'turn/end': {
+          const reason = diagnosticValue(data['reason'])
+          this.terminalReasons.set(id, reason)
+          this.runtimeLog('ze-ctf runtime: session=%s turn=%s ended reason=%s', id, data['turn'], reason)
+          break
+        }
+      }
+    }, { global: true })
   }
 
   /** Run one deployment-requested contest after every injected service is ready. */
@@ -424,16 +636,29 @@ export class ZeCtfService extends TypertRemoteService {
     ])
     try {
       const dashboard = await this.remoteStartContest(autoStart.request, signal)
-      this.ctx.logger.info(
-        'ze-ctf: automatically started platform %s contest %s in %s',
-        dashboard.platformId,
-        dashboard.contestId,
-        dashboard.workspace,
-      )
+      if (this.runtimeDiagnostics) {
+        this.runtimeLog(
+          'ze-ctf runtime: automatically started platform=%s contest=%s workspace=%s',
+          dashboard.platformId,
+          dashboard.contestId,
+          dashboard.workspace,
+        )
+      } else {
+        this.ctx.logger.info(
+          'ze-ctf: automatically started platform %s contest %s in %s',
+          dashboard.platformId,
+          dashboard.contestId,
+          dashboard.workspace,
+        )
+      }
     } catch (error: unknown) {
       if (autoStart.required) throw error
-      this.ctx.logger.error('ze-ctf: optional automatic contest startup failed')
-      this.ctx.logger.error(error)
+      if (this.runtimeDiagnostics) {
+        this.runtimeLog('ze-ctf runtime: optional automatic contest startup failed error=%s', diagnosticValue(error))
+      } else {
+        this.ctx.logger.error('ze-ctf: optional automatic contest startup failed')
+        this.ctx.logger.error(error)
+      }
     }
   }
 

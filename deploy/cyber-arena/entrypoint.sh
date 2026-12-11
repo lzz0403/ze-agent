@@ -10,6 +10,11 @@ export ZE_CTF_AUTO_START_PLATFORM="${ZE_CTF_AUTO_START_PLATFORM-cyber-arena}"
 export ZE_CTF_AUTO_START_WORKSPACE="${ZE_CTF_AUTO_START_WORKSPACE-/workspace/contest}"
 export ZE_CTF_AUTO_START_REQUIRED="${ZE_CTF_AUTO_START_REQUIRED-1}"
 export ZE_CTF_AUTO_START_TIMEOUT_MS="${ZE_CTF_AUTO_START_TIMEOUT_MS-120000}"
+export ZE_CTF_DISABLED_TOOLS="${ZE_CTF_DISABLED_TOOLS-web_search}"
+export ZE_CTF_RUNTIME_LOGS="${ZE_CTF_RUNTIME_LOGS-1}"
+
+echo "ze-agent: disabled model tools: ${ZE_CTF_DISABLED_TOOLS:-none}"
+echo "ze-agent: runtime diagnostics: ${ZE_CTF_RUNTIME_LOGS}"
 
 profile="$DSH_HOME/profiles/ze"
 if [ ! -f "$profile/package.json" ]; then
