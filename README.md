@@ -1,5 +1,11 @@
 # 澤agent（ze-agent）
 
+## Dev4 重构
+
+Dev4 位于 `packages/ze-agent`，采用“一道题、一个共享工作区、一个攻击专家”的新架构。解题模式直接创建单题运行单元，比赛模式通过平台调度器为每道题创建同一种运行单元。题内子 Agent 全部由攻击专家按需创建并直接使用题目根目录。
+
+架构与运行说明见 [packages/ze-agent/README.md](packages/ze-agent/README.md)。
+
 **面向 CTF 的自主解题引擎**：递归 Tree-GoT 森林 · 多 Agent 协作 · DSH 风格 Web 控制台 · 可选 Docker 工具执行层
 
 [English](#english) · 中文（默认）
