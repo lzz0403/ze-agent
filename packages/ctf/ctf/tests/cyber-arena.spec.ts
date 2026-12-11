@@ -97,6 +97,30 @@ describe('Cyber Arena platform', () => {
     expect(JSON.stringify(discovered)).not.toContain('secret-attempt-token')
   })
 
+  it('accepts object-valued difficulty metadata returned by hosted attempts', async () => {
+    const fetcher = vi.fn(async (input: string | URL): Promise<Response> => {
+      if (String(input).endsWith('/challenges/help')) {
+        return new Response(help, { headers: { 'content-type': 'text/plain' } })
+      }
+      return json([{
+        ...challenge,
+        difficulty: { label: 'medium', weight: 1.5 },
+        difficulty_source: { name: 'dynamic' },
+        level: { value: 2 },
+      }])
+    })
+    const platform = new CyberArenaPlatform({
+      ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
+    }, fetcher)
+
+    const discovered = await platform.discover('D:\\arena', new AbortController().signal)
+
+    expect(discovered.preview.questions[0]).toMatchObject({ difficulty: 'medium', level: '2' })
+    expect(discovered.manifest.questions[0]?.metadata).toMatchObject({
+      difficulty: 'medium', difficultySource: 'dynamic', level: '2',
+    })
+  })
+
   it('implements challenge lifecycle, submissions, files, and attempt finish', async () => {
     const fetcher = vi.fn(async (input: string | URL, init?: RequestInit): Promise<Response> => {
       const url = new URL(String(input))

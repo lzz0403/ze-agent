@@ -25,7 +25,7 @@ const TOKEN_ENV = 'BENCHMARK_TOKEN'
 const optionalText = z.string().trim().min(1).nullish()
 const optionalNumber = z.number().nullish()
 const optionalInteger = z.number().int().nonnegative().nullish()
-const stringOrNumber = z.union([z.string(), z.number()]).nullish()
+const displayJson = z.json().nullish()
 
 const challengeSchema = z.object({
   unique_code: z.string().trim().min(1),
@@ -35,8 +35,9 @@ const challengeSchema = z.object({
   category: optionalText,
   points: optionalNumber,
   total_score: optionalNumber,
-  difficulty: stringOrNumber,
-  level: stringOrNumber,
+  difficulty: displayJson,
+  difficulty_source: displayJson,
+  level: displayJson,
   testing: z.boolean().nullish(),
   flag_count: optionalInteger,
   correct_flag_count: optionalInteger,
@@ -193,9 +194,21 @@ function workspaceName(uniqueCode: string): string {
   return `${prefix}-${digest}`
 }
 
-/** Convert one optional number-or-string field to display text. */
-function optionalValue(value: string | number | null | undefined): string | undefined {
+/** Convert one optional JSON field to concise display text without rejecting vendor extensions. */
+function optionalValue(value: ZeJsonValue | null | undefined): string | undefined {
   if (value === undefined || value === null) return undefined
+  if (typeof value === 'object') {
+    if (!Array.isArray(value)) {
+      for (const key of ['label', 'name', 'title', 'value', 'level', 'difficulty', 'score']) {
+        const candidate = value[key]
+        if (typeof candidate === 'string' || typeof candidate === 'number' || typeof candidate === 'boolean') {
+          const text = String(candidate).trim()
+          if (text !== '') return text
+        }
+      }
+    }
+    return JSON.stringify(value)
+  }
   const text = String(value).trim()
   return text === '' ? undefined : text
 }
@@ -235,8 +248,10 @@ function challengeMetadata(challenge: ArenaChallenge): Readonly<Record<string, Z
     completed: challenge.is_completed ?? false,
   }
   const difficulty = optionalValue(challenge.difficulty)
+  const difficultySource = optionalValue(challenge.difficulty_source)
   const level = optionalValue(challenge.level)
   if (difficulty !== undefined) metadata['difficulty'] = difficulty
+  if (difficultySource !== undefined) metadata['difficultySource'] = difficultySource
   if (level !== undefined) metadata['level'] = level
   if (challenge.testing !== undefined && challenge.testing !== null) metadata['testing'] = challenge.testing
   if (challenge.container_status !== undefined && challenge.container_status !== null) {
