@@ -21,7 +21,7 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
     pnpm install --frozen-lockfile
 
 ARG DSH_CLIENT_COMMIT_HASH=0000000
-RUN DSH_CLIENT_COMMIT_HASH="${DSH_CLIENT_COMMIT_HASH}" pnpm run build
+RUN DSH_CLIENT_COMMIT_HASH="${DSH_CLIENT_COMMIT_HASH}" pnpm run build --serial
 RUN pnpm --filter dsh-python-runtime-closure deploy --prod \
     --config.allow-unused-patches=true \
     --config.node-linker=hoisted \
