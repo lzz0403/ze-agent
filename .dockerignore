@@ -13,6 +13,7 @@
 **/coverage
 **/test-results
 **/playwright-report
+dist
 *.log
 *.tar
 *.tar.gz
