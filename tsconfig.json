@@ -1,34 +1,15 @@
 {
-	"extends": "./tsconfig.base.json",
-	"compilerOptions": {
-		"noEmit": true,
-		"module": "NodeNext",
-		"moduleResolution": "NodeNext",
-		"paths": {
-			"*": ["./*"],
-			"@earendil-works/pi-ai": ["./packages/ai/src/index.ts"],
-			"@earendil-works/pi-ai/oauth": ["./packages/ai/src/oauth.ts"],
-			"@earendil-works/pi-ai/*": ["./packages/ai/src/*.ts", "./packages/ai/src/providers/*.ts"],
-			"@earendil-works/pi-ai/dist/*": ["./packages/ai/src/*"],
-			"@earendil-works/pi-agent-core": ["./packages/agent/src/index.ts"],
-			"@earendil-works/pi-agent-core/node": ["./packages/agent/src/node.ts"],
-			"@earendil-works/pi-agent-core/*": ["./packages/agent/src/*"],
-			"@earendil-works/pi-agent-sqlite-node": ["./packages/storage/sqlite-node/src/index.ts"],
-			"ze-agent": ["./packages/ze-agent/src/index.ts"],
-			"ze-agent/*": ["./packages/ze-agent/src/*"],
-			"@earendil-works/pi-protocol": ["./packages/protocol/src/index.ts"],
-			"@earendil-works/pi-protocol/*": ["./packages/protocol/src/*"],
-			"@earendil-works/pi-client": ["./packages/client/src/index.ts"],
-			"@earendil-works/pi-client/*": ["./packages/client/src/*"],
-			"@earendil-works/pi-server": ["./packages/server/src/index.ts"],
-			"@earendil-works/pi-server/*": ["./packages/server/src/*"],
-			"typebox": ["./node_modules/typebox"],
-			"@earendil-works/pi-tui": ["./packages/tui/src/index.ts"],
-			"@earendil-works/pi-tui/*": ["./packages/tui/src/*"],
-			"@earendil-works/pi-agent-old": ["./packages/agent-old/src/index.ts"],
-			"@earendil-works/pi-agent-old/*": ["./packages/agent-old/src/*"]
-		}
-	},
-	"include": ["packages/*/src/**/*", "packages/*/test/**/*", "packages/storage/*/src/**/*", "packages/storage/*/test/**/*"],
-	"exclude": ["**/dist/**"]
+  // Solution file: the whole-repo graph for `tsc -b tsconfig.json` and the
+  // tsserver entry. `extends` carries the base paths for get-tsconfig
+  // consumers — tsx running scripts/ (no nearer tsconfig)
+  // resolves workspace imports through this file. `files: []` keeps it
+  // program-less, so the host/client cordis Context merges never meet.
+  // NEVER add include/files entries, and NEVER flatten this solution into a
+  // single ts.Program (scripts seed tsconfig.host.json or tsconfig.client.json).
+  "extends": "./tsconfig.base.json",
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.host.json" },
+    { "path": "./tsconfig.client.json" }
+  ]
 }

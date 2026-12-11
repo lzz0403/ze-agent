@@ -1,0 +1,98 @@
+name: Cyber Arena image
+
+on:
+  push:
+    branches:
+      - dev4
+    tags:
+      - 'dev4-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Additional image tag (optional)
+        required: false
+        type: string
+      export_tar:
+        description: Export a downloadable Docker archive
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cyber-arena-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    name: Build linux/amd64 image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=dev4,enable=${{ github.ref == 'refs/heads/dev4' }}
+            type=sha,prefix=dev4-
+            type=ref,event=tag
+            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: .
+          file: Dockerfile.cyber-arena
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            DSH_CLIENT_COMMIT_HASH=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Export Docker archive
+        if: github.event_name == 'workflow_dispatch' && inputs.export_tar
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          image_ref="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
+          docker pull "$image_ref"
+          docker save "$image_ref" | gzip -1 > ze-agent-cyber-arena-amd64.tar.gz
+
+      - name: Upload Docker archive
+        if: github.event_name == 'workflow_dispatch' && inputs.export_tar
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ze-agent-cyber-arena-amd64
+          path: ze-agent-cyber-arena-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 7

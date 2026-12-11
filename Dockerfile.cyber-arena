@@ -1,0 +1,88 @@
+# syntax=docker/dockerfile:1.7
+
+ARG NODE_VERSION=24.22.3
+
+FROM node:${NODE_VERSION}-bookworm-slim AS builder
+
+ENV CI=true \
+    DSH_TELEMETRY_DISABLED=1 \
+    PNPM_HOME=/pnpm \
+    PATH=/pnpm:${PATH}
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends build-essential ca-certificates git python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install --global pnpm@11.28.5
+
+WORKDIR /src
+COPY . .
+
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
+
+ARG DSH_CLIENT_COMMIT_HASH=0000000
+RUN DSH_CLIENT_COMMIT_HASH="${DSH_CLIENT_COMMIT_HASH}" pnpm run build
+RUN pnpm --filter dsh-python-runtime-closure deploy --prod \
+    --config.allow-unused-patches=true \
+    --config.node-linker=hoisted \
+    --config.pnpmfile=/src/scripts/python-runtime-deploy.pnpmfile.mjs \
+    --config.link-workspace-packages=true \
+    --config.hoist-workspace-packages=false \
+    /opt/ze-agent
+
+FROM node:${NODE_VERSION}-bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+      bash \
+      binutils \
+      build-essential \
+      ca-certificates \
+      curl \
+      file \
+      gdb \
+      git \
+      iproute2 \
+      jq \
+      netcat-openbsd \
+      openssl \
+      procps \
+      python3 \
+      python3-pip \
+      python3-venv \
+      ripgrep \
+      socat \
+      sqlite3 \
+      strace \
+      tini \
+      unzip \
+      wget \
+      xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV NODE_ENV=production \
+    DSH_HOME=/data/.zeagent \
+    DSH_TELEMETRY_DISABLED=1 \
+    ZE_CTF_AUTO_START_PLATFORM=cyber-arena \
+    ZE_CTF_AUTO_START_WORKSPACE=/workspace/contest \
+    ZE_CTF_AUTO_START_REQUIRED=1 \
+    ZE_CTF_AUTO_START_TIMEOUT_MS=120000 \
+    ZE_WEB_PORT=3000
+
+WORKDIR /app
+COPY --from=builder /opt/ze-agent/ /app/
+COPY --chown=node:node deploy/cyber-arena/profile/ /opt/ze-profile/
+COPY deploy/cyber-arena/entrypoint.sh /usr/local/bin/ze-agent-entrypoint
+
+RUN chmod 0755 /usr/local/bin/ze-agent-entrypoint \
+    && mkdir -p /data/.zeagent /workspace/contest \
+    && chown -R node:node /data /workspace
+
+USER node
+VOLUME ["/data", "/workspace"]
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD curl --silent --output /dev/null "http://$(hostname -i | awk '{ print $1 }'):${ZE_WEB_PORT:-3000}/" || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ze-agent-entrypoint"]

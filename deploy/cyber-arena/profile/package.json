@@ -1,0 +1,14 @@
+{
+  "name": "ze-agent-cyber-arena-profile",
+  "private": true,
+  "dependencies": {},
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-ze-ctf"
+      ]
+    }
+  }
+}
