@@ -1,85 +1,66 @@
-# DeepSeek Harness
+# Ze Agent
 
 English | [中文](README.zh.md)
 
-DeepSeek Harness (`dsh`) is an open-source agent harness developed by [DeepSeek AI](https://deepseek.com).
+Ze Agent is a CTF solving system built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). It keeps the native DSH Web UI and adds a dedicated competition page, question workspaces, attack experts, and platform adapters. The built-in `cyber-arena` adapter implements the Cyber Arena `arena-agent/1` Challenges API.
 
-It is built on an **everything-is-a-plugin** architecture and powered by [Cordis](https://github.com/cordiverse/cordis), whose design is described in [_A Programming Paradigm for Spatiotemporal Composability_](https://arxiv.org/abs/2608.25512).
+## Architecture
 
-Documentation: [https://deepseek-harness.github.io/deepseek-harness/](https://deepseek-harness.github.io/deepseek-harness/)
+```mermaid
+flowchart TB
+    UI["DSH Web UI / 原生网页"] --> SOLO["Single question / 单题"]
+    UI --> CONTEST["Competition / 比赛"]
+    CONTEST --> ADAPTER["Platform adapter / 平台适配器"]
+    ADAPTER --> COORD["Coordinator / 比赛调度器"]
+    SOLO --> A["Attack expert A / 题目 A 专家"]
+    COORD --> A
+    COORD --> B["Attack expert B / 题目 B 专家"]
+    A --> SUB["Subagents / 子 Agent"]
+    A --> WA["Workspace A / 题目 A 工作区"]
+    SUB --> WA
+    B --> WB["Workspace B / 题目 B 工作区"]
+```
 
-## Ze Agent dev4
+Each question has its own workspace. Its lead expert and subagents work directly in that workspace root; no per-agent worktree is created. In single-question mode the lead expert coordinates the question. In competition mode a contest coordinator discovers challenges through the selected adapter and starts a lead expert for each question. The [CTF package reference](packages/ctf/ctf/README.md) describes state and extension points.
 
-This branch rebuilds Ze Agent on the native DeepSeek Harness runtime and Web
-UI. It adds question workspaces, contest coordination, per-question attack
-experts, and pluggable competition-platform adapters. The Cyber Arena image can
-start orchestration automatically from platform-injected environment variables;
-see [the deployment guide](deploy/cyber-arena/README.md).
-
-## Developer preview
-
-DeepSeek Harness is in _developer preview_ and iterating rapidly. **THERE WILL BE COMPATIBILITY-BREAKING CHANGES.**
-
-Review the [safety notice](SAFETY.md) before running the project.
+<a id="run"></a>
 
 ## Run
 
-### Run from `npm`
-
-Install `Node.js`, then run:
+The Cyber Arena image is the packaged entry point. Build it from this checkout:
 
 ```sh
-npx @deepseek-ai/dsh web
+docker build -f Dockerfile.cyber-arena -t ze-agent:cyber-arena .
 ```
 
-The command starts the Web UI at `http://127.0.0.1:3080` by default and opens it in the default browser for a local launch. An SSH launch only prints the host URL because the SSH client or editor owns the local forwarded address. Pass `--no-open` to run the server without opening a browser. See [Web UI guide](docs/user/guide/index.md).
+On Cyber Arena, supply the image and a model credential. The platform injects `ARENA_SOLVER_BASE_URL` and `BENCHMARK_TOKEN`; the image waits for that API, then starts competition coordination automatically. It stores DSH data in `/data/.zeagent` and question workspaces under `/workspace/contest`. See the [Cyber Arena deployment guide](deploy/cyber-arena/README.md) for the environment table and local examples.
 
-### Run from source
-
-To run from a repository checkout:
+To start only the Web UI locally, without platform auto-start:
 
 ```sh
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
-pnpm install
-pnpm run build
-pnpm dsh web
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -e ZE_CTF_AUTO_START_PLATFORM= \
+  -e ZE_CTF_AUTO_START_WORKSPACE= \
+  -e ZE_WEB_HOST=auto \
+  ze-agent:cyber-arena
 ```
 
-`pnpm run build` prepares the repository artifacts. `pnpm dsh web` uses those built artifacts without rebuilding.
+Open `http://127.0.0.1:3000`. The competition page lets you select a platform and start coordination through the UI. A local question can instead be started in its own workspace Session. Platform credentials remain on the Host side and are not placed in model prompts.
 
-## Community and support
+## Deployment controls
 
-- Submit feedback or bug reports through [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions).
-- Add the [`dsh-plugin`](https://github.com/topics/dsh-plugin) topic to your plugin repository for discoverability.
-- Join <a href="https://discord.gg/4MrtZUhpxg">DeepSeek Harness Discord community</a>.
+| Variable | Purpose |
+| --- | --- |
+| `DEEPSEEK_API_KEY` | Model API credential; inject at runtime. |
+| `DEEPSEEK_BASE_URL` | Optional provider endpoint, for example `https://api.deepseek.com/anthropic` for the Anthropic-compatible route. |
+| `DSH_PERMISSION_MODE` | DSH sandbox mode; use `danger-full-access` when the container sandbox backend cannot enforce `workspace-write`. |
+| `ZE_CTF_DISABLED_TOOLS` | Model tools removed for platform policy; the image defaults to `web_search`. |
+| `ZE_CTF_RUNTIME_LOGS` | Runtime Agent, model and tool diagnostics; enabled in the image. |
 
-## Contributing
+The container's file mounts and runtime permissions still apply when DSH uses `danger-full-access`. Competition startup currently assigns an expert to every discovered question, so large contests can generate substantial parallel model traffic and repeated context tokens.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+<a id="run-from-source"></a>
 
-## Development
+## Development and attribution
 
-Start with the [development guide](docs/development.md) and [architecture documentation](docs/architecture.md).
-
-`pnpm run dev:web` builds, serves, and rebuilds client bundles on source edits in one terminal, and `make help` lists the matching Make targets for Web and Desktop; the guide's application commands section owns the full table.
-
-For agents, follow [AGENTS.md](AGENTS.md).
-
-## Citation
-
-```bibtex
-@misc{deepseek-harness2026,
-  title={DeepSeek Harness: Everything is a Plugin},
-  author={DeepSeek-AI},
-  year={2026},
-  publisher={GitHub},
-  howpublished={\url{https://github.com/deepseek-ai/deepseek-harness}},
-}
-```
-
-## License
-
-[MIT](LICENSE)
-
-Third-party dependencies and their licenses are disclosed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+This repository is a Ze Agent adaptation of DeepSeek Harness. For source development use `pnpm install`, `pnpm run build`, and the [DSH development guide](docs/development.md). The [architecture reference](docs/architecture.md) covers the underlying plugin system. DeepSeek Harness and Ze Agent are distributed under the [MIT License](LICENSE); third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

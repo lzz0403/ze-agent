@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write deploy/cyber-arena/README.md
+/cyber-arena-container-deployment:
+  en: 6a560daf185e2852
+  zh: 348619dfef6c32e2
+/cyber-arena-container-deployment/startup-lifecycle:
+  en: cf6c96327694335d
+  zh: 5fe7637f677cb3b5
+/cyber-arena-container-deployment/environment:
+  en: ac46377e03ffb182
+  zh: 1ae711ea4d1b78b8
+/cyber-arena-container-deployment/local-examples:
+  en: 5330c924a59aae33
+  zh: adbe203034380b3d

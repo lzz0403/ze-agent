@@ -3,6 +3,7 @@ name: Cyber Arena image
 on:
   push:
     branches:
+      - main
       - dev4
     tags:
       - 'dev4-*'
@@ -56,8 +57,10 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=dev4,enable=${{ github.ref == 'refs/heads/dev4' }}
-            type=sha,prefix=dev4-
+            type=sha,prefix=main-,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=dev4-,enable=${{ github.ref == 'refs/heads/dev4' }}
             type=ref,event=tag
             type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
 

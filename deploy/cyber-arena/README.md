@@ -1,5 +1,7 @@
 # Cyber Arena container deployment
 
+English | [中文](README.zh.md)
+
 This image is the platform-specific carrier for Ze Agent's `cyber-arena`
 adapter. It keeps the native DeepSeek Harness Web UI and starts competition
 orchestration as part of Host initialization.
@@ -28,6 +30,8 @@ image.
 | `ARENA_SOLVER_BASE_URL` | required | Injected Cyber Arena sidecar URL |
 | `BENCHMARK_TOKEN` | required | Injected attempt token |
 | `DEEPSEEK_API_KEY` | none | DeepSeek model credential |
+| `DEEPSEEK_BASE_URL` | provider default | Use `https://api.deepseek.com/anthropic` for DeepSeek's Anthropic-compatible route |
+| `DSH_PERMISSION_MODE` | `workspace-write` | Set `danger-full-access` if the container has no usable sandbox backend |
 | `ZE_CTF_AUTO_START_PLATFORM` | `cyber-arena` | Platform adapter id |
 | `ZE_CTF_AUTO_START_WORKSPACE` | `/workspace/contest` | Coordinator workspace |
 | `ZE_CTF_AUTO_START_REQUIRED` | `1` | Exit when platform startup fails |
@@ -64,6 +68,8 @@ docker run --rm \
   -e ARENA_SOLVER_BASE_URL=http://arena-sidecar:8080 \
   -e BENCHMARK_TOKEN=replace-me \
   -e DEEPSEEK_API_KEY=replace-me \
+  -e DEEPSEEK_BASE_URL=https://api.deepseek.com/anthropic \
+  -e DSH_PERMISSION_MODE=danger-full-access \
   ze-agent:cyber-arena
 ```
 

@@ -1,103 +1,66 @@
-# DeepSeek Harness
+# Ze Agent
 
 [English](README.md) | 中文
 
-DeepSeek Harness（`dsh`）是由 [DeepSeek AI](https://deepseek.com) 开发的开源 agent harness（智能体框架）。
+Ze Agent 是基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 CTF 解题系统。它保留 DSH 原生 Web UI，增加独立的比赛页面、题目工作区、攻击专家和平台适配器。内置的 `cyber-arena` 适配器实现了 Cyber Arena 的 `arena-agent/1` Challenges API。
 
-它构建于**一切皆插件**的架构之上，由 [Cordis](https://github.com/cordiverse/cordis) 驱动，其设计参见论文 [_A Programming Paradigm for Spatiotemporal Composability_](https://arxiv.org/abs/2608.25512)。
+## 整体架构
 
-文档：[https://deepseek-harness.github.io/deepseek-harness/](https://deepseek-harness.github.io/deepseek-harness/)
+```mermaid
+flowchart TB
+    UI["DSH Web UI / 原生网页"] --> SOLO["Single question / 单题"]
+    UI --> CONTEST["Competition / 比赛"]
+    CONTEST --> ADAPTER["Platform adapter / 平台适配器"]
+    ADAPTER --> COORD["Coordinator / 比赛调度器"]
+    SOLO --> A["Attack expert A / 题目 A 专家"]
+    COORD --> A
+    COORD --> B["Attack expert B / 题目 B 专家"]
+    A --> SUB["Subagents / 子 Agent"]
+    A --> WA["Workspace A / 题目 A 工作区"]
+    SUB --> WA
+    B --> WB["Workspace B / 题目 B 工作区"]
+```
 
-## Ze Agent dev4
-
-此分支将 Ze Agent 全面重构到原生 DeepSeek Harness 运行时与 Web UI 之上，
-新增题目工作区、比赛调度器、每题攻击专家以及可插拔的比赛平台适配器。
-Cyber Arena 镜像可读取平台注入的环境变量并自动启动比赛编排，详见
-[部署说明](deploy/cyber-arena/README.md)。
-
-## 开发者预览
-
-DeepSeek Harness 处于 _开发者预览_ 阶段，正在快速迭代。**未来将出现破坏兼容性的变更。**
-
-运行本项目前，请阅读[安全说明](SAFETY.zh.md)。
+每道题拥有独立的工作区；主攻击专家和子 Agent 直接使用该工作区根目录，不为每个 Agent 再建 worktree。单题模式由主攻击专家调度解题；比赛模式由比赛调度器经所选适配器发现题目，并为每题启动主攻击专家。状态与扩展点见 [CTF 包说明](packages/ctf/ctf/README.zh.md)。
 
 <a id="run"></a>
 
-## 运行
+## 启动
 
-### 通过 `npm` 运行
-
-安装 `Node.js`，然后运行：
+Cyber Arena 镜像是已打包的运行入口。在仓库根目录构建：
 
 ```sh
-npx @deepseek-ai/dsh web
+docker build -f Dockerfile.cyber-arena -t ze-agent:cyber-arena .
 ```
 
-该命令默认会在 `http://127.0.0.1:3080` 启动 Web UI，本机启动时还会用默认浏览器打开页面。通过 SSH 启动时只打印宿主机 URL，因为本地转发地址由 SSH 客户端或编辑器持有。传入 `--no-open` 可仅运行服务器而不打开浏览器。详见 [Web UI 指南](docs/user/guide/index.zh.md)。
+上传到 Cyber Arena 时提供镜像和模型凭据。平台注入 `ARENA_SOLVER_BASE_URL` 与 `BENCHMARK_TOKEN`；镜像等待平台 API 就绪后自动启动比赛调度。DSH 数据保存在 `/data/.zeagent`，题目工作区位于 `/workspace/contest`。环境变量和本地示例见 [Cyber Arena 部署指南](deploy/cyber-arena/README.zh.md)。
+
+只在本地启动 Web UI、不自动启动平台比赛：
+
+```sh
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -e ZE_CTF_AUTO_START_PLATFORM= \
+  -e ZE_CTF_AUTO_START_WORKSPACE= \
+  -e ZE_WEB_HOST=auto \
+  ze-agent:cyber-arena
+```
+
+打开 `http://127.0.0.1:3000`。比赛页面可选择平台并通过 UI 启动调度；本地单题可在独立工作区 Session 中启动。平台凭据只保留在 Host 侧，不进入模型提示词。
+
+## 部署控制
+
+| 变量 | 用途 |
+| --- | --- |
+| `DEEPSEEK_API_KEY` | 模型 API 凭据，运行时注入。 |
+| `DEEPSEEK_BASE_URL` | 可选模型端点，例如 Anthropic 兼容路由 `https://api.deepseek.com/anthropic`。 |
+| `DSH_PERMISSION_MODE` | DSH 沙箱模式；容器无法执行 `workspace-write` 沙箱时使用 `danger-full-access`。 |
+| `ZE_CTF_DISABLED_TOOLS` | 按平台规则移除模型工具；镜像默认禁用 `web_search`。 |
+| `ZE_CTF_RUNTIME_LOGS` | Agent、模型与工具运行诊断；镜像默认开启。 |
+
+即使 DSH 设置为 `danger-full-access`，容器自身的文件挂载和运行权限仍然生效。比赛启动时目前会为每道已发现题目分配专家；题目多时可能产生大量并行模型请求和重复上下文 Token。
 
 <a id="run-from-source"></a>
 
-### 从源码运行
+## 开发与来源
 
-如需从仓库源码运行：
-
-```sh
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
-pnpm install
-pnpm run build
-pnpm dsh web
-```
-
-`pnpm run build` 会准备仓库产物。`pnpm dsh web` 会直接使用这些已构建产物，不会重新构建。
-
-## 社区与支持
-
-- 通过 [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions) 提交反馈或 bug 报告。
-- 为你的插件仓库添加 [`dsh-plugin`](https://github.com/topics/dsh-plugin) 话题，便于被发现。
-- 欢迎加入 DeepSeek Harness 企微群！扫描下方二维码填写入群问卷，小助手会定期发送入群邀请。
-
-<table>
-  <thead>
-    <tr>
-      <th align="center">入群问卷</th>
-      <th align="center">微信公众号</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td align="center"><a href="https://trtgsjkv6r.feishu.cn/share/base/form/shrcnIt5twSVdLGD52KJBckGCgg"><img src="https://cdn.deepseek.com/harness/readme/community-wecom-survey.png" alt="DeepSeek Harness 入群问卷二维码" width="180" height="180"></a></td>
-      <td align="center"><img src="https://cdn.deepseek.com/harness/readme/community-wechat-official-account.png" alt="DeepSeek Harness 团队微信公众号二维码" width="180" height="180"></td>
-    </tr>
-  </tbody>
-</table>
-
-## 参与贡献
-
-参见 [CONTRIBUTING.md](CONTRIBUTING.zh.md)。
-
-## 开发
-
-请先阅读[开发指南](docs/development.zh.md)与[架构文档](docs/architecture.zh.md)。
-
-`pnpm run dev:web` 会在一个终端里完成构建、启动，并在源码修改时重建 client bundle；`make help` 列出 Web 与 Desktop 对应的 Make target。完整表格见开发指南的「应用命令」一节。
-
-面向 agent：请遵循 [AGENTS.md](AGENTS.md)。
-
-## 引用
-
-```bibtex
-@misc{deepseek-harness2026,
-  title={DeepSeek Harness: Everything is a Plugin},
-  author={DeepSeek-AI},
-  year={2026},
-  publisher={GitHub},
-  howpublished={\url{https://github.com/deepseek-ai/deepseek-harness}},
-}
-```
-
-## 许可证
-
-[MIT](LICENSE)
-
-第三方依赖及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本仓库是基于 DeepSeek Harness 的 Ze Agent 适配版本。源码开发可运行 `pnpm install` 和 `pnpm run build`，参见 [DSH 开发指南](docs/development.zh.md)。底层插件系统见 [架构参考](docs/architecture.zh.md)。DeepSeek Harness 与 Ze Agent 采用 [MIT 许可证](LICENSE)；第三方许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
