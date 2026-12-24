@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-ctf/README.md
+/:
+  en: eafebdd93bc7395e
+  zh: abbce4ba0a8f419e
+/deepseek-ai-dsh-client-ui-ctf:
+  en: a36437b9a6ac2b00
+  zh: 254e5b686e7a8952
+/deepseek-ai-dsh-client-ui-ctf/summary:
+  en: f7f3f6d7066dd7ac
+  zh: ff624d4fa3312fac
+/deepseek-ai-dsh-client-ui-ctf/table-of-contents:
+  en: d74489502a71e614
+  zh: 12dcf56e51267baa
+/deepseek-ai-dsh-client-ui-ctf/use-the-page:
+  en: a47700c2d541c3f9
+  zh: 65687f09c62ec6b1
+/deepseek-ai-dsh-client-ui-ctf/budgets-and-reviews:
+  en: 1645b577e14df6eb
+  zh: 309b12c7f90abe80
+/deepseek-ai-dsh-client-ui-ctf/model-experience:
+  en: 215e7ba838619b7b
+  zh: 215e7ba838619b7b
+/deepseek-ai-dsh-client-ui-ctf/model-experience/contest-launch:
+  en: 44c58da6b2bfcafe
+  zh: 8a721334d501f045
+/deepseek-ai-dsh-client-ui-ctf/model-experience/contest-launch/what-the-model-sees:
+  en: d4ea3250ccff1bff
+  zh: ded599dd63c522f1
+/deepseek-ai-dsh-client-ui-ctf/model-experience/contest-launch/token-effect:
+  en: 2cf68402528803e8
+  zh: ddbd8d799bc52b35
+/deepseek-ai-dsh-client-ui-ctf/model-experience/contest-launch/kv-cache-effect:
+  en: cce6c9790466449a
+  zh: f4e3e7467a911679
+/deepseek-ai-dsh-client-ui-ctf/known-limitations-and-deferred-work:
+  en: cda736c237fdaa8e
+  zh: d03ee45f7cf2eabb
+/deepseek-ai-dsh-client-ui-ctf/known-limitations-and-deferred-work/dev-note:
+  en: 78627a7f2ff26c5d
+  zh: f947a194135a35a1

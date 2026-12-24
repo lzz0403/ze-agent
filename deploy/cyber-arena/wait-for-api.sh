@@ -3,7 +3,7 @@ set -eu
 
 base_url="${ARENA_SOLVER_BASE_URL:-}"
 token="${BENCHMARK_TOKEN:-}"
-timeout_ms="${ZE_CTF_AUTO_START_TIMEOUT_MS:-120000}"
+timeout_ms="${ZE_CTF_AUTO_START_TIMEOUT_MS:-900000}"
 
 case "$timeout_ms" in
   ''|*[!0-9]*)

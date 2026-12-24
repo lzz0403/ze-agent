@@ -70,6 +70,20 @@
   grid-column: 1 / -1;
 }
 
+.connectionFields {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px 16px;
+}
+
+.connectionHint {
+  grid-column: 1 / -1;
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+  line-height: 17px;
+}
+
 .field small,
 .fieldWide small {
   color: var(--dsw-alias-label-caption);
@@ -419,6 +433,10 @@
   }
 
   .setup form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .connectionFields {
     grid-template-columns: minmax(0, 1fr);
   }
 

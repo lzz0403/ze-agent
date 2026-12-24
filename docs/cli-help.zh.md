@@ -175,7 +175,7 @@ Example:
 <a id="dsh-web"></a>
 ## `dsh web`
 
-调用方式: `dsh web --help`, `dsh --profile web --help`
+调用方式: `dsh web --help`, `dsh --profile web --help`, `dsh ze --help`, `dsh --profile ze --help`
 
 ```text
 Usage: dsh --profile web [options]

@@ -39,7 +39,7 @@ export const questionStateSchema = z.object({
   question: questionDefinitionSchema.extend({ workspace: nonEmpty, platform: nonEmpty }),
   expertSessionId: nonEmpty,
   coordinatorSessionId: nonEmpty.optional(),
-  status: z.enum(['running', 'completed', 'failed']),
+  status: z.enum(['running', 'completed', 'failed', 'paused']),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   flags: z.array(flagSubmissionSchema),
@@ -50,7 +50,7 @@ export const questionStateSchema = z.object({
 const launchSchema = z.object({
   questionId: nonEmpty,
   workspace: nonEmpty,
-  status: z.enum(['pending', 'running', 'failed']),
+  status: z.enum(['pending', 'running', 'failed', 'paused']),
   expertSessionId: nonEmpty.optional(),
   error: nonEmpty.optional(),
 }).strict()
@@ -62,7 +62,7 @@ export const contestStateSchema = z.object({
   manifestPath: nonEmpty,
   manifest: contestManifestSchema,
   coordinatorSessionId: nonEmpty,
-  status: z.enum(['ready', 'launching', 'running', 'partial', 'failed']),
+  status: z.enum(['ready', 'launching', 'running', 'partial', 'failed', 'paused', 'completed']),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   launches: z.array(launchSchema),

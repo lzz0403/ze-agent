@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.3-alpha.4/ctf-budget-scheduler/guide.md
+/:
+  en: d2b1cbe4a7db3a01
+  zh: d2366a723f1d9228
+/ctf-contests-review-time-and-step-thresholds:
+  en: 48da284bcec3cd8b
+  zh: e25d6a871567038e
+/ctf-contests-review-time-and-step-thresholds/change:
+  en: b4ccdc68f05c41f1
+  zh: d55416da050e7a92
+/ctf-contests-review-time-and-step-thresholds/migration:
+  en: e8d4acc43805986b
+  zh: 4746c08bb3457875

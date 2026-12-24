@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write deploy/cyber-arena/README.md
 /cyber-arena-container-deployment:
-  en: 6a560daf185e2852
-  zh: 348619dfef6c32e2
+  en: 6d96c94e23324e19
+  zh: 3487136a7e613ac3
 /cyber-arena-container-deployment/startup-lifecycle:
-  en: cf6c96327694335d
-  zh: 5fe7637f677cb3b5
+  en: 58e37c77020305ec
+  zh: 12d84f5398e2bba3
 /cyber-arena-container-deployment/environment:
-  en: ac46377e03ffb182
-  zh: 1ae711ea4d1b78b8
+  en: 1403ed8da7e9e4bc
+  zh: 128f282d89686a88
 /cyber-arena-container-deployment/local-examples:
-  en: 5330c924a59aae33
-  zh: adbe203034380b3d
+  en: c7f017323e6e5292
+  zh: ab81fc761be0ee3a

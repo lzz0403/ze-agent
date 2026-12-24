@@ -108,6 +108,10 @@ const GROUP_ORDER = [
 
 const SERVICE_ROLES: ServiceRole[] = [
   {
+    key: 'zeCtf', pkg: 'ctf', title: 'Competition orchestration', mode: 'core', consumers: ['client-ui-ctf'],
+    note: 'Owns platform adapters, shared question accounting, and explicit coordinator review leases.',
+  },
+  {
     key: 'remoteConfig',
     pkg: 'remote-config',
     title: 'Remote configuration',

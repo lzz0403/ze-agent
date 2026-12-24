@@ -253,6 +253,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'zeCtf/discoverContest': 'owner-only', // owner probes platform credentials and challenge inventory
   'zeCtf/listPlatforms': 'owner-only', // owner reads platform readiness and missing environment names
   'zeCtf/readContest': 'owner-only', // owner reads coordinator and challenge workspace state
+  'zeCtf/readScheduler': 'owner-only', // owner reads workspace scheduling limits
+  'zeCtf/reviewQuestion': 'owner-only', // owner retries coordinator review or releases a retained question
+  'zeCtf/saveScheduler': 'owner-only', // owner changes budgets and running challenge admission
   'zeCtf/startContest': 'owner-only', // owner creates coordinator and attack-expert Sessions
   'schedule/run': 'owner-only', // owner schedules
   'schedule/view': 'owner-only', // owner schedules

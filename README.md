@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-Ze Agent is a CTF solving system built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). It keeps the native DSH Web UI and adds a dedicated competition page, question workspaces, attack experts, and platform adapters. The built-in `cyber-arena` adapter implements the Cyber Arena `arena-agent/1` Challenges API.
+Ze Agent is a CTF solving system built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). It keeps the native DSH Web UI and adds a dedicated competition page, question workspaces, attack experts, and platform adapters. Built-in adapters support Cyber Arena's `arena-agent/1` API, the TSecBench task API, and remote CTF² / DASCTF Agent competitions.
 
 ## Architecture
 
@@ -27,13 +27,14 @@ Each question has its own workspace. Its lead expert and subagents work directly
 
 ## Run
 
-The Cyber Arena image is the packaged entry point. Build it from this checkout:
+Build the carrier for the target platform:
 
 ```sh
 docker build -f Dockerfile.cyber-arena -t ze-agent:cyber-arena .
+docker build -f Dockerfile.tsecbench -t ze-agent:tsecbench .
 ```
 
-On Cyber Arena, supply the image and a model credential. The platform injects `ARENA_SOLVER_BASE_URL` and `BENCHMARK_TOKEN`; the image waits for that API, then starts competition coordination automatically. It stores DSH data in `/data/.zeagent` and question workspaces under `/workspace/contest`. See the [Cyber Arena deployment guide](deploy/cyber-arena/README.md) for the environment table and local examples.
+On a hosted platform, supply its image and a model credential. The carrier reads the platform-injected connection variables, waits for the challenge API, and starts competition coordination automatically. It stores DSH data in `/data/.zeagent` and question workspaces under `/workspace/contest`. See the [Cyber Arena](deploy/cyber-arena/README.md) and [TSecBench](deploy/tsecbench/README.md) deployment guides.
 
 To start only the Web UI locally, without platform auto-start:
 
@@ -42,22 +43,24 @@ docker run --rm -p 127.0.0.1:3000:3000 \
   -e ZE_CTF_AUTO_START_PLATFORM= \
   -e ZE_CTF_AUTO_START_WORKSPACE= \
   -e ZE_WEB_HOST=auto \
-  ze-agent:cyber-arena
+  ze-agent:tsecbench
 ```
 
-Open `http://127.0.0.1:3000`. The competition page lets you select a platform and start coordination through the UI. A local question can instead be started in its own workspace Session. Platform credentials remain on the Host side and are not placed in model prompts.
+Open `http://127.0.0.1:3000`. The competition page lets you select a platform and start coordination through the UI. TSecBench exposes manual Base URL and Token fields when no hosted values were injected; the Host keeps them in memory and never places them in model prompts or durable contest state. CTF² uses a remote Agent token connection without an image upload; see the [CTF² connection guide](deploy/ctf2/README.md). A local question can instead be started in its own workspace Session.
 
 ## Deployment controls
 
 | Variable | Purpose |
 | --- | --- |
-| `DEEPSEEK_API_KEY` | Model API credential; inject at runtime. |
-| `DEEPSEEK_BASE_URL` | Optional provider endpoint, for example `https://api.deepseek.com/anthropic` for the Anthropic-compatible route. |
+| `MODEL_PROVIDER` | Model provider: `deepseek` or `opencode` (OpenCode Go). |
+| `MODEL_BASE_URL` | Endpoint for the selected provider. |
+| `MODEL_API_KEY` | Model credential; inject at runtime. |
+| `MODEL_ID` | Model id served by the selected provider. |
 | `DSH_PERMISSION_MODE` | DSH sandbox mode; use `danger-full-access` when the container sandbox backend cannot enforce `workspace-write`. |
 | `ZE_CTF_DISABLED_TOOLS` | Model tools removed for platform policy; the image defaults to `web_search`. |
 | `ZE_CTF_RUNTIME_LOGS` | Runtime Agent, model and tool diagnostics; enabled in the image. |
 
-The container's file mounts and runtime permissions still apply when DSH uses `danger-full-access`. Competition startup currently assigns an expert to every discovered question, so large contests can generate substantial parallel model traffic and repeated context tokens.
+The container's file mounts and runtime permissions still apply when DSH uses `danger-full-access`. Competition scheduling shares parent/child time and steps, with coordinator review at thresholds; connected platform quotas can further limit concurrency. Adjust limits in the competition page; see the [scheduling reference](packages/ctf/ctf/README.md#budgeted-scheduling).
 
 <a id="run-from-source"></a>
 

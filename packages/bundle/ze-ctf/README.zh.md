@@ -1,6 +1,6 @@
 ---
 description: "在 DSH 原生 Web 应用中加入 Ze Agent CTF 调度和攻击专家预设。"
-kind: "bundle"
+kind: "package-bundle"
 ---
 
 # @deepseek-ai/dsh-ze-ctf
@@ -10,6 +10,11 @@ kind: "bundle"
 ## 概述
 
 该增量 bundle 叠加在 `dsh-base` 与 `dsh-web-app` 之上，挂载 `@deepseek-ai/dsh-ctf`，声明 `ze-attack-expert`，并将它设为新 Session 的默认预设。它不提供自定义 Client bundle，也不替换 DSH 原生页面。
+
+## 目录
+
+- [模型体验](#model-experience)
+- [已知限制](#known-limitations-and-deferred-work)
 
 ## Model Experience
 
@@ -31,6 +36,6 @@ kind: "bundle"
 
 - **该 bundle 依赖底层 Web profile** — 如果没有同时组合 `dsh-base` 和 `dsh-web-app`，所需 Host 服务会缺失并显式激活失败。
 
-### Dev Note
+### 开发备注
 
 该 bundle 必须保持增量化。CTF 业务行为归 `@deepseek-ai/dsh-ctf` 所有，原生 UI 行为继续由上游 DSH 包负责。

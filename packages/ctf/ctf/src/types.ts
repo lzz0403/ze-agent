@@ -2,6 +2,7 @@
 
 /** Stable Ze CTF error identities shared with browser Remote failures. */
 export type ZeCtfErrorCode =
+  | 'ZE_CTF_REVIEW_FAILED'
   | 'ZE_CTF_INVALID_INPUT'
   | 'ZE_CTF_STATE_CORRUPT'
   | 'ZE_CTF_STATE_IO'
@@ -14,6 +15,7 @@ export type ZeCtfErrorCode =
   | 'ZE_CTF_CHALLENGE_NOT_STARTED'
   | 'ZE_CTF_DUPLICATE_PLATFORM'
   | 'ZE_CTF_LAUNCH_FAILED'
+  | 'ZE_CTF_BUDGET_EXHAUSTED'
 
 /** JSON values accepted in platform-specific metadata. */
 export type ZeJsonValue = null | boolean | number | string | ZeJsonValue[] | { readonly [key: string]: ZeJsonValue }
@@ -42,7 +44,7 @@ export interface ZeContestManifest {
 }
 
 /** Lifecycle state of one question workspace. */
-export type ZeQuestionStatus = 'running' | 'completed' | 'failed'
+export type ZeQuestionStatus = 'running' | 'completed' | 'failed' | 'paused'
 
 /** One recorded platform submission. */
 export interface ZeFlagSubmission {
@@ -72,7 +74,7 @@ export interface ZeQuestionState {
 export interface ZeContestQuestionLaunch {
   readonly questionId: string
   readonly workspace: string
-  readonly status: 'pending' | 'running' | 'failed'
+  readonly status: 'pending' | 'running' | 'failed' | 'paused'
   readonly expertSessionId?: string | undefined
   readonly error?: string | undefined
 }
@@ -84,7 +86,7 @@ export interface ZeContestState {
   readonly manifestPath: string
   readonly manifest: ZeContestManifest
   readonly coordinatorSessionId: string
-  readonly status: 'ready' | 'launching' | 'running' | 'partial' | 'failed'
+  readonly status: 'ready' | 'launching' | 'running' | 'partial' | 'failed' | 'paused' | 'completed'
   readonly createdAt: string
   readonly updatedAt: string
   readonly launches: readonly ZeContestQuestionLaunch[]
@@ -101,7 +103,7 @@ export interface ZeFlagResult {
   readonly cumulativeScore?: number
 }
 
-/** Submission kinds supported by the Cyber Arena challenges API. */
+/** Submission kinds supported by contest platform adapters. */
 export type ZeQuestionSubmissionKind = 'flag' | 'text' | 'file_ref'
 
 /** One answer submitted without exposing platform credentials to a Session. */
@@ -116,6 +118,13 @@ export interface ZeChallengeStartResult {
   readonly ready: boolean
   readonly message: string
   readonly target?: string
+  readonly targets?: string[]
+}
+
+/** Result of an explicitly requested, potentially score-reducing challenge hint. */
+export interface ZeChallengeHintResult {
+  readonly hint: string | null
+  readonly message: string
 }
 
 /** One downloadable challenge file exposed by a platform adapter. */
@@ -177,20 +186,65 @@ export interface ZeContestPlatformOption {
   readonly name: string
   readonly configured: boolean
   readonly missingEnvironment: readonly string[]
+  readonly connectionFields?: readonly ZePlatformConnectionField[]
 }
+
+/** One Host-only connection value accepted from the local contest page. */
+export interface ZePlatformConnectionField {
+  readonly key: string
+  readonly label: string
+  readonly secret: boolean
+  readonly required: boolean
+  readonly placeholder?: string
+}
+
+/** Ephemeral platform connection values sent to the Host but never persisted. */
+export type ZePlatformConnection = Readonly<Record<string, string>>
 
 /** Replaceable platform boundary for discovery and challenge operations. */
 export interface ZeContestPlatform {
   readonly id: string
   readonly name: string
+  readonly connectionFields?: readonly ZePlatformConnectionField[]
+  readonly submissionKinds?: readonly ZeQuestionSubmissionKind[]
+  /**
+   * Remote quota cap for scheduled question experts.
+   * @param workspace - connected coordinator root.
+   * @returns positive integer cap, or undefined when this platform applies no cap.
+   */
+  concurrencyLimit?(workspace: string): number | undefined
   readiness(): { readonly configured: boolean; readonly missingEnvironment: readonly string[] }
-  discover?(coordinatorWorkspace: string, signal: AbortSignal): Promise<ZeContestPlatformDiscovery>
+  discover?(
+    coordinatorWorkspace: string,
+    connection: ZePlatformConnection | undefined,
+    signal: AbortSignal,
+  ): Promise<ZeContestPlatformDiscovery>
   startChallenge?(question: ZeQuestionState, signal: AbortSignal): Promise<ZeChallengeStartResult>
   closeChallenge?(question: ZeQuestionState, signal: AbortSignal): Promise<{ readonly message: string }>
+  getHint?(question: ZeQuestionState, signal: AbortSignal): Promise<ZeChallengeHintResult>
   listFiles?(question: ZeQuestionState, signal: AbortSignal): Promise<readonly ZeChallengeFile[]>
   downloadFile?(question: ZeQuestionState, path: string, signal: AbortSignal): Promise<ZeChallengeFileDownload>
   finishContest?(contest: ZeContestState, signal: AbortSignal): Promise<{ readonly message: string }>
   submit(question: ZeQuestionState, submission: ZeQuestionSubmission, signal: AbortSignal): Promise<ZeFlagResult>
+}
+
+/** Shared, cross-generation question usage exposed to models and the competition page. */
+export interface ZeQuestionBudget {
+  readonly steps: number
+  readonly nextStepReview: number
+  readonly remainingPhaseSeconds: number
+  readonly reviewStatus: 'none' | 'waiting' | 'active' | 'failed' | 'resolved'
+  readonly reviewId?: string
+  readonly reviewReason?: string
+  readonly reviewError?: string
+  readonly calls: number
+  readonly allowance: number
+  readonly maxCalls: number
+  readonly elapsedSeconds: number
+  readonly extensions: number
+  readonly progress: number
+  readonly generation: number
+  readonly reason: string
 }
 
 /** One question row in the coordinator's live status view. */
@@ -199,10 +253,11 @@ export interface ZeContestQuestionStatus {
   readonly title: string
   readonly workspace: string
   readonly sessionId?: string
-  readonly status: 'pending' | ZeQuestionStatus
+  readonly status: 'pending' | 'reviewing' | 'review_failed' | ZeQuestionStatus
   readonly submittedFlags: number
   readonly summary?: string
   readonly error?: string
+  readonly budget?: ZeQuestionBudget
 }
 
 /** Complete contest status returned to the coordinator model. */
@@ -221,11 +276,23 @@ export interface ZeContestDashboard extends ZeContestStatusView {
   readonly coordinatorSessionId: string
 }
 
+/** Complete scheduling limits, using milliseconds for durations. */
+export type ZeSchedulerPolicy = import('./policy.ts').SchedulerPolicy
+
+/** Effective policy for one coordinator workspace. */
+export interface ZeSchedulerSettings {
+  readonly workspace: string
+  readonly policy: ZeSchedulerPolicy
+}
+
+/** User-requested replacement of workspace scheduling limits. */
+export interface ZeSchedulerSettingsRequest extends ZeSchedulerSettings {}
+
 /** Request to create or resume a contest from its coordinator workspace. */
 export interface ZeContestStartRequest {
   readonly workspace: string
   readonly source:
-    | { readonly kind: 'platform'; readonly platformId: string }
+    | { readonly kind: 'platform'; readonly platformId: string; readonly connection?: ZePlatformConnection }
     | { readonly kind: 'inline'; readonly manifest: ZeContestManifest }
     | { readonly kind: 'file'; readonly manifestPath: string }
 }
@@ -234,11 +301,18 @@ export interface ZeContestStartRequest {
 export interface ZeContestDiscoverRequest {
   readonly workspace: string
   readonly platformId: string
+  readonly connection?: ZePlatformConnection
 }
 
 /** Request to read the contest owned by one coordinator workspace. */
 export interface ZeContestReadRequest {
   readonly workspace: string
+}
+
+/** Explicit operator recovery of a failed review or a paused question. */
+export interface ZeContestReviewRequest extends ZeContestReadRequest {
+  readonly questionId: string
+  readonly action: 'retry' | 'pause'
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -263,4 +337,5 @@ export interface ZeQuestionStatusView {
   readonly submittedFlags: number
   readonly summary?: string
   readonly error?: string
+  readonly budget?: ZeQuestionBudget
 }

@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write deploy/ctf2/README.md
+/ctf-remote-competition-connection:
+  en: 9a8ef4f4bdd5df56
+  zh: a1efe2b21c745ee3
+/ctf-remote-competition-connection/connect-from-the-web-ui:
+  en: 547248bd1031f969
+  zh: b04bd03399cb6c63
+/ctf-remote-competition-connection/scheduling-and-question-tools:
+  en: c5ff13b587f0f38c
+  zh: 9a665b957f63f90e
+/ctf-remote-competition-connection/host-transport-configuration:
+  en: c72a63d96a88ecea
+  zh: e15372a44fb5f2e9
+/ctf-remote-competition-connection/supported-scope-and-errors:
+  en: 280b9bb7a6e71bc8
+  zh: 356b085418573420

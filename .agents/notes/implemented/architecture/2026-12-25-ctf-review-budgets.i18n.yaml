@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-25-ctf-review-budgets.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-12-25-ctf-review-budgets.md
+/agent-note-ctf-budget-thresholds-request-coordinator-review:
+  en: 04435a7eae956468
+  zh: bbcfefafaef1a382
+/agent-note-ctf-budget-thresholds-request-coordinator-review/problem:
+  en: 700733674c4362c4
+  zh: fa63cfcad6efa3a7
+/agent-note-ctf-budget-thresholds-request-coordinator-review/decision:
+  en: 29231d6224a05008
+  zh: 5461c5facd28bc8f
+/agent-note-ctf-budget-thresholds-request-coordinator-review/alternatives-considered:
+  en: 6049bf6b5d1912d7
+  zh: 9f1eda0fb8b9f5e3
+/agent-note-ctf-budget-thresholds-request-coordinator-review/consequences:
+  en: d4a46c4dfb0b06a8
+  zh: 90a387dbc392ca9d

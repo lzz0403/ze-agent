@@ -3,7 +3,9 @@
 .agents
 .codex
 .dsh
+.dsh-build
 .zeagent
+.artifacts
 .env
 .env.*
 !.env.example

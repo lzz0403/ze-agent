@@ -1062,6 +1062,44 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-credentials-local -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-ctf -->
+<a id="deepseek-aidsh-ctf"></a>
+
+## `@deepseek-ai/dsh-ctf`
+
+- `inject`: `agents` · `agentTeams` · `commands` · `sessionController` · `subagents` · `llm` · `tools` · `workingDirectory` · `workspaceRegistry`
+- `refs`: `z` (`zod`)
+- `source`: [`packages/ctf/ctf/src/index.ts:89`](../packages/ctf/ctf/src/index.ts)
+
+```ts config-catalog
+/** Deployment-owned automatic contest startup options. */
+export interface Config {
+  /** Registered platform id; empty disables automatic startup. */
+  autoStartPlatform?: string
+  /** Absolute coordinator workspace paired with autoStartPlatform. */
+  autoStartWorkspace?: string
+  /** Treat background automatic-start failures as required deployment errors in diagnostics. */
+  autoStartRequired?: boolean
+  /** Overall deadline for platform discovery and Session allocation. */
+  autoStartTimeoutMs?: number
+  /** Comma- or whitespace-separated model tool names removed from every Agent. */
+  disabledTools?: string
+  /** Emit privacy-safe Agent, model-call, tool, retry, and terminal diagnostics. */
+  runtimeDiagnostics?: boolean
+  /** Contest-wide scheduling policy; descendants share their question's counters. */
+  scheduler?: Partial<SchedulerPolicy>
+  /** Remote CTF² transport and attachment limits. */
+  ctf2?: Partial<Ctf2Options>
+}
+
+/** Fully resolved scheduler policy. */
+export type SchedulerPolicy = z.infer<typeof schedulerPolicySchema>
+
+/** Fully resolved CTF² transport limits. */
+export type Ctf2Options = z.output<typeof ctf2OptionsSchema>
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-ctf -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-cua -->
 <a id="deepseek-aidsh-cua"></a>
 
@@ -6371,6 +6409,7 @@ These load from a `cordis.yml` entry with no `config:` block; they declare no co
 | `@deepseek-ai/dsh-client-ui-conversation` | — | [`packages/client/ui-conversation/src/index.ts`](../packages/client/ui-conversation/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-cordis` | — | [`packages/extensions/ui-cordis/src/index.ts`](../packages/extensions/ui-cordis/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-creation-recommendations` | — | [`packages/client/ui-creation-recommendations/src/index.ts`](../packages/client/ui-creation-recommendations/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-ctf` | — | [`packages/client/ui-ctf/src/index.ts`](../packages/client/ui-ctf/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-deliverables` | `connection` · `sessionQuery` · `desktopFiles` · `workspaceFiles` · `fs` · `sandboxPolicy` · `workspaceChanges` | [`packages/client/ui-deliverables/src/index.ts`](../packages/client/ui-deliverables/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-browse` | — | [`packages/client/ui-directory-picker-browse/src/index.ts`](../packages/client/ui-directory-picker-browse/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-native` | — | [`packages/client/ui-directory-picker-native/src/index.ts`](../packages/client/ui-directory-picker-native/src/index.ts) |
@@ -6599,4 +6638,5 @@ Imported as libraries by other packages; a `cordis.yml` cannot load them.
 | `@deepseek-ai/dsh-util-values` | — | [`packages/util/values/src/index.ts`](../packages/util/values/src/index.ts) |
 | `@deepseek-ai/dsh-util-workspace-path` | — | [`packages/util/workspace-path/src/index.ts`](../packages/util/workspace-path/src/index.ts) |
 | `@deepseek-ai/dsh-win32-process` | — | [`packages/subprocess/win32-process/src/index.ts`](../packages/subprocess/win32-process/src/index.ts) |
+| `@deepseek-ai/dsh-ze-ctf` | — | [`packages/bundle/ze-ctf/src/index.ts`](../packages/bundle/ze-ctf/src/index.ts) |
 <!-- END GENERATED config-catalog:library -->

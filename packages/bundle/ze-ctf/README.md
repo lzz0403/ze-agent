@@ -1,6 +1,6 @@
 ---
 description: "Add Ze Agent CTF orchestration and an attack-expert preset to the native DSH Web application."
-kind: "bundle"
+kind: "package-bundle"
 ---
 
 # @deepseek-ai/dsh-ze-ctf
@@ -10,6 +10,11 @@ English | [中文](README.zh.md)
 ## Summary
 
 This additive bundle is the Ze Agent profile layer over `dsh-base` and `dsh-web-app`. It mounts `@deepseek-ai/dsh-ctf`, declares `ze-attack-expert`, and selects that preset for new Sessions. It does not ship a custom Client bundle or replace any native DSH screen.
+
+## Table of Contents
+
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
 
 ## Model Experience
 

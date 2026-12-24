@@ -1,0 +1,13 @@
+# Bilingual-pair consistency record for ctf.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/subsystems/ctf.md
+/ctf-competition-scheduling:
+  en: 7a364f8faaa193b3
+  zh: c6da6f4e958863e5
+/ctf-competition-scheduling/threshold-and-decision-ownership:
+  en: 001eaf3f4e86b428
+  zh: 290d65d3f09bb510
+/ctf-competition-scheduling/failure-and-restart:
+  en: 761e9621f8eeae40
+  zh: 84ed470bc3e6137f

@@ -5,16 +5,74 @@
   config:
     default: ze-attack-expert
 
+- id: subagent
+  config:
+    maxActiveSubagents: 32
+    maxDepth: 1
+
+# Hosted carriers expose one provider-neutral model configuration. The public
+# MODEL_PROVIDER selects deepseek, opencode, kimi, or kimi-code. OpenCode uses the
+# built-in opencode-go route, which owns its protocol metadata and required
+# x-opencode-session header. The API key remains an environment reference and
+# never enters this configuration document.
+- id: agent-default-model
+  config:
+    provider: !!js "({ opencode: 'opencode-go', kimi: 'moonshotai-cn', 'kimi-code': 'kimi-coding', deepseek: 'deepseek' })[process.env.MODEL_PROVIDER || 'deepseek']"
+    model: !!js "process.env.MODEL_ID || ({ opencode: 'glm-5.3', kimi: 'kimi-k3.1-pro', 'kimi-code': 'k3.2-flash', deepseek: 'deepseek-flash' })[process.env.MODEL_PROVIDER || 'deepseek']"
+
 - insert:
+    - id: llm-pi-ai-ze-model
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      disabled: !!js "!process.env.MODEL_API_KEY"
+      config:
+        provider: !!js "({ opencode: 'opencode-go', kimi: 'moonshotai-cn', 'kimi-code': 'kimi-coding', deepseek: 'deepseek' })[process.env.MODEL_PROVIDER || 'deepseek']"
+        displayName: !!js "({ opencode: 'OpenCode Go', kimi: 'Kimi', 'kimi-code': 'Kimi Code', deepseek: 'DeepSeek' })[process.env.MODEL_PROVIDER || 'deepseek']"
+        apiKeyEnv: MODEL_API_KEY
+        models: !!js |
+          ['kimi', 'kimi-code'].includes(process.env.MODEL_PROVIDER) ? [{
+            id: process.env.MODEL_ID || (process.env.MODEL_PROVIDER === 'kimi' ? 'kimi-k3.1-pro' : 'k3.2-flash'),
+            reasoningEfforts: { low: 'low', high: 'high', max: 'max' },
+            compat: {
+              supportsStore: false, supportsDeveloperRole: false,
+              supportsReasoningEffort: true, supportsUsageInStreaming: true,
+              requiresReasoningContentOnAssistantMessages: true,
+              thinkingFormat: 'openai', maxTokensField: 'max_tokens'
+            }
+          }] : undefined
+        baseURL: !!js |
+          ((url) => process.env.MODEL_PROVIDER === 'kimi-code'
+            && /^https:\/\/api\.kimi\.(?:com|ai)\/coding\/?$/.test(url)
+            ? url.replace(/\/$/, '') + '/v1' : url)(
+            process.env.MODEL_BASE_URL || ({ opencode: 'https://opencode.ai/inference/go/openai/v1', kimi: 'https://api.moonshot.cn/v1', 'kimi-code': 'https://api.kimi.com/coding/v1', deepseek: 'https://api.deepseek.com' })[process.env.MODEL_PROVIDER || 'deepseek']
+          )
+
     - id: ze-ctf
       name: '@deepseek-ai/dsh-ctf'
       config:
         autoStartPlatform: !!js process.env.ZE_CTF_AUTO_START_PLATFORM || ''
         autoStartWorkspace: !!js process.env.ZE_CTF_AUTO_START_WORKSPACE || ''
         autoStartRequired: !!js process.env.ZE_CTF_AUTO_START_REQUIRED === '1'
-        autoStartTimeoutMs: !!js Number(process.env.ZE_CTF_AUTO_START_TIMEOUT_MS || 120000)
+        autoStartTimeoutMs: !!js Number(process.env.ZE_CTF_AUTO_START_TIMEOUT_MS || 900000)
         disabledTools: !!js process.env.ZE_CTF_DISABLED_TOOLS || ''
         runtimeDiagnostics: !!js process.env.ZE_CTF_RUNTIME_LOGS === '1'
+        scheduler:
+          concurrency: !!js Number(process.env.ZE_CTF_CONCURRENCY || 3)
+          initialSteps: !!js Number(process.env.ZE_CTF_INITIAL_STEPS || 60)
+          minSteps: !!js Number(process.env.ZE_CTF_MIN_STEPS || 40)
+          maxSteps: !!js Number(process.env.ZE_CTF_MAX_STEPS || 120)
+          phaseMs: !!js Number(process.env.ZE_CTF_PHASE_SECONDS || 300) * 1000
+          noProgressMs: !!js Number(process.env.ZE_CTF_NO_PROGRESS_SECONDS || 300) * 1000
+          circuitMs: !!js Number(process.env.ZE_CTF_CIRCUIT_SECONDS || 1800) * 1000
+          reviewCooldownMs: !!js Number(process.env.ZE_CTF_REVIEW_COOLDOWN_SECONDS || 60) * 1000
+          reviewTimeoutMs: !!js Number(process.env.ZE_CTF_REVIEW_TIMEOUT_SECONDS || 60) * 1000
+          reviewMaxCalls: !!js Number(process.env.ZE_CTF_REVIEW_MAX_CALLS || 4)
+          reviewRetries: !!js Number(process.env.ZE_CTF_REVIEW_RETRIES || 1)
+          maxQuestionCalls: !!js Number(process.env.ZE_CTF_MAX_QUESTION_CALLS || 0)
+          maxContestCalls: !!js Number(process.env.ZE_CTF_MAX_CONTEST_CALLS || 0)
+          coordinatorCalls: !!js Number(process.env.ZE_CTF_COORDINATOR_CALLS || 0)
+          maxQuestionMs: !!js Number(process.env.ZE_CTF_MAX_QUESTION_SECONDS || 0) * 1000
+          maxChildren: !!js Number(process.env.ZE_CTF_MAX_CHILDREN || 2)
+          maxChildSpawns: !!js Number(process.env.ZE_CTF_MAX_CHILD_SPAWNS || 20)
 
     - id: ui-ze-ctf
       name: '@deepseek-ai/dsh-client-ui-ctf'
@@ -75,11 +133,6 @@
                   toolName: subagent
                   modelSelection: true
                   modelDiscovery: true
-              - id: tool-subagent-fork
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: fork
-                  toolName: subagent_fork
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo

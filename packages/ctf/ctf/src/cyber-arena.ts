@@ -15,6 +15,7 @@ import type {
   ZeFlagResult,
   ZeJsonValue,
   ZeQuestionDefinition,
+  ZePlatformConnection,
   ZeQuestionState,
   ZeQuestionSubmission,
 } from './types.ts'
@@ -84,6 +85,11 @@ const encodedFileSchema = z.object({
 type ArenaChallenge = z.infer<typeof challengeSchema>
 type ArenaEnvironment = Readonly<Record<string, string | undefined>>
 type ArenaFetch = (input: string | URL, init?: RequestInit) => Promise<Response>
+type ArenaDelay = (milliseconds: number, signal: AbortSignal) => Promise<void>
+
+const READ_ATTEMPTS = 3
+const READ_RETRY_DELAY_MS = 250
+const RETRYABLE_READ_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
 
 interface ArenaSettings {
   readonly apiBase: string
@@ -102,6 +108,23 @@ interface AttemptMetadata {
   readonly environmentLimit?: number | undefined
 }
 
+/** Wait between safe read retries while preserving caller cancellation. */
+async function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }, milliseconds)
+    const abort = (): void => {
+      clearTimeout(timer)
+      const reason: unknown = signal.reason
+      reject(reason instanceof Error ? reason : new DOMException('Platform request cancelled', 'AbortError'))
+    }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
 /** Resolve one nonempty injected environment value. */
 function environmentValue(environment: ArenaEnvironment, name: string): string | undefined {
   const value = environment[name]?.trim()
@@ -116,12 +139,12 @@ function networkFailureCode(error: unknown): string | undefined {
     const current = pending.shift()
     if (typeof current !== 'object' || current === null || seen.has(current)) continue
     seen.add(current)
-    const code = Reflect.get(current, 'code')
+    const code: unknown = Reflect.get(current, 'code')
     if (typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code)) return code
-    const cause = Reflect.get(current, 'cause')
+    const cause: unknown = Reflect.get(current, 'cause')
     if (cause !== undefined) pending.push(cause)
-    const errors = Reflect.get(current, 'errors')
-    if (Array.isArray(errors)) pending.push(...errors)
+    const errors: unknown = Reflect.get(current, 'errors')
+    if (Array.isArray(errors)) pending.push(...errors as unknown[])
   }
   return undefined
 }
@@ -288,24 +311,43 @@ function remoteQuestionId(question: ZeQuestionState): string {
 export class CyberArenaPlatform implements ZeContestPlatform {
   readonly id = 'cyber-arena'
   readonly name = 'Cyber Arena'
+  readonly submissionKinds = ['flag', 'text', 'file_ref'] as const
 
-  /** @param environment - trusted process environment injected for one attempt. @param fetcher - HTTP transport. */
+  /**
+   * @param environment - trusted process environment injected for one attempt.
+   * @param fetcher - HTTP transport.
+   * @param delay - retry scheduler.
+   */
   constructor(
     private readonly environment: ArenaEnvironment = process.env,
     private readonly fetcher: ArenaFetch = fetch,
+    private readonly delay: ArenaDelay = abortableDelay,
   ) {}
 
-  /** Report only missing variable names, never their values. */
+  /**
+   * Report only missing variable names, never their values.
+   * @returns Validated result of the workspace or platform operation.
+   */
   readiness(): { readonly configured: boolean; readonly missingEnvironment: readonly string[] } {
     const missingEnvironment = [BASE_URL_ENV, TOKEN_ENV]
       .filter(name => environmentValue(this.environment, name) === undefined)
     return { configured: missingEnvironment.length === 0, missingEnvironment }
   }
 
-  /** Fetch the current attempt and convert every challenge to one shared-root definition. */
-  async discover(coordinatorWorkspace: string, signal: AbortSignal): Promise<ZeContestPlatformDiscovery> {
+  /**
+   * Fetch the current attempt and convert every challenge to one shared-root definition.
+   * @param coordinatorWorkspace - Input coordinatorWorkspace for this operation.
+   * @param _connection - Input _connection for this operation.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
+  async discover(
+    coordinatorWorkspace: string,
+    _connection: ZePlatformConnection | undefined,
+    signal: AbortSignal,
+  ): Promise<ZeContestPlatformDiscovery> {
     const [helpResult, challenges] = await Promise.all([
-      this.request('challenges/help', { method: 'GET' }, signal),
+      this.readRequest('challenges/help', signal),
       this.listChallenges(signal),
     ])
     if (!helpResult.response.ok) throwArenaFailure(helpResult)
@@ -366,7 +408,12 @@ export class CyberArenaPlatform implements ZeContestPlatform {
     }
   }
 
-  /** Start an idempotent challenge environment and return the refreshed target. */
+  /**
+   * Start an idempotent challenge environment and return the refreshed target.
+   * @param question - Input question for this operation.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
   async startChallenge(question: ZeQuestionState, signal: AbortSignal): Promise<ZeChallengeStartResult> {
     const id = remoteQuestionId(question)
     const result = await this.request(`challenges/start?unique_code=${encodeURIComponent(id)}`, { method: 'POST' }, signal)
@@ -383,7 +430,12 @@ export class CyberArenaPlatform implements ZeContestPlatform {
     }
   }
 
-  /** Release one remote challenge environment. */
+  /**
+   * Release one remote challenge environment.
+   * @param question - Input question for this operation.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
   async closeChallenge(question: ZeQuestionState, signal: AbortSignal): Promise<{ readonly message: string }> {
     const id = remoteQuestionId(question)
     const result = await this.request(`challenges/close?unique_code=${encodeURIComponent(id)}`, { method: 'POST' }, signal)
@@ -391,10 +443,15 @@ export class CyberArenaPlatform implements ZeContestPlatform {
     return { message: 'Cyber Arena challenge environment was released.' }
   }
 
-  /** List statement and handout paths without exposing the attempt token. */
+  /**
+   * List statement and handout paths without exposing the attempt token.
+   * @param question - Input question for this operation.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
   async listFiles(question: ZeQuestionState, signal: AbortSignal): Promise<readonly ZeChallengeFile[]> {
     const id = remoteQuestionId(question)
-    const result = await this.request(`challenges/files?unique_code=${encodeURIComponent(id)}`, { method: 'GET' }, signal)
+    const result = await this.readRequest(`challenges/files?unique_code=${encodeURIComponent(id)}`, signal)
     if (!result.response.ok) throwArenaFailure(result)
     const parsed = fileListSchema.safeParse(result.payload)
     if (!parsed.success) {
@@ -409,12 +466,17 @@ export class CyberArenaPlatform implements ZeContestPlatform {
     }))
   }
 
-  /** Download one server-listed file as bytes. */
+  /**
+   * Download one server-listed file as bytes.
+   * @param question - Input question for this operation.
+   * @param path - Input path for this operation.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
   async downloadFile(question: ZeQuestionState, path: string, signal: AbortSignal): Promise<ZeChallengeFileDownload> {
     const id = remoteQuestionId(question)
-    const result = await this.request(
+    const result = await this.readRequest(
       `challenges/files?unique_code=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`,
-      { method: 'GET' },
       signal,
       true,
     )
@@ -432,14 +494,25 @@ export class CyberArenaPlatform implements ZeContestPlatform {
     return { path, bytes, ...contentType === undefined ? {} : { contentType } }
   }
 
-  /** Finish the current attempt after the coordinator decides no work remains. */
+  /**
+   * Finish the current attempt after the coordinator decides no work remains.
+   * @param _contest - Input _contest for this operation.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
   async finishContest(_contest: ZeContestState, signal: AbortSignal): Promise<{ readonly message: string }> {
     const result = await this.request('challenges/finish', { method: 'POST' }, signal)
     if (!result.response.ok) throwArenaFailure(result)
     return { message: 'Cyber Arena attempt was finished.' }
   }
 
-  /** Submit a flag or evaluator value and retain platform scoring fields. */
+  /**
+   * Submit a flag or evaluator value and retain platform scoring fields.
+   * @param question - Input question for this operation.
+   * @param submission - Candidate answer to pass to the selected platform.
+   * @param signal - Optional cancellation of this operation.
+   * @returns Validated result of the workspace or platform operation.
+   */
   async submit(question: ZeQuestionState, submission: ZeQuestionSubmission, signal: AbortSignal): Promise<ZeFlagResult> {
     const id = remoteQuestionId(question)
     const body = submission.kind === 'flag'
@@ -536,9 +609,26 @@ export class CyberArenaPlatform implements ZeContestPlatform {
     return { response, payload: await responsePayload(response) }
   }
 
+  /** Retry idempotent reads on transient transport and gateway failures only. */
+  private async readRequest(path: string, signal: AbortSignal, binary = false): Promise<ArenaResponse> {
+    for (let attempt = 1; attempt <= READ_ATTEMPTS; attempt += 1) {
+      try {
+        const result = await this.request(path, { method: 'GET' }, signal, binary)
+        if (!RETRYABLE_READ_STATUSES.has(result.response.status) || attempt === READ_ATTEMPTS) return result
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (!(error instanceof ZeCtfError)
+          || error.code !== 'ZE_CTF_PLATFORM_REQUEST_FAILED'
+          || attempt === READ_ATTEMPTS) throw error
+      }
+      await this.delay(READ_RETRY_DELAY_MS * (2 ** (attempt - 1)), signal)
+    }
+    throw new ZeCtfError('Cyber Arena read retries were exhausted', 'ZE_CTF_PLATFORM_REQUEST_FAILED')
+  }
+
   /** Read and validate the live challenge list. */
   private async listChallenges(signal: AbortSignal): Promise<readonly ArenaChallenge[]> {
-    const result = await this.request('challenges', { method: 'GET' }, signal)
+    const result = await this.readRequest('challenges', signal)
     if (!result.response.ok) throwArenaFailure(result)
     const parsed = challengeListSchema.safeParse(result.payload)
     if (!parsed.success) {

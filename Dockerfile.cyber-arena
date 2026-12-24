@@ -22,7 +22,8 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 
 ARG DSH_CLIENT_COMMIT_HASH=0000000
 RUN DSH_CLIENT_COMMIT_HASH="${DSH_CLIENT_COMMIT_HASH}" pnpm run build --serial
-RUN pnpm --filter dsh-python-runtime-closure deploy --prod \
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm --filter dsh-python-runtime-closure deploy --prod \
     --config.allow-unused-patches=true \
     --config.node-linker=hoisted \
     --config.pnpmfile=/src/scripts/python-runtime-deploy.pnpmfile.mjs \
@@ -66,9 +67,10 @@ ENV NODE_ENV=production \
     ZE_CTF_AUTO_START_PLATFORM=cyber-arena \
     ZE_CTF_AUTO_START_WORKSPACE=/workspace/contest \
     ZE_CTF_AUTO_START_REQUIRED=1 \
-    ZE_CTF_AUTO_START_TIMEOUT_MS=120000 \
+    ZE_CTF_AUTO_START_TIMEOUT_MS=900000 \
     ZE_CTF_DISABLED_TOOLS=web_search \
     ZE_CTF_RUNTIME_LOGS=1 \
+    MODEL_PROVIDER=deepseek \
     ZE_WEB_PORT=3000
 
 WORKDIR /app

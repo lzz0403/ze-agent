@@ -36,6 +36,9 @@
       "path": "../../team/agent-team"
     },
     {
+      "path": "../../subagent/subagent"
+    },
+    {
       "path": "../../util/brand"
     },
     {

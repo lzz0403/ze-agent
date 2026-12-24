@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ZeContestDashboard, ZeContestPlatformOption, ZeContestPlatformPreview } from '@deepseek-ai/dsh-ctf/client'
+import { schedulerPolicySchema } from '@deepseek-ai/dsh-ctf/src/policy.ts'
 import { createContestSource } from '../src/client/contest-source.ts'
 
 const workspace = 'D:\\ctf\\finals'
@@ -28,6 +29,9 @@ const dashboard: ZeContestDashboard = {
 
 function dependencies() {
   return {
+    review: vi.fn(async () => ({ ok: true as const, value: dashboard })),
+    readScheduler: vi.fn(async () => ({ ok: true as const, value: { workspace, policy: schedulerPolicySchema.parse({}) } })),
+    saveScheduler: vi.fn(async (request: import('@deepseek-ai/dsh-ctf/client').ZeSchedulerSettingsRequest) => ({ ok: true as const, value: request })),
     platforms: vi.fn(async () => ({ ok: true as const, value: [platform] })),
     discover: vi.fn(async () => ({ ok: true as const, value: preview })),
     start: vi.fn(async () => ({ ok: true as const, value: dashboard })),

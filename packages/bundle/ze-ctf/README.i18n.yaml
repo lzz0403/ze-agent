@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/bundle/ze-ctf/README.md
+/:
+  en: 6b5849f9e44f8c69
+  zh: cbfae8b0ed6db5af
+/deepseek-ai-dsh-ze-ctf:
+  en: 53739b1ebe817fee
+  zh: a2e1021475c544ff
+/deepseek-ai-dsh-ze-ctf/summary:
+  en: acc50869d7b5528b
+  zh: ff989698b7e31750
+/deepseek-ai-dsh-ze-ctf/table-of-contents:
+  en: 39ea06d23555080a
+  zh: ff705353d05741dd
+/deepseek-ai-dsh-ze-ctf/model-experience:
+  en: 215e7ba838619b7b
+  zh: 215e7ba838619b7b
+/deepseek-ai-dsh-ze-ctf/model-experience/ze-profile-composition:
+  en: 8d8b04393712bc9c
+  zh: 79049c28095a7585
+/deepseek-ai-dsh-ze-ctf/model-experience/ze-profile-composition/what-the-model-sees:
+  en: 276e5f5bba7032cd
+  zh: a7956a346e57cc82
+/deepseek-ai-dsh-ze-ctf/model-experience/ze-profile-composition/token-effect:
+  en: 2e6a2355d5b36dc0
+  zh: be22ba67b219f297
+/deepseek-ai-dsh-ze-ctf/model-experience/ze-profile-composition/kv-cache-effect:
+  en: c73713f96542c82f
+  zh: a3f7825b9268ab6f
+/deepseek-ai-dsh-ze-ctf/known-limitations-and-deferred-work:
+  en: 4631c93bc0add52a
+  zh: dd64d5fc6d40132c
+/deepseek-ai-dsh-ze-ctf/known-limitations-and-deferred-work/dev-note:
+  en: 8daf38ab6da3e9e1
+  zh: 19d83bef96c61a16

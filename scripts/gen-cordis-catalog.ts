@@ -50,6 +50,7 @@ export { REGION_BEGIN, REGION_END }
  * errors, so the partition can never silently drift from the service API.
  */
 export const SERVICE_PAGE: Record<string, string> = {
+  zeCtf: 'ctf.md',
   headlessStartup: 'boot.md',
   translator: 'translation.md',
   cotTranslation: 'translation.md',
@@ -355,6 +356,25 @@ export const EVENT_WALK_EXEMPTIONS: Record<string, string> = {
  * appear on more than one page.
  */
 export const LINK_MAP: Readonly<Record<string, string>> = {
+  ZeContestPlatform: 'ctf.md',
+  ZeQuestionState: 'ctf.md',
+  ZeContestState: 'ctf.md',
+  ContestLaunchResult: 'ctf.md',
+  ZeFlagResult: 'ctf.md',
+  ZeQuestionSubmission: 'ctf.md',
+  ZeChallengeFile: 'ctf.md',
+  ZeContestPlatformPreview: 'ctf.md',
+  ZeQuestionStatusView: 'ctf.md',
+  ZeContestStatusView: 'ctf.md',
+  ZeContestPlatformOption: 'ctf.md',
+  ZeContestDiscoverRequest: 'ctf.md',
+  ZeContestStartRequest: 'ctf.md',
+  ZeContestReadRequest: 'ctf.md',
+  ZeContestReviewRequest: 'ctf.md',
+  ZeContestDashboard: 'ctf.md',
+  ZeSchedulerSettings: 'ctf.md',
+  ZeSchedulerSettingsRequest: 'ctf.md',
+
   RemoteConnectionStatus: 'web-server.md',
   RemoteLoginId: 'web-server.md',
   RemoteLoginTicket: 'web-server.md',
@@ -1210,6 +1230,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
 
 /** TypeScript lib and pinned framework types with no repository-owned data page. */
 export const FOUNDATION_TYPE_NAMES: ReadonlySet<string> = new Set([
+  'Awaited',
   'Entry', 'Array',
   'Plugin',
   'AbortSignal',

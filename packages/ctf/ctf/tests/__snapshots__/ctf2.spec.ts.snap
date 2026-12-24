@@ -1,0 +1,11 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`CTF² remote competition adapter > declares a manual remote connection and discovers without joining or writing 1`] = `
+"# Welcome
+
+Inspect the supplied text.
+
+Call list_challenge_files and download_challenge_file for the current statement and personal attachments.
+Use start_challenge to join and start/poll the environment. Calling it again renews an environment near expiry.
+Only investigate this challenge and its assigned targets. Respect platform rules and attempt limits."
+`;

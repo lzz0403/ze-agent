@@ -37,6 +37,9 @@ export function apply(ctx: ClientContext): void {
     discover: request => ctx.remote.zeCtf.discoverContest(request),
     start: request => ctx.remote.zeCtf.startContest(request),
     read: request => ctx.remote.zeCtf.readContest(request),
+    readScheduler: request => ctx.remote.zeCtf.readScheduler(request),
+    saveScheduler: request => ctx.remote.zeCtf.saveScheduler(request),
+    review: request => ctx.remote.zeCtf.reviewQuestion(request),
   })
   void source.loadPlatforms()
   ctx.slots.inject('main', () => ctx.slots.register({

@@ -6317,6 +6317,157 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
     ],
   },
+  {
+    key: 'zeCtf',
+    summary: 'Ze CTF domain service.',
+    description: 'Ze CTF domain service.',
+    methods: [
+      {
+        signature: 'registerPlatform(platform: ZeContestPlatform): () => Promise<void>',
+        description: 'Register one contest platform for this effect lifetime.',
+        parameters: [{ name: 'platform', description: 'unique platform adapter.' }],
+        returns: 'disposer that removes this exact registration.',
+      },
+      {
+        signature: 'async configureQuestion(agent: Agent, definitionFile: string, signal?: AbortSignal): Promise<ZeQuestionState>',
+        description: 'Configure the receiving Session as the attack expert for one question.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'definitionFile', description: 'Path to the standalone question definition.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated retained state for the configured role.',
+      },
+      {
+        signature: 'async configureContest(agent: Agent, manifestFile: string, signal?: AbortSignal): Promise<ZeContestState>',
+        description: 'Configure the receiving Session as the coordinator for one contest manifest.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'manifestFile', description: 'Path to the contest manifest.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated retained state for the configured role.',
+      },
+      {
+        signature: 'async startContest(agent: Agent, signal?: AbortSignal): Promise<ContestLaunchResult>',
+        description: 'Start the durable queue without refilling budgets or reviving paused work.',
+        parameters: [{ name: 'agent', description: 'owning coordinator.' }, { name: 'signal', description: 'caller cancellation before scheduling starts.' }],
+        returns: 'active, pending and paused question identities.',
+      },
+      {
+        signature: 'async reportProgress(agent: Agent, summary: string, nextStep: string, evidence: readonly string[]): Promise<{ message: string }>',
+        description: 'Retain compact notes and count changes in bounded, local evidence files.',
+        parameters: [{ name: 'agent', description: 'active lead or child.' }, { name: 'summary', description: 'concrete findings and unsuccessful approaches.' }, { name: 'nextStep', description: 'next verifiable action.' }, { name: 'evidence', description: 'existing files relative to the shared workspace.' }],
+        returns: 'acknowledgement after the durable journal write.',
+      },
+      {
+        signature: 'async submitAnswer(agent: Agent, submission: ZeQuestionSubmission, signal: AbortSignal): Promise<ZeFlagResult & { submissions: number }>',
+        description: 'Submit one candidate through the question\'s selected platform adapter.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'submission', description: 'Candidate answer to pass to the selected platform.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async submitFlag(agent: Agent, flag: string, signal: AbortSignal): Promise<ZeFlagResult & { submissions: number }>',
+        description: 'Submit one ordinary flag through the question\'s selected platform adapter.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'flag', description: 'Candidate flag value.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async startChallenge(agent: Agent, signal: AbortSignal): Promise<Awaited<ReturnType<NonNullable<ZeContestPlatform[\'startChallenge\']>>>>',
+        description: 'Start or poll the current remote challenge environment.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async closeChallenge(agent: Agent, signal: AbortSignal): Promise<{ readonly message: string }>',
+        description: 'Release the current remote challenge environment.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async getChallengeHint(agent: Agent, signal: AbortSignal): Promise<{ readonly message: string; readonly hint?: string }>',
+        description: 'Fetch a platform hint only after a score-impact warning is accepted by the model.',
+        parameters: [{ name: 'agent', description: 'exact lead attack expert that owns the question workspace.' }, { name: 'signal', description: 'cancellation for the platform request.' }],
+        returns: 'hint text when one exists and a model-facing score-impact message.',
+      },
+      {
+        signature: 'async listChallengeFiles(agent: Agent, signal: AbortSignal): Promise<{ readonly files: ZeChallengeFile[] }>',
+        description: 'List downloadable statement and handout files for the current challenge.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async downloadChallengeFile(agent: Agent, platformPath: string, signal: AbortSignal): Promise<{ readonly platformPath: string readonly workspacePath: string readonly bytes: number }>',
+        description: 'Download one platform file into the current shared question workspace.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'platformPath', description: 'Platform attachment identity.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async refreshContest(agent: Agent, signal: AbortSignal): Promise<ZeContestPlatformPreview>',
+        description: 'Read live platform progress for the coordinator without changing local Session allocation.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async finishContest(agent: Agent, signal: AbortSignal): Promise<{ readonly message: string }>',
+        description: 'Finish the coordinator\'s remote platform attempt.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async completeQuestion(agent: Agent, summary: string, signal?: AbortSignal): Promise<{ questionId: string; status: \'completed\'; summary: string }>',
+        description: 'Mark one question completed with its durable handoff summary.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }, { name: 'summary', description: 'Concise completion summary retained with the question.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: 'async questionStatus(agent: Agent): Promise<ZeQuestionStatusView>',
+        description: 'Read the current question state as a compact model-facing view.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }],
+        returns: 'Current question or contest status without credentials.',
+      },
+      {
+        signature: 'async contestStatus(agent: Agent): Promise<ZeContestStatusView>',
+        description: 'Read the coordinator and all question state files without resuming Sessions.',
+        parameters: [{ name: 'agent', description: 'Calling native Agent whose workspace and role are checked.' }],
+        returns: 'Current question or contest status without credentials.',
+      },
+      {
+        signature: '@Remote(\'listPlatforms\') remoteListPlatforms(): ZeContestPlatformOption[]',
+        description: 'List discoverable platform adapters and their server-side readiness.',
+        parameters: [],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: '@Remote(\'discoverContest\') async remoteDiscoverContest(request: ZeContestDiscoverRequest, signal?: AbortSignal): Promise<ZeContestPlatformPreview>',
+        description: 'Discover the current attempt without creating any native Sessions.',
+        parameters: [{ name: 'request', description: 'Validated owner-side request.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: '@Remote(\'startContest\') async remoteStartContest(request: ZeContestStartRequest, signal?: AbortSignal): Promise<ZeContestDashboard>',
+        description: 'Start or resume a contest from the dedicated browser platform page.',
+        parameters: [{ name: 'request', description: 'Validated owner-side request.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+      {
+        signature: '@Remote(\'readScheduler\') async remoteReadScheduler(request: ZeContestReadRequest): Promise<ZeSchedulerSettings>',
+        description: 'Read saved or deployment scheduling settings.',
+        parameters: [{ name: 'request', description: 'coordinator root.' }],
+        returns: 'effective limits.',
+      },
+      {
+        signature: '@Remote(\'saveScheduler\') async remoteSaveScheduler(request: ZeSchedulerSettingsRequest): Promise<ZeSchedulerSettings>',
+        description: 'Save and apply settings without resetting budgets.',
+        parameters: [{ name: 'request', description: 'workspace and replacement limits.' }],
+        returns: 'saved limits.',
+      },
+      {
+        signature: '@Remote(\'reviewQuestion\') async remoteReviewQuestion(request: ZeContestReviewRequest): Promise<ZeContestDashboard>',
+        description: 'Retry a retained review or explicitly release a blocked question.',
+        parameters: [{ name: 'request', description: 'coordinator root, question and operator action.' }],
+        returns: 'refreshed contest state.',
+      },
+      {
+        signature: '@Remote(\'readContest\') async remoteReadContest(request: ZeContestReadRequest): Promise<ZeContestDashboard | null>',
+        description: 'Read one coordinator workspace without activating any Session.',
+        parameters: [{ name: 'request', description: 'Validated owner-side request.' }],
+        returns: 'Validated result of the workspace or platform operation.',
+      },
+    ],
+  },
 ]
 
 /** Every harness event, sorted by name. */
@@ -11298,6 +11449,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ScheduleRecord = OneShotScheduleRecord | RecurringScheduleRecord;',
   },
   {
+    name: 'SchedulerPolicy',
+    declaration: 'export type SchedulerPolicy = z.infer<typeof schedulerPolicySchema>;',
+  },
+  {
     name: 'ScheduleRunRequest',
     declaration: 'export interface ScheduleRunRequest {\n    readonly id: ScheduleId;\n}',
   },
@@ -13760,6 +13915,142 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WorktreeCleanup',
     declaration: 'export interface WorktreeCleanup {\n    readonly revision: number;\n    readonly status: \'scheduled\' | \'retained\' | \'removed\' | \'failed\';\n}',
+  },
+  {
+    name: 'ZeChallengeFile',
+    declaration: 'export interface ZeChallengeFile {\n    readonly path: string;\n    readonly name: string;\n    readonly size?: number;\n    readonly contentType?: string;\n}',
+  },
+  {
+    name: 'ZeChallengeFileDownload',
+    declaration: 'export interface ZeChallengeFileDownload {\n    readonly path: string;\n    readonly contentType?: string;\n    readonly bytes: Uint8Array;\n}',
+  },
+  {
+    name: 'ZeChallengeHintResult',
+    declaration: 'export interface ZeChallengeHintResult {\n    readonly hint: string | null;\n    readonly message: string;\n}',
+  },
+  {
+    name: 'ZeChallengeStartResult',
+    declaration: 'export interface ZeChallengeStartResult {\n    readonly containerStatus: string;\n    readonly ready: boolean;\n    readonly message: string;\n    readonly target?: string;\n    readonly targets?: string[];\n}',
+  },
+  {
+    name: 'ZeContestDashboard',
+    declaration: 'export interface ZeContestDashboard extends ZeContestStatusView {\n    readonly platformId: string;\n    readonly workspace: string;\n    readonly manifestPath: string;\n    readonly coordinatorSessionId: string;\n}',
+  },
+  {
+    name: 'ZeContestDiscoverRequest',
+    declaration: 'export interface ZeContestDiscoverRequest {\n    readonly workspace: string;\n    readonly platformId: string;\n    readonly connection?: ZePlatformConnection;\n}',
+  },
+  {
+    name: 'ZeContestManifest',
+    declaration: 'export interface ZeContestManifest {\n    readonly contest: {\n        readonly id: string;\n        readonly title: string;\n    };\n    readonly platform?: string | undefined;\n    readonly questions: readonly ZeQuestionDefinition[];\n}',
+  },
+  {
+    name: 'ZeContestPlatform',
+    declaration: 'export interface ZeContestPlatform {\n    readonly id: string;\n    readonly name: string;\n    readonly connectionFields?: readonly ZePlatformConnectionField[];\n    readonly submissionKinds?: readonly ZeQuestionSubmissionKind[];\n    concurrencyLimit?(workspace: string): number | undefined;\n    readiness(): {\n        readonly configured: boolean;\n        readonly missingEnvironment: readonly string[];\n    };\n    discover?(coordinatorWorkspace: string, connection: ZePlatformConnection | undefined, signal: AbortSignal): Promise<ZeContestPlatformDiscovery>;\n    startChallenge?(question: ZeQuestionState, signal: AbortSignal): Promise<ZeChallengeStartResult>;\n    closeChallenge?(question: ZeQuestionState, signal: AbortSignal): Promise<{\n        readonly message: string;\n    }>;\n    getHint?(question: ZeQuestionState, signal: AbortSignal): Promise<ZeChallengeHintResult>;\n    listFiles?(question: ZeQuestionState, signal: AbortSignal): Promise<readonly ZeChallengeFile[]>;\n    downloadFile?(question: ZeQuestionState, path: string, signal: AbortSignal): Promise<ZeChallengeFileDownload>;\n    finishContest?(contest: ZeContestState, signal: AbortSignal): Promise<{\n        readonly message: string;\n    }>;\n    submit(question: ZeQuestionState, submission: ZeQuestionSubmission, signal: AbortSignal): Promise<ZeFlagResult>;\n}',
+  },
+  {
+    name: 'ZeContestPlatformDiscovery',
+    declaration: 'export interface ZeContestPlatformDiscovery {\n    readonly preview: ZeContestPlatformPreview;\n    readonly manifest: ZeContestManifest;\n}',
+  },
+  {
+    name: 'ZeContestPlatformOption',
+    declaration: 'export interface ZeContestPlatformOption {\n    readonly id: string;\n    readonly name: string;\n    readonly configured: boolean;\n    readonly missingEnvironment: readonly string[];\n    readonly connectionFields?: readonly ZePlatformConnectionField[];\n}',
+  },
+  {
+    name: 'ZeContestPlatformPreview',
+    declaration: 'export interface ZeContestPlatformPreview {\n    readonly platformId: string;\n    readonly platformName: string;\n    readonly coordinatorWorkspace: string;\n    readonly contestId: string;\n    readonly title: string;\n    readonly participant?: string;\n    readonly attemptId?: string;\n    readonly expiresAt?: string;\n    readonly environmentLimit?: number;\n    readonly totalPoints: number;\n    readonly questions: ZeContestPlatformQuestion[];\n}',
+  },
+  {
+    name: 'ZeContestPlatformQuestion',
+    declaration: 'export interface ZeContestPlatformQuestion {\n    readonly id: string;\n    readonly title: string;\n    readonly description: string;\n    readonly workspace: string;\n    readonly points: number;\n    readonly flagCount: number;\n    readonly correctFlagCount: number;\n    readonly completed: boolean;\n    readonly difficulty?: string;\n    readonly level?: string;\n    readonly containerStatus?: string;\n    readonly category?: string;\n    readonly target?: string;\n}',
+  },
+  {
+    name: 'ZeContestQuestionLaunch',
+    declaration: 'export interface ZeContestQuestionLaunch {\n    readonly questionId: string;\n    readonly workspace: string;\n    readonly status: \'pending\' | \'running\' | \'failed\' | \'paused\';\n    readonly expertSessionId?: string | undefined;\n    readonly error?: string | undefined;\n}',
+  },
+  {
+    name: 'ZeContestQuestionStatus',
+    declaration: 'export interface ZeContestQuestionStatus {\n    readonly questionId: string;\n    readonly title: string;\n    readonly workspace: string;\n    readonly sessionId?: string;\n    readonly status: \'pending\' | \'reviewing\' | \'review_failed\' | ZeQuestionStatus;\n    readonly submittedFlags: number;\n    readonly summary?: string;\n    readonly error?: string;\n    readonly budget?: ZeQuestionBudget;\n}',
+  },
+  {
+    name: 'ZeContestReadRequest',
+    declaration: 'export interface ZeContestReadRequest {\n    readonly workspace: string;\n}',
+  },
+  {
+    name: 'ZeContestReviewRequest',
+    declaration: 'export interface ZeContestReviewRequest extends ZeContestReadRequest {\n    readonly questionId: string;\n    readonly action: \'retry\' | \'pause\';\n}',
+  },
+  {
+    name: 'ZeContestStartRequest',
+    declaration: 'export interface ZeContestStartRequest {\n    readonly workspace: string;\n    readonly source: {\n        readonly kind: \'platform\';\n        readonly platformId: string;\n        readonly connection?: ZePlatformConnection;\n    } | {\n        readonly kind: \'inline\';\n        readonly manifest: ZeContestManifest;\n    } | {\n        readonly kind: \'file\';\n        readonly manifestPath: string;\n    };\n}',
+  },
+  {
+    name: 'ZeContestState',
+    declaration: 'export interface ZeContestState {\n    readonly version: 1;\n    readonly kind: \'ze-contest\';\n    readonly manifestPath: string;\n    readonly manifest: ZeContestManifest;\n    readonly coordinatorSessionId: string;\n    readonly status: \'ready\' | \'launching\' | \'running\' | \'partial\' | \'failed\' | \'paused\' | \'completed\';\n    readonly createdAt: string;\n    readonly updatedAt: string;\n    readonly launches: readonly ZeContestQuestionLaunch[];\n}',
+  },
+  {
+    name: 'ZeContestStatusView',
+    declaration: 'export interface ZeContestStatusView {\n    readonly contestId: string;\n    readonly title: string;\n    readonly status: ZeContestState[\'status\'];\n    readonly questions: ZeContestQuestionStatus[];\n}',
+  },
+  {
+    name: 'ZeFlagResult',
+    declaration: 'export interface ZeFlagResult {\n    readonly accepted: boolean;\n    readonly message: string;\n    readonly completed?: boolean;\n    readonly awarded?: number;\n    readonly correctFlagCount?: number;\n    readonly totalFlagCount?: number;\n    readonly cumulativeScore?: number;\n}',
+  },
+  {
+    name: 'ZeFlagSubmission',
+    declaration: 'export interface ZeFlagSubmission {\n    readonly flag: string;\n    readonly kind?: ZeQuestionSubmissionKind | undefined;\n    readonly submittedAt: string;\n    readonly accepted: boolean;\n    readonly message: string;\n}',
+  },
+  {
+    name: 'ZeJsonValue',
+    declaration: 'export type ZeJsonValue = null | boolean | number | string | ZeJsonValue[] | {\n    readonly [key: string]: ZeJsonValue;\n};',
+  },
+  {
+    name: 'ZePlatformConnection',
+    declaration: 'export type ZePlatformConnection = Readonly<Record<string, string>>;',
+  },
+  {
+    name: 'ZePlatformConnectionField',
+    declaration: 'export interface ZePlatformConnectionField {\n    readonly key: string;\n    readonly label: string;\n    readonly secret: boolean;\n    readonly required: boolean;\n    readonly placeholder?: string;\n}',
+  },
+  {
+    name: 'ZeQuestionBudget',
+    declaration: 'export interface ZeQuestionBudget {\n    readonly steps: number;\n    readonly nextStepReview: number;\n    readonly remainingPhaseSeconds: number;\n    readonly reviewStatus: \'none\' | \'waiting\' | \'active\' | \'failed\' | \'resolved\';\n    readonly reviewId?: string;\n    readonly reviewReason?: string;\n    readonly reviewError?: string;\n    readonly calls: number;\n    readonly allowance: number;\n    readonly maxCalls: number;\n    readonly elapsedSeconds: number;\n    readonly extensions: number;\n    readonly progress: number;\n    readonly generation: number;\n    readonly reason: string;\n}',
+  },
+  {
+    name: 'ZeQuestionDefinition',
+    declaration: 'export interface ZeQuestionDefinition {\n    readonly id: string;\n    readonly title: string;\n    readonly description: string;\n    readonly workspace?: string | undefined;\n    readonly remoteId?: string | undefined;\n    readonly category?: string | undefined;\n    readonly target?: string | undefined;\n    readonly platform?: string | undefined;\n    readonly metadata?: Readonly<Record<string, ZeJsonValue>> | undefined;\n}',
+  },
+  {
+    name: 'ZeQuestionState',
+    declaration: 'export interface ZeQuestionState {\n    readonly version: 1;\n    readonly kind: \'ze-question\';\n    readonly question: ZeQuestionDefinition & {\n        readonly workspace: string;\n        readonly platform: string;\n    };\n    readonly expertSessionId: string;\n    readonly coordinatorSessionId?: string | undefined;\n    readonly status: ZeQuestionStatus;\n    readonly createdAt: string;\n    readonly updatedAt: string;\n    readonly flags: readonly ZeFlagSubmission[];\n    readonly summary?: string | undefined;\n    readonly error?: string | undefined;\n}',
+  },
+  {
+    name: 'ZeQuestionStatus',
+    declaration: 'export type ZeQuestionStatus = \'running\' | \'completed\' | \'failed\' | \'paused\';',
+  },
+  {
+    name: 'ZeQuestionStatusView',
+    declaration: 'export interface ZeQuestionStatusView {\n    readonly questionId: string;\n    readonly title: string;\n    readonly workspace: string;\n    readonly status: ZeQuestionStatus;\n    readonly submittedFlags: number;\n    readonly summary?: string;\n    readonly error?: string;\n    readonly budget?: ZeQuestionBudget;\n}',
+  },
+  {
+    name: 'ZeQuestionSubmission',
+    declaration: 'export interface ZeQuestionSubmission {\n    readonly kind: ZeQuestionSubmissionKind;\n    readonly value: string;\n}',
+  },
+  {
+    name: 'ZeQuestionSubmissionKind',
+    declaration: 'export type ZeQuestionSubmissionKind = \'flag\' | \'text\' | \'file_ref\';',
+  },
+  {
+    name: 'ZeSchedulerPolicy',
+    declaration: 'export type ZeSchedulerPolicy = import(\'./policy.ts\').SchedulerPolicy;',
+  },
+  {
+    name: 'ZeSchedulerSettings',
+    declaration: 'export interface ZeSchedulerSettings {\n    readonly workspace: string;\n    readonly policy: ZeSchedulerPolicy;\n}',
+  },
+  {
+    name: 'ZeSchedulerSettingsRequest',
+    declaration: 'export interface ZeSchedulerSettingsRequest extends ZeSchedulerSettings {\n}',
   },
 ]
 

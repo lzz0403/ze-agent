@@ -17,17 +17,29 @@ export const ZE_CONTEST_STATE_FILE = '.ze-contest.json'
 /** UI-owned contest manifest retained in the coordinator workspace. */
 export const ZE_CONTEST_MANIFEST_FILE = '.ze-contest-manifest.json'
 
-/** Resolve the question state file for a workspace root. */
+/**
+ * Resolve the question state file for a workspace root.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Absolute workspace state path.
+ */
 export function questionStatePath(workspace: string): string {
   return join(workspace, ZE_QUESTION_STATE_FILE)
 }
 
-/** Resolve the contest state file for a coordinator workspace root. */
+/**
+ * Resolve the contest state file for a coordinator workspace root.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Absolute workspace state path.
+ */
 export function contestStatePath(workspace: string): string {
   return join(workspace, ZE_CONTEST_STATE_FILE)
 }
 
-/** Resolve the UI-owned contest manifest file for a coordinator workspace. */
+/**
+ * Resolve the UI-owned contest manifest file for a coordinator workspace.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Absolute workspace state path.
+ */
 export function contestManifestPath(workspace: string): string {
   return join(workspace, ZE_CONTEST_MANIFEST_FILE)
 }
@@ -58,17 +70,29 @@ async function readState<T>(filename: string, schema: ZodType<T>, label: string)
   return parsed.data
 }
 
-/** Read a question workspace's required state. */
+/**
+ * Read a question workspace's required state.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Validated result of the workspace or platform operation.
+ */
 export function readQuestionState(workspace: string): Promise<ZeQuestionState> {
   return readState(questionStatePath(workspace), questionStateSchema, 'Ze question state')
 }
 
-/** Read a contest coordinator's required state. */
+/**
+ * Read a contest coordinator's required state.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Validated result of the workspace or platform operation.
+ */
 export function readContestState(workspace: string): Promise<ZeContestState> {
   return readState(contestStatePath(workspace), contestStateSchema, 'Ze contest state')
 }
 
-/** Read a question state when it exists, preserving non-missing failures. */
+/**
+ * Read a question state when it exists, preserving non-missing failures.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Validated result of the workspace or platform operation.
+ */
 export async function maybeReadQuestionState(workspace: string): Promise<ZeQuestionState | undefined> {
   try {
     return await readQuestionState(workspace)
@@ -78,7 +102,11 @@ export async function maybeReadQuestionState(workspace: string): Promise<ZeQuest
   }
 }
 
-/** Read a contest state when it exists, preserving non-missing failures. */
+/**
+ * Read a contest state when it exists, preserving non-missing failures.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @returns Validated result of the workspace or platform operation.
+ */
 export async function maybeReadContestState(workspace: string): Promise<ZeContestState | undefined> {
   try {
     return await readContestState(workspace)
@@ -97,24 +125,43 @@ async function writeState(filename: string, value: unknown): Promise<void> {
   }
 }
 
-/** Atomically initialize or replace a question state. */
+/**
+ * Atomically initialize or replace a question state.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @param state - Retained question or contest state.
+ */
 export function writeQuestionState(workspace: string, state: ZeQuestionState): Promise<void> {
   return writeState(questionStatePath(workspace), questionStateSchema.parse(state))
 }
 
-/** Atomically initialize or replace a contest state. */
+/**
+ * Atomically initialize or replace a contest state.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @param state - Retained question or contest state.
+ */
 export function writeContestState(workspace: string, state: ZeContestState): Promise<void> {
   return writeState(contestStatePath(workspace), contestStateSchema.parse(state))
 }
 
-/** Persist one page-authored manifest and return its canonical workspace path. */
+/**
+ * Persist one page-authored manifest and return its canonical workspace path.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @param manifest - Input manifest for this operation.
+ * @returns Path of the atomically persisted file.
+ */
 export async function writeContestManifest(workspace: string, manifest: ZeContestManifest): Promise<string> {
   const filename = contestManifestPath(workspace)
   await writeState(filename, contestManifestSchema.parse(manifest))
   return filename
 }
 
-/** Serialize and commit one question read-modify-write cycle. */
+/**
+ * Serialize and commit one question read-modify-write cycle.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @param update - Mutation applied under the workspace state lock.
+ * @param signal - Optional cancellation of this operation.
+ * @returns Validated result of the workspace or platform operation.
+ */
 export async function updateQuestionState(
   workspace: string,
   update: (current: ZeQuestionState) => ZeQuestionState,
@@ -128,7 +175,13 @@ export async function updateQuestionState(
   }, signal === undefined ? undefined : { signal })
 }
 
-/** Serialize and commit one contest read-modify-write cycle. */
+/**
+ * Serialize and commit one contest read-modify-write cycle.
+ * @param workspace - Absolute root owning the retained contest or question files.
+ * @param update - Mutation applied under the workspace state lock.
+ * @param signal - Optional cancellation of this operation.
+ * @returns Validated result of the workspace or platform operation.
+ */
 export async function updateContestState(
   workspace: string,
   update: (current: ZeContestState) => ZeContestState,

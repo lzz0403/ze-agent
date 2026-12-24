@@ -173,7 +173,7 @@ Example:
 <a id="dsh-web"></a>
 ## `dsh web`
 
-Invocations: `dsh web --help`, `dsh --profile web --help`
+Invocations: `dsh web --help`, `dsh --profile web --help`, `dsh ze --help`, `dsh --profile ze --help`
 
 ```text
 Usage: dsh --profile web [options]

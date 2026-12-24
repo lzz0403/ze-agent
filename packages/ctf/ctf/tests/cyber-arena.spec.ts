@@ -75,7 +75,7 @@ describe('Cyber Arena platform', () => {
       ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
     }, fetcher)
 
-    const discovered = await platform.discover('D:\\arena', new AbortController().signal)
+    const discovered = await platform.discover('D:\\arena', undefined, new AbortController().signal)
 
     expect(discovered.preview).toMatchObject({
       platformId: 'cyber-arena',
@@ -113,7 +113,7 @@ describe('Cyber Arena platform', () => {
       ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
     }, fetcher)
 
-    const discovered = await platform.discover('D:\\arena', new AbortController().signal)
+    const discovered = await platform.discover('D:\\arena', undefined, new AbortController().signal)
 
     expect(discovered.preview.questions[0]).toMatchObject({ difficulty: 'medium', level: '2' })
     expect(discovered.manifest.questions[0]?.metadata).toMatchObject({
@@ -180,11 +180,12 @@ describe('Cyber Arena platform', () => {
 
   it('reports a safe network failure code without exposing the attempt token', async () => {
     const networkError = Object.assign(new Error('getaddrinfo failed'), { code: 'ENOTFOUND' })
+    const fetcher = vi.fn(async () => { throw new TypeError('fetch failed', { cause: networkError }) })
     const platform = new CyberArenaPlatform({
       ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
-    }, async () => { throw new TypeError('fetch failed', { cause: networkError }) })
+    }, fetcher, async () => {})
 
-    const failure = await platform.discover('D:\\arena', new AbortController().signal)
+    const failure = await platform.discover('D:\\arena', undefined, new AbortController().signal)
       .then(() => undefined, (error: unknown) => error)
 
     expect(failure).toMatchObject({
@@ -192,6 +193,46 @@ describe('Cyber Arena platform', () => {
       code: 'ZE_CTF_PLATFORM_REQUEST_FAILED',
       message: 'Cannot reach the Cyber Arena challenges API (ENOTFOUND)',
     })
-    expect(String((failure as Error).message)).not.toContain('secret-attempt-token')
+    expect(fetcher).toHaveBeenCalledTimes(6)
+    expect((failure as Error).message).not.toContain('secret-attempt-token')
+  })
+
+  it('retries transient read failures without repeating platform mutations', async () => {
+    const delay = vi.fn(async () => {})
+    const fetcher = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }))
+      .mockResolvedValueOnce(json([{ path: 'handouts/app.bin', size: 3 }]))
+    const platform = new CyberArenaPlatform({
+      ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
+    }, fetcher, delay)
+
+    await expect(platform.listFiles(question, new AbortController().signal)).resolves.toEqual([{
+      path: 'handouts/app.bin', name: 'app.bin', size: 3,
+    }])
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(delay).toHaveBeenCalledOnce()
+    expect(delay).toHaveBeenCalledWith(250, expect.any(AbortSignal))
+  })
+
+  it('retries temporary gateway responses but returns permanent read failures immediately', async () => {
+    const delay = vi.fn(async () => {})
+    const retryingFetcher = vi.fn()
+      .mockResolvedValueOnce(json({ message: 'temporarily unavailable' }, 503))
+      .mockResolvedValueOnce(json([{ path: 'statement.txt' }]))
+    const retryingPlatform = new CyberArenaPlatform({
+      ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
+    }, retryingFetcher, delay)
+
+    await expect(retryingPlatform.listFiles(question, new AbortController().signal)).resolves.toHaveLength(1)
+    expect(retryingFetcher).toHaveBeenCalledTimes(2)
+
+    const permanentFetcher = vi.fn(async () => json({ code: 'task_not_found' }, 404))
+    const permanentPlatform = new CyberArenaPlatform({
+      ARENA_SOLVER_BASE_URL: 'http://arena-sidecar:8090', BENCHMARK_TOKEN: 'secret-attempt-token',
+    }, permanentFetcher, delay)
+    await expect(permanentPlatform.listFiles(question, new AbortController().signal)).rejects.toMatchObject({
+      code: 'ZE_CTF_ATTEMPT_CLOSED',
+    })
+    expect(permanentFetcher).toHaveBeenCalledOnce()
   })
 })

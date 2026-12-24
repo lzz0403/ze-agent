@@ -1,6 +1,6 @@
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
-import { diagnosticValue, resolveAutoStart, resolveDisabledTools } from '../src/index.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { diagnosticValue, resolveAutoStart, resolveDisabledTools, scheduleAutoStart } from '../src/index.ts'
 
 describe('Ze CTF automatic contest startup', () => {
   it('stays disabled when no platform or workspace is configured', () => {
@@ -31,6 +31,34 @@ describe('Ze CTF automatic contest startup', () => {
       autoStartPlatform: 'cyber-arena',
       autoStartWorkspace: 'relative/contest',
     })).toThrow('must be an absolute path')
+  })
+
+  it('uses a fifteen-minute default window for hosted contest allocation', () => {
+    expect(resolveAutoStart({
+      autoStartPlatform: 'cyber-arena',
+      autoStartWorkspace: resolve('fixture-contest'),
+    })?.timeoutMs).toBe(900_000)
+  })
+
+  it('schedules startup after activation and consumes background failures', async () => {
+    const failure = new Error('startup failed')
+    const operation = vi.fn(async () => { throw failure })
+    const onFailure = vi.fn()
+
+    scheduleAutoStart(operation, onFailure)
+
+    expect(operation).not.toHaveBeenCalled()
+    await vi.waitFor(() => {
+      expect(operation).toHaveBeenCalledOnce()
+      expect(onFailure).toHaveBeenCalledWith(failure)
+    })
+  })
+
+  it('renders non-enumerable Error details in runtime diagnostics', () => {
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+
+    expect(diagnosticValue(timeout)).toContain('"name":"TimeoutError"')
+    expect(diagnosticValue(timeout)).toContain('"message":"The operation was aborted due to timeout"')
   })
 })
 

@@ -1,0 +1,58 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/ctf/ctf/README.md
+/:
+  en: 8744b51996dbbcd1
+  zh: ad5ea458825f773e
+/deepseek-ai-dsh-ctf:
+  en: 3aed420631699beb
+  zh: 4cbf64c31639831e
+/deepseek-ai-dsh-ctf/summary:
+  en: 7b24dc89e42a390c
+  zh: 5c68c3252137fa33
+/deepseek-ai-dsh-ctf/table-of-contents:
+  en: 8aa70a1a516379e3
+  zh: ac9a61d6c6d5d8a2
+/deepseek-ai-dsh-ctf/architecture:
+  en: 926958733399bd4b
+  zh: 39b068091de18eef
+/deepseek-ai-dsh-ctf/budgeted-scheduling:
+  en: 7ffd0db5de7dd6aa
+  zh: 085cc2ef5f086455
+/deepseek-ai-dsh-ctf/cyber-arena-adapter:
+  en: c42745854f1f4fa5
+  zh: 61401a921fd0f19a
+/deepseek-ai-dsh-ctf/tsecbench-adapter:
+  en: dbbcbfe69c664a92
+  zh: a1ab3d4a4842b60e
+/deepseek-ai-dsh-ctf/ctf-adapter:
+  en: 659e9d90ad445c65
+  zh: 8efb110593cb685a
+/deepseek-ai-dsh-ctf/state-and-recovery:
+  en: 8e3ea3a5b1682cad
+  zh: 681f0fb4db3bc78c
+/deepseek-ai-dsh-ctf/platform-extension-point:
+  en: 04d45e9f704dca92
+  zh: cf88eb9c81457c90
+/deepseek-ai-dsh-ctf/model-experience:
+  en: 215e7ba838619b7b
+  zh: 215e7ba838619b7b
+/deepseek-ai-dsh-ctf/model-experience/contest-orchestration:
+  en: 4331818a6988a215
+  zh: 1444178eb07a4cc4
+/deepseek-ai-dsh-ctf/model-experience/contest-orchestration/what-the-model-sees:
+  en: 318702ff5cdfc57f
+  zh: 89935459cb145bab
+/deepseek-ai-dsh-ctf/model-experience/contest-orchestration/token-effect:
+  en: df29be322933a137
+  zh: aef3600601403624
+/deepseek-ai-dsh-ctf/model-experience/contest-orchestration/kv-cache-effect:
+  en: adbbee13c2218002
+  zh: c3e73b0b6da1eb23
+/deepseek-ai-dsh-ctf/known-limitations-and-deferred-work:
+  en: c5b224e04868a67e
+  zh: c66b68a20115c4e8
+/deepseek-ai-dsh-ctf/known-limitations-and-deferred-work/dev-note:
+  en: 16e3cf4b3a9742b8
+  zh: f7038f17a79a2d9e

@@ -3,17 +3,17 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write README.md
 /ze-agent:
-  en: e61849b972bbe81c
-  zh: 0784c70bd044028e
+  en: be293d1fa20816bb
+  zh: 359b3d237dcb76d9
 /ze-agent/architecture:
   en: 306cc537d3f03be9
   zh: 9c0c92eeee15edd0
 /ze-agent/run:
-  en: 75b34885f1089374
-  zh: 6bd8e19421b84620
+  en: 98b266b722ce8c19
+  zh: 8718453b7842b439
 /ze-agent/deployment-controls:
-  en: 020155dbecf40b69
-  zh: 67c1c44d3fcde1ff
+  en: 92ba0696c48c372c
+  zh: ec80efa13b812544
 /ze-agent/development-and-attribution:
   en: 37ad5897c213ca18
   zh: a98b49a7fc8f71f9
