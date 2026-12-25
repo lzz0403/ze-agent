@@ -36,6 +36,8 @@ The pages use DSH's native layout, menus, buttons, status primitives, Session na
 
 Open a contest page and load its **Budget and scheduling** settings. Controls include concurrency, phase minutes, initial/minimum/maximum steps, no-progress and deep-review intervals, review timeout/retries/request limits, child quotas, and optional emergency hard caps. **Save and apply** retains spent budgets; parents and children share usage. Defaults are five minutes, three slots, and review after 60 steps, adapting within 40–120.
 
+The concurrency field retains the requested value after saving and reloading. The form separately shows effective concurrency and any platform limit; a lower platform limit does not overwrite the requested value.
+
 Time or step thresholds enter **Reviewing**, retaining the expert and environment until the coordinator continues, pauses, or reassigns. Failures show diagnostics with **Retry review** and **Pause and release** actions; paused questions can request review again. Failed saves retain drafts. See [budgeted scheduling](../../ctf/ctf/README.md#budgeted-scheduling).
 
 ## Model Experience

@@ -5,6 +5,8 @@ export const NS = 'ze-contest'
  * Chinese contest page copy.
  */
 export const zh = {
+  concurrencyEffective: '设置并发 {requested} · 实际可调度 {effective}',
+  concurrencyLimited: '设置并发 {requested} · 平台上限 {limit} · 实际可调度 {effective}；平台限额不会覆盖你的设置',
   statusAwaitingResume: '待恢复',
   resumeRequired: '当前显示已保存的比赛进度。请返回比赛平台，重新同步接入并启动比赛以恢复调度；已有对话和工作区仍可查看',
   statusStopping: '正在释放资源',
@@ -117,6 +119,8 @@ export type ContestLocaleKey = keyof typeof zh
  * English contest page copy.
  */
 export const en = {
+  concurrencyEffective: 'Requested concurrency {requested} · Effective concurrency {effective}',
+  concurrencyLimited: 'Requested concurrency {requested} · Platform limit {limit} · Effective concurrency {effective}. Platform capacity does not overwrite your settings.',
   statusAwaitingResume: 'Awaiting resume',
   resumeRequired: 'Showing saved contest progress. Return to contest platforms, sync the connection, and start the contest to resume scheduling. Existing conversations and workspaces remain available.',
   statusStopping: 'Releasing resources',

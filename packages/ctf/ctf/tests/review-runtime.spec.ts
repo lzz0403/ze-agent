@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { expect, it } from 'vitest'
 import { schedulerStateSchema } from '../src/review-state.ts'
+import { schedulerPolicySchema } from '../src/policy.ts'
 
 const requestSchema = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown().optional(),
   name: z.string().optional(), tool_calls: z.array(z.object({ function: z.object({ name: z.string() }) })).optional() })),
@@ -156,6 +157,25 @@ it('runs real native experts through time review, continuation, evidence inspect
           })) }) }).parse(await listing.json())
           expect(contests.result.value).toEqual([expect.objectContaining({ workspace, title: 'Review runtime fixture',
             platformId: 'review-fixture', questionCount: 2, completedCount: 1 })])
+          const settingsSchema = z.object({ result: z.object({ ok: z.literal(true), value: z.object({
+            workspace: z.string(), policy: schedulerPolicySchema, effectiveConcurrency: z.number(), platformConcurrencyLimit: z.number(),
+          }) }) })
+          const settingsCall = async (method: string, request: object) => {
+            const result = await fetch(new URL(`/api/zeCtf/${method}`, url), {
+              method: 'POST', signal: AbortSignal.timeout(10_000), headers: { 'Content-Type': 'application/json', Cookie: cookie },
+              body: JSON.stringify({ type: 'client-request', rpcId: method, method: `zeCtf/${method}`, payload: { args: { request } } }),
+            })
+            return settingsSchema.parse(await result.json()).result.value
+          }
+          const settings = await settingsCall('readScheduler', { workspace })
+          expect(settings.policy.concurrency).toBe(3)
+          expect(settings.effectiveConcurrency).toBe(1)
+          const saved = await settingsCall('saveScheduler', { workspace, policy: { ...settings.policy, concurrency: 5 } })
+          expect(saved.policy.concurrency).toBe(5)
+          expect(saved.effectiveConcurrency).toBe(1)
+          expect((await settingsCall('readScheduler', { workspace })).policy.concurrency).toBe(5)
+          const retainedPolicy = schedulerPolicySchema.parse(JSON.parse(await readFile(join(workspace, '.ze-scheduler-policy.json'), 'utf8')))
+          expect(retainedPolicy.concurrency).toBe(5)
           finished = true; break
         }
       } catch (error) {

@@ -6,6 +6,8 @@ The [CTF service](../../packages/ctf/ctf/README.md) owns platform discovery, cha
 
 Owner-only contest listing returns `ZeContestSummary` records from registered coordinator workspaces without activating Sessions. Each workspace has an independent native detail page. `ZeContestDashboard.schedulerActive` distinguishes a resumed scheduler from retained state. `ZeContestQuestionStatus` includes `stopping` while resources retain a scheduling slot, plus optional environment status, target addresses, and operation errors. See the [navigation decision](../../.agents/notes/implemented/architecture/2026-12-25-ctf-contest-pages.md).
 
+`ZeSchedulerSettings.policy` contains saved or default user-requested limits. `effectiveConcurrency` reports the enforced concurrency, and optional `platformConcurrencyLimit` identifies the platform cap. Reading or saving settings never replaces requested concurrency with that cap.
+
 ## Threshold and decision ownership
 
 Time, shared native steps, idle experts, missing progress, and deep-review intervals request coordinator inspection. Waiting freezes new question steps and active-time accounting while retaining the environment. A named lease accepts an explicit decision only from its owning coordinator. Reported evidence is bounded; expert transcripts are not copied into reviews.
@@ -203,16 +205,16 @@ async contestStatus(agent: Agent): Promise<ZeContestStatusView>
 @Remote('startContest') async remoteStartContest(request: ZeContestStartRequest, signal?: AbortSignal): Promise<ZeContestDashboard>
 
 /**
- * Read saved or deployment scheduling settings.
+ * Read requested scheduling settings and separately report platform concurrency enforcement.
  * @param request - coordinator root.
- * @returns effective limits.
+ * @returns requested settings and separately enforced concurrency.
  */
 @Remote('readScheduler') async remoteReadScheduler(request: ZeContestReadRequest): Promise<ZeSchedulerSettings>
 
 /**
  * Save and apply settings without resetting budgets.
  * @param request - workspace and replacement limits.
- * @returns saved limits.
+ * @returns saved requested limits and separately enforced concurrency.
  */
 @Remote('saveScheduler') async remoteSaveScheduler(request: ZeSchedulerSettingsRequest): Promise<ZeSchedulerSettings>
 

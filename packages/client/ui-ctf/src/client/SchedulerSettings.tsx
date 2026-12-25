@@ -58,6 +58,11 @@ export function SchedulerSettings({ settings, saved, busy, save, t }: {
   }
   return (
     <form onSubmit={submit} noValidate>
+      <p className={css.connectionHint}>{settings.platformConcurrencyLimit === undefined
+        ? t('concurrencyEffective', { requested: settings.policy.concurrency,
+          effective: settings.effectiveConcurrency ?? settings.policy.concurrency })
+        : t('concurrencyLimited', { requested: settings.policy.concurrency,
+          limit: settings.platformConcurrencyLimit, effective: settings.effectiveConcurrency ?? settings.policy.concurrency })}</p>
       {fields.map(f => (
         <label className={css.field} key={f.key}>
           <span>{t(`policy_${f.key}`)}</span>

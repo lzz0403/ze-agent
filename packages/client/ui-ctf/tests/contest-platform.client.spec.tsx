@@ -91,6 +91,7 @@ async function bench(options: {
   readonly discoveryError?: string
   readonly questions?: ZeContestDashboard['questions']
   readonly schedulerActive?: boolean
+  readonly concurrencyLimit?: number
 } = {}) {
   const selectedPlatform = options.selectedPlatform ?? (options.configured === false
     ? { ...platform, configured: false, missingEnvironment: ['ARENA_SOLVER_BASE_URL', 'BENCHMARK_TOKEN'] }
@@ -106,8 +107,15 @@ async function bench(options: {
     }) })
   const start = vi.fn(async () => ({ ok: true as const, value: selectedDashboard }))
   const read = vi.fn(async () => ({ ok: true as const, value: options.empty ? null : selectedDashboard }))
-  const readScheduler = vi.fn(async () => ({ ok: true as const, value: { workspace, policy: schedulerPolicySchema.parse({}) } }))
-  const saveScheduler = vi.fn(async (request: import('@deepseek-ai/dsh-ctf/client').ZeSchedulerSettingsRequest) => ({ ok: true as const, value: request }))
+  let savedPolicy = schedulerPolicySchema.parse({})
+  const settings = () => ({ workspace, policy: savedPolicy,
+    ...options.concurrencyLimit === undefined ? {} : { platformConcurrencyLimit: options.concurrencyLimit,
+      effectiveConcurrency: Math.min(savedPolicy.concurrency, options.concurrencyLimit) } })
+  const readScheduler = vi.fn(async () => ({ ok: true as const, value: settings() }))
+  const saveScheduler = vi.fn(async (request: import('@deepseek-ai/dsh-ctf/client').ZeSchedulerSettingsRequest) => {
+    savedPolicy = request.policy
+    return { ok: true as const, value: settings() }
+  })
   const review = vi.fn(async () => ({ ok: true as const, value: selectedDashboard }))
   const openContest = vi.fn()
   const catalog = createContestCatalog(async () => ({ ok: true, value: [] }), openContest)
@@ -141,6 +149,20 @@ async function bench(options: {
 }
 
 describe('contest platform page', () => {
+  it('keeps requested concurrency five after saving and reloading while explaining the platform cap', async () => {
+    const { detailProps, source, saveScheduler } = await bench({ concurrencyLimit: 1 })
+    await source.loadContest({ workspace })
+    await source.loadScheduler({ workspace })
+    render(<ContestDetailPage {...detailProps} />)
+    fireEvent.change(screen.getByLabelText('同时运行题目'), { target: { value: '5' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+    await screen.findByText('已保存并应用')
+    expect(saveScheduler.mock.calls[0]?.[0].policy.concurrency).toBe(5)
+    expect(screen.getByText(/设置并发 5 · 平台上限 1 · 实际可调度 1/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '载入调度配置' }))
+    expect(await screen.findByRole('button', { name: '保存并应用' })).toHaveProperty('disabled', true)
+    expect(screen.getByLabelText('同时运行题目')).toHaveProperty('value', '5')
+  })
   it('distinguishes saved progress from a resumed scheduler after a Host restart', async () => {
     const { detailProps, source } = await bench({ schedulerActive: false })
     await source.loadContest({ workspace })

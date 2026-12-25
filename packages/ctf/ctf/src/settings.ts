@@ -10,7 +10,7 @@ import { migrateSchedulerPolicy } from './scheduler-migration.ts'
  * Read stored overrides or deployment defaults.
  * @param workspace - canonical root.
  * @param defaults - deployment policy.
- * @returns effective validated limits.
+ * @returns validated requested limits, before platform enforcement.
  */
 export async function readSchedulerSettings(workspace: string, defaults: SchedulerPolicy): Promise<SchedulerPolicy> {
   let text: string

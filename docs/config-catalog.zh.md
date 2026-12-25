@@ -717,6 +717,23 @@ export interface ContextMenuConfig {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-client-ui-context-menu -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-client-ui-ctf -->
+<a id="deepseek-aidsh-client-ui-ctf"></a>
+
+## `@deepseek-ai/dsh-client-ui-ctf`
+
+- `refs`: `Volatile` (`@deepseek-ai/cordis`)
+- `source`: [`packages/client/ui-ctf/src/index.ts:6`](../packages/client/ui-ctf/src/index.ts)
+
+```ts config-catalog
+/** Page refresh pacing synchronized from the Host to the browser. */
+export interface Config {
+  /** Milliseconds between visible contest-page refreshes; at least 1000. */
+  readonly refreshIntervalMs: Volatile<number>
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-client-ui-ctf -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-client-ui-office-frame-forwarding -->
 <a id="deepseek-aidsh-client-ui-office-frame-forwarding"></a>
 
@@ -1071,7 +1088,7 @@ export interface Config {
 
 - `inject`: `agents` · `agentTeams` · `commands` · `sessionController` · `subagents` · `llm` · `tools` · `workingDirectory` · `workspaceRegistry`
 - `refs`: `z` (`zod`)
-- `source`: [`packages/ctf/ctf/src/index.ts:89`](../packages/ctf/ctf/src/index.ts)
+- `source`: [`packages/ctf/ctf/src/index.ts:91`](../packages/ctf/ctf/src/index.ts)
 
 ```ts config-catalog
 /** Deployment-owned automatic contest startup options. */
@@ -6336,7 +6353,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-workspace`
 
 - `inject`: `storageDomain` · `sessionPersistence`
-- `source`: [`packages/workspace/workspace/src/index.ts:198`](../packages/workspace/workspace/src/index.ts)
+- `source`: [`packages/workspace/workspace/src/index.ts:199`](../packages/workspace/workspace/src/index.ts)
 
 ```ts config-catalog
 /** Workspace registry deployment policy. */
@@ -6411,7 +6428,6 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-conversation` | — | [`packages/client/ui-conversation/src/index.ts`](../packages/client/ui-conversation/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-cordis` | — | [`packages/extensions/ui-cordis/src/index.ts`](../packages/extensions/ui-cordis/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-creation-recommendations` | — | [`packages/client/ui-creation-recommendations/src/index.ts`](../packages/client/ui-creation-recommendations/src/index.ts) |
-| `@deepseek-ai/dsh-client-ui-ctf` | — | [`packages/client/ui-ctf/src/index.ts`](../packages/client/ui-ctf/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-deliverables` | `connection` · `sessionQuery` · `desktopFiles` · `workspaceFiles` · `fs` · `sandboxPolicy` · `workspaceChanges` | [`packages/client/ui-deliverables/src/index.ts`](../packages/client/ui-deliverables/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-browse` | — | [`packages/client/ui-directory-picker-browse/src/index.ts`](../packages/client/ui-directory-picker-browse/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-native` | — | [`packages/client/ui-directory-picker-native/src/index.ts`](../packages/client/ui-directory-picker-native/src/index.ts) |

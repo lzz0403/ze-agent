@@ -4,6 +4,7 @@ import Schema from '@deepseek-ai/schemastery'
 
 /** Page refresh pacing synchronized from the Host to the browser. */
 export interface Config {
+  /** Milliseconds between visible contest-page refreshes; at least 1000. */
   readonly refreshIntervalMs: Volatile<number>
 }
 

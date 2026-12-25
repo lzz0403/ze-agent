@@ -298,10 +298,13 @@ export interface ZeContestSummary {
 /** Complete scheduling limits, using milliseconds for durations. */
 export type ZeSchedulerPolicy = import('./policy.ts').SchedulerPolicy
 
-/** Effective policy for one coordinator workspace. */
+/** Saved policy and separately enforced concurrency for one coordinator workspace. */
 export interface ZeSchedulerSettings {
   readonly workspace: string
+  /** User-requested limits, preserved even when platform capacity is lower. */
   readonly policy: ZeSchedulerPolicy
+  readonly effectiveConcurrency?: number
+  readonly platformConcurrencyLimit?: number
 }
 
 /** User-requested replacement of workspace scheduling limits. */

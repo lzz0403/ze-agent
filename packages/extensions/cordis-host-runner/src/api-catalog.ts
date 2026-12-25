@@ -6450,15 +6450,15 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'readScheduler\') async remoteReadScheduler(request: ZeContestReadRequest): Promise<ZeSchedulerSettings>',
-        description: 'Read saved or deployment scheduling settings.',
+        description: 'Read requested scheduling settings and separately report platform concurrency enforcement.',
         parameters: [{ name: 'request', description: 'coordinator root.' }],
-        returns: 'effective limits.',
+        returns: 'requested settings and separately enforced concurrency.',
       },
       {
         signature: '@Remote(\'saveScheduler\') async remoteSaveScheduler(request: ZeSchedulerSettingsRequest): Promise<ZeSchedulerSettings>',
         description: 'Save and apply settings without resetting budgets.',
         parameters: [{ name: 'request', description: 'workspace and replacement limits.' }],
-        returns: 'saved limits.',
+        returns: 'saved requested limits and separately enforced concurrency.',
       },
       {
         signature: '@Remote(\'reviewQuestion\') async remoteReviewQuestion(request: ZeContestReviewRequest): Promise<ZeContestDashboard>',
@@ -14056,7 +14056,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ZeSchedulerSettings',
-    declaration: 'export interface ZeSchedulerSettings {\n    readonly workspace: string;\n    readonly policy: ZeSchedulerPolicy;\n}',
+    declaration: 'export interface ZeSchedulerSettings {\n    readonly workspace: string;\n    readonly policy: ZeSchedulerPolicy;\n    readonly effectiveConcurrency?: number;\n    readonly platformConcurrencyLimit?: number;\n}',
   },
   {
     name: 'ZeSchedulerSettingsRequest',

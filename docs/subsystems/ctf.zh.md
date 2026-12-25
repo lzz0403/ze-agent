@@ -6,6 +6,8 @@
 
 仅限所有者调用的比赛列表从已注册总调度工作区返回 `ZeContestSummary`，不激活 Session。每个工作区对应独立的原生详情页。`ZeContestDashboard.schedulerActive` 区分已恢复的调度器与仅载入的保存状态。`ZeContestQuestionStatus` 包含资源仍占用调度名额时的 `stopping` 状态，以及可选的靶机状态、目标地址和操作错误。详见[导航决策](../../.agents/notes/implemented/architecture/2026-12-25-ctf-contest-pages.zh.md)。
 
+`ZeSchedulerSettings.policy` 包含用户保存或默认请求的限制，`effectiveConcurrency` 返回实际调度并发，可选的 `platformConcurrencyLimit` 标明平台上限。读取或保存配置不会用平台上限覆盖用户设置的并发。
+
 ## 阈值和决策职责
 
 时间、共享原生步数、专家空闲、缺少进展和深度复审间隔触发主 Agent 检查。等待期间阻止题目新执行步并冻结运行时间，保留环境。带标识的租约只接受所属主 Agent 明确决策。上报证据有界，不向复审复制专家完整历史。
@@ -203,16 +205,16 @@ async contestStatus(agent: Agent): Promise<ZeContestStatusView>
 @Remote('startContest') async remoteStartContest(request: ZeContestStartRequest, signal?: AbortSignal): Promise<ZeContestDashboard>
 
 /**
- * Read saved or deployment scheduling settings.
+ * Read requested scheduling settings and separately report platform concurrency enforcement.
  * @param request - coordinator root.
- * @returns effective limits.
+ * @returns requested settings and separately enforced concurrency.
  */
 @Remote('readScheduler') async remoteReadScheduler(request: ZeContestReadRequest): Promise<ZeSchedulerSettings>
 
 /**
  * Save and apply settings without resetting budgets.
  * @param request - workspace and replacement limits.
- * @returns saved limits.
+ * @returns saved requested limits and separately enforced concurrency.
  */
 @Remote('saveScheduler') async remoteSaveScheduler(request: ZeSchedulerSettingsRequest): Promise<ZeSchedulerSettings>
 

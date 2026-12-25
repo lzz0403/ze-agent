@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/ctf.md
 /ctf-competition-scheduling:
-  en: 088a631319c60420
-  zh: 0a4013600ae976a4
+  en: c538ae9d6fb9231e
+  zh: 38f1026b64505f9e
 /ctf-competition-scheduling/threshold-and-decision-ownership:
   en: 001eaf3f4e86b428
   zh: 290d65d3f09bb510

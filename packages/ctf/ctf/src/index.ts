@@ -1085,12 +1085,24 @@ export class ZeCtfService extends TypertRemoteService {
     return undefined
   }
 
-  private platformPolicy(workspace: string, contest: ZeContestState, policy: SchedulerPolicy): SchedulerPolicy {
+  private platformConcurrencyLimit(workspace: string, contest: ZeContestState): number | undefined {
     const retained = contest.manifest.questions.map(question => question.metadata?.environmentLimit)
       .filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
-    const limit = this.platform(contest.manifest.platform ?? 'manifest').concurrencyLimit?.(workspace)
+    return this.platform(contest.manifest.platform ?? 'manifest').concurrencyLimit?.(workspace)
       ?? (retained.length === 0 ? undefined : Math.min(...retained))
+  }
+
+  private platformPolicy(workspace: string, contest: ZeContestState, policy: SchedulerPolicy): SchedulerPolicy {
+    const limit = this.platformConcurrencyLimit(workspace, contest)
     return limit === undefined ? policy : { ...policy, concurrency: Math.min(policy.concurrency, limit) }
+  }
+
+  private schedulerSettingsView(
+    workspace: string, contest: ZeContestState | undefined, policy: SchedulerPolicy,
+  ): ZeSchedulerSettings {
+    const limit = contest === undefined ? undefined : this.platformConcurrencyLimit(workspace, contest)
+    return { workspace, policy, effectiveConcurrency: limit === undefined ? policy.concurrency : Math.min(policy.concurrency, limit),
+      ...limit === undefined ? {} : { platformConcurrencyLimit: limit } }
   }
 
   private async openScheduler(workspace: string, contest: ZeContestState): Promise<ContestScheduler> {
@@ -1695,9 +1707,9 @@ export class ZeCtfService extends TypertRemoteService {
   }
 
   /**
-   * Read saved or deployment scheduling settings.
+   * Read requested scheduling settings and separately report platform concurrency enforcement.
    * @param request - coordinator root.
-   * @returns effective limits.
+   * @returns requested settings and separately enforced concurrency.
    */
   @Remote('readScheduler')
   async remoteReadScheduler(request: ZeContestReadRequest): Promise<ZeSchedulerSettings> {
@@ -1705,16 +1717,15 @@ export class ZeCtfService extends TypertRemoteService {
       const workspace = request.workspace.trim()
       if (!isAbsolute(workspace)) throw new ZeCtfError('Contest workspace must be absolute', 'ZE_CTF_INVALID_INPUT')
       const contest = await maybeReadContestState(workspace)
-      const scheduler = contest === undefined ? undefined : await this.schedulers.get(contest.coordinatorSessionId)
-      const policy = scheduler?.policy ?? await readSchedulerSettings(workspace, this.schedulerPolicy)
-      return { workspace, policy: contest === undefined ? policy : this.platformPolicy(workspace, contest, policy) }
+      const policy = await readSchedulerSettings(workspace, this.schedulerPolicy)
+      return this.schedulerSettingsView(workspace, contest, policy)
     } catch (error) { this.throwRemoteError(error) }
   }
 
   /**
    * Save and apply settings without resetting budgets.
    * @param request - workspace and replacement limits.
-   * @returns saved limits.
+   * @returns saved requested limits and separately enforced concurrency.
    */
   @Remote('saveScheduler')
   async remoteSaveScheduler(request: ZeSchedulerSettingsRequest): Promise<ZeSchedulerSettings> {
@@ -1727,11 +1738,12 @@ export class ZeCtfService extends TypertRemoteService {
       if (await maybeReadQuestionState(workspace) !== undefined) throw new ZeCtfError('Choose a coordinator workspace', 'ZE_CTF_INVALID_INPUT')
       const contest = await maybeReadContestState(workspace)
       const scheduler = contest === undefined ? undefined : await this.schedulers.get(contest.coordinatorSessionId)
-      const policy = contest === undefined ? parsed.data : this.platformPolicy(workspace, contest, parsed.data)
+      const policy = parsed.data
+      const effective = contest === undefined ? policy : this.platformPolicy(workspace, contest, policy)
       const save = (): Promise<void> => writeSchedulerSettings(workspace, policy)
       if (scheduler === undefined) await save()
-      else await scheduler.configure(policy, save)
-      return { workspace: request.workspace.trim(), policy }
+      else await scheduler.configure(effective, save)
+      return this.schedulerSettingsView(workspace, contest, policy)
     } catch (error) { this.throwRemoteError(error) }
   }
 
