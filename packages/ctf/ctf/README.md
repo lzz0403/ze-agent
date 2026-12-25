@@ -81,7 +81,9 @@ The adapter supports discovery, the three-environment limit, multi-flag scoring,
 
 The remote-only `ctf2` adapter supports DASCTF Agent competitions, stage discovery, account quotas, personal attachments, environment start/poll/renew/close, flags, multi-flag suites, and participant-specific choices. Local connection fields appear in the native competition page; there is no hosted upload or Docker auto-start path. See the [CTF² connection guide](../../../deploy/ctf2/README.md) for setup, transport configuration, and supported challenge types.
 
-Platform quotas cap scheduled question concurrency, including later Web UI changes. Questions already marked complete at discovery do not allocate an expert or spend model calls. Remote connections are bound to the Agent and competition identity; an existing workspace cannot be silently switched to another contest.
+DAS returns `status="none"` for an unallocated target; the adapter sends an explicit start request for that state. Deletion acknowledgement alone does not release a scheduling slot: cleanup waits for environment absence and, when supplied, removal from the account allocation list. Cleanup failures remain visible with the slot occupied.
+
+Platform quotas cap scheduled question concurrency, including later Web UI changes. Before reconnection, saved discovery limits constrain the displayed policy; a fresh connection supplies the current cap. Questions already marked complete at discovery do not allocate an expert or spend model calls. Remote connections are bound to the Agent and competition identity; an existing workspace cannot be silently switched to another contest.
 
 ## State and recovery
 

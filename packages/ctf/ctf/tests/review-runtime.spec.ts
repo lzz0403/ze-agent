@@ -101,7 +101,7 @@ it('runs real native experts through time review, continuation, evidence inspect
       cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env,
         DSH_HOME: home, MODEL_PROVIDER: 'deepseek', MODEL_ID: 'deepseek-flash', MODEL_API_KEY: 'fixture-only-key',
         MODEL_BASE_URL: `http://127.0.0.1:${address.port}/v1`, ZE_CTF_AUTO_START_PLATFORM: '', ZE_CTF_AUTO_START_WORKSPACE: '',
-        ZE_CTF_CONCURRENCY: '1', ZE_CTF_PHASE_SECONDS: '300', ZE_CTF_REVIEW_COOLDOWN_SECONDS: '1',
+        ZE_CTF_CONCURRENCY: '3', ZE_CTF_PHASE_SECONDS: '300', ZE_CTF_REVIEW_COOLDOWN_SECONDS: '1',
         ZE_CTF_REVIEW_TIMEOUT_SECONDS: '10', ZE_CTF_REVIEW_RETRIES: '0', ZE_CTF_RUNTIME_LOGS: '1',
         ZE_CTF_MAX_QUESTION_CALLS: '0', ZE_CTF_MAX_CONTEST_CALLS: '0', ZE_CTF_COORDINATOR_CALLS: '0', ZE_CTF_MAX_QUESTION_SECONDS: '0' },
     })
@@ -121,9 +121,12 @@ it('runs real native experts through time review, continuation, evidence inspect
           expect(long.extensions).toBeGreaterThanOrEqual(1)
           expect(long.lastDecision?.action).toBe('pause')
           expect(requests.filter(name => name === 'decide_question_review')).toHaveLength(2)
-          const events: unknown = JSON.parse(await readFile(join(workspace, 'platform-events.json'), 'utf8'))
+          const events = z.array(z.object({ event: z.string(), question: z.string(), decision: z.string().optional() }))
+            .parse(JSON.parse(await readFile(join(workspace, 'platform-events.json'), 'utf8')))
           expect(events).toContainEqual({ event: 'close', question: 'long', decision: 'pause' })
           expect(events).toContainEqual({ event: 'start', question: 'long' })
+          expect(events.findIndex(event => event.event === 'close' && event.question === 'quick'))
+            .toBeGreaterThan(events.findIndex(event => event.event === 'close' && event.question === 'long'))
           expect(requests).toContain('inspect_review_evidence')
           const visible = z.object({ global: z.object({ archivedSessionIds: z.array(z.string()) }) })
             .parse(JSON.parse(await readFile(join(home, 'storages', 'workspace.json'), 'utf8')))
@@ -143,6 +146,16 @@ it('runs real native experts through time review, continuation, evidence inspect
             records: z.array(z.object({ event: z.object({ type: z.string() }) })),
           }) }) }).parse(await response.json())
           expect(history.result.value.records.some(record => record.event.type === 'assistant/message')).toBe(true)
+          const listing = await fetch(new URL('/api/zeCtf/listContests', url), {
+            method: 'POST', signal: AbortSignal.timeout(10_000), headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ type: 'client-request', rpcId: 'contest-list', method: 'zeCtf/listContests', payload: { args: {} } }),
+          })
+          expect(listing.status).toBe(200)
+          const contests = z.object({ result: z.object({ ok: z.literal(true), value: z.array(z.object({
+            workspace: z.string(), title: z.string(), platformId: z.string(), questionCount: z.number(), completedCount: z.number(),
+          })) }) }).parse(await listing.json())
+          expect(contests.result.value).toEqual([expect.objectContaining({ workspace, title: 'Review runtime fixture',
+            platformId: 'review-fixture', questionCount: 2, completedCount: 1 })])
           finished = true; break
         }
       } catch (error) {

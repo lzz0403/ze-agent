@@ -321,6 +321,7 @@
 }
 
 .coordinator strong {
+  overflow-wrap: anywhere;
   font-size: 15px;
   font-weight: 500;
   line-height: 21px;
@@ -408,7 +409,29 @@
 .meta,
 .summary,
 .rowError {
+  overflow-wrap: anywhere;
   margin: 5px 0 0;
+}
+
+.contestTitle {
+  margin: 4px 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.environment {
+  margin-top: 8px;
+}
+
+.target {
+  display: block;
+  margin-top: 4px;
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .summary,

@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { ZeContestDashboard, ZeContestPlatformOption, ZeContestPlatformPreview } from '@deepseek-ai/dsh-ctf/client'
+import { ContestDetailPage, type ContestDetailPageProps } from '../src/client/ContestDetailPage.tsx'
+import { createContestCatalog } from '../src/client/contest-catalog.ts'
 import { ContestPlatformPage, type ContestPlatformPageProps } from '../src/client/ContestPlatformPage.tsx'
 import { schedulerPolicySchema } from '@deepseek-ai/dsh-ctf/src/policy.ts'
 import { createContestSource } from '../src/client/contest-source.ts'
@@ -88,12 +90,14 @@ async function bench(options: {
   readonly selectedPlatform?: ZeContestPlatformOption
   readonly discoveryError?: string
   readonly questions?: ZeContestDashboard['questions']
+  readonly schedulerActive?: boolean
 } = {}) {
   const selectedPlatform = options.selectedPlatform ?? (options.configured === false
     ? { ...platform, configured: false, missingEnvironment: ['ARENA_SOLVER_BASE_URL', 'BENCHMARK_TOKEN'] }
     : platform)
   const selectedPreview = { ...preview, platformId: selectedPlatform.id, platformName: selectedPlatform.name }
-  const selectedDashboard = { ...dashboard, platformId: selectedPlatform.id, questions: options.questions ?? dashboard.questions }
+  const selectedDashboard = { ...dashboard, platformId: selectedPlatform.id, questions: options.questions ?? dashboard.questions,
+    ...options.schedulerActive === undefined ? {} : { schedulerActive: options.schedulerActive } }
   const platforms = vi.fn(async () => ({ ok: true as const, value: [selectedPlatform] }))
   const discover = vi.fn(async () => options.discoveryError === undefined
     ? { ok: true as const, value: selectedPreview }
@@ -105,12 +109,18 @@ async function bench(options: {
   const readScheduler = vi.fn(async () => ({ ok: true as const, value: { workspace, policy: schedulerPolicySchema.parse({}) } }))
   const saveScheduler = vi.fn(async (request: import('@deepseek-ai/dsh-ctf/client').ZeSchedulerSettingsRequest) => ({ ok: true as const, value: request }))
   const review = vi.fn(async () => ({ ok: true as const, value: selectedDashboard }))
-  const source = createContestSource({ platforms, discover, start, read, readScheduler, saveScheduler, review })
+  const openContest = vi.fn()
+  const catalog = createContestCatalog(async () => ({ ok: true, value: [] }), openContest)
+  const source = createContestSource({ platforms, discover, start, read, readScheduler, saveScheduler, review,
+    opened: (value) => { catalog.retain(value, selectedPlatform.name) } })
   await source.loadPlatforms()
   const store = createContestFormStore().create()
   const openSession = vi.fn()
   const props = {
     useContest: bindSnapshotSelector(source.hooks.contest),
+    useContests: bindSnapshotSelector(catalog.hooks.contests),
+    loadContests: () => catalog.loadContests(),
+    openContest: catalog.openContest,
     loadPlatforms: source.loadPlatforms,
     discoverContest: source.discoverContest,
     startContest: source.startContest,
@@ -123,10 +133,36 @@ async function bench(options: {
     actions: store.actions,
     t: makeTranslate(zh),
   } as Partial<ContestPlatformPageProps> as ContestPlatformPageProps
-  return { props, platforms, discover, start, read, openSession, readScheduler, saveScheduler, review }
+  const detailProps = {
+    ...props, workspace, platformName: selectedPlatform.name, openPlatforms: vi.fn(),
+  } as Partial<ContestDetailPageProps> as ContestDetailPageProps
+  return { props, detailProps, source, catalog, openContest, platforms, discover, start, read,
+    openSession, readScheduler, saveScheduler, review }
 }
 
 describe('contest platform page', () => {
+  it('distinguishes saved progress from a resumed scheduler after a Host restart', async () => {
+    const { detailProps, source } = await bench({ schedulerActive: false })
+    await source.loadContest({ workspace })
+    render(<ContestDetailPage {...detailProps} />)
+    expect(screen.getByRole('status').textContent).toContain('当前显示已保存的比赛进度')
+    expect(screen.getAllByText('待恢复')).toHaveLength(2)
+    expect(screen.queryByText('运行中')).toBeNull()
+  })
+  it('shows environment cleanup and errors in the contest page without hiding the retained history', async () => {
+    const { detailProps, source, openSession } = await bench({ questions: [{
+      ...dashboard.questions[0]!, status: 'stopping', environment: {
+        status: 'closing', targets: [], error: 'CTF² environment cleanup is still pending; the slot remains occupied.',
+      },
+    }] })
+    await source.loadContest({ workspace })
+    render(<ContestDetailPage {...detailProps} />)
+    expect(screen.getByText('正在释放资源')).toBeTruthy()
+    expect(screen.getByText('靶机状态：closing')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toContain('slot remains occupied')
+    fireEvent.click(screen.getByRole('button', { name: '打开攻击专家' }))
+    expect(openSession).toHaveBeenCalledWith('expert-1')
+  })
   it('shows retained reviews and sends explicit recovery actions without restarting the contest', async () => {
     const questions: ZeContestDashboard['questions'] = [{
       questionId: 'q1', title: 'Needs review', workspace, sessionId: 'expert-1', status: 'review_failed', submittedFlags: 1,
@@ -134,10 +170,9 @@ describe('contest platform page', () => {
         reviewId: 'q1:1:1', reviewReason: 'steps', reviewError: 'Coordinator timed out', calls: 65, allowance: 60, maxCalls: 0,
         elapsedSeconds: 180, extensions: 0, progress: 1, generation: 1, reason: 'review failed; target retained' },
     }]
-    const { props, review, start } = await bench({ questions })
-    render(<ContestPlatformPage {...props} />)
-    fireEvent.change(screen.getByLabelText('总调度器工作区'), { target: { value: workspace } })
-    fireEvent.click(screen.getByRole('button', { name: '载入状态' }))
+    const { detailProps, source, review, start } = await bench({ questions })
+    await source.loadContest({ workspace })
+    render(<ContestDetailPage {...detailProps} />)
     expect(await screen.findByText('复审失败，资源已保留')).toBeTruthy()
     expect(screen.getByText(/Coordinator timed out/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '重试复审' }))
@@ -184,9 +219,9 @@ describe('contest platform page', () => {
     expect(await screen.findByText(/Set Competition ID: Finals/)).toBeTruthy()
   })
   it('loads effective limits, rejects invalid drafts, and saves changes for this workspace', async () => {
-    const { props, saveScheduler } = await bench()
-    render(<ContestPlatformPage {...props} />)
-    fireEvent.change(screen.getByLabelText('总调度器工作区'), { target: { value: workspace } })
+    const { detailProps, source, saveScheduler } = await bench()
+    await source.loadContest({ workspace })
+    const view = render(<ContestDetailPage {...detailProps} />)
     fireEvent.click(screen.getByRole('button', { name: '载入调度配置' }))
     const initial = await screen.findByLabelText('初始步数复审阈值')
     expect((initial as HTMLInputElement).value).toBe('60')
@@ -203,7 +238,7 @@ describe('contest platform page', () => {
     expect(saveScheduler.mock.calls[0]?.[0]).toMatchObject({
       workspace, policy: { initialSteps: 80, concurrency: 2, circuitMs: 1800000, phaseMs: 300000 },
     })
-    fireEvent.change(screen.getByLabelText('总调度器工作区'), { target: { value: 'D:\\other' } })
+    view.rerender(<ContestDetailPage {...detailProps} workspace="D:\\other" />)
     expect(screen.queryByLabelText('初始步数复审阈值')).toBeNull()
   })
 
@@ -213,10 +248,9 @@ describe('contest platform page', () => {
       budget: { steps: 12, nextStepReview: 60, remainingPhaseSeconds: 0, reviewStatus: 'resolved', calls: 12, allowance: 60, maxCalls: 0, elapsedSeconds: 300, extensions: 0, progress: 0, generation: 1,
         reason: 'no new evidence within the progress window' },
     }]
-    const { props, openSession } = await bench({ questions })
-    render(<ContestPlatformPage {...props} />)
-    fireEvent.change(screen.getByLabelText('总调度器工作区'), { target: { value: workspace } })
-    fireEvent.click(await screen.findByRole('button', { name: '载入状态' }))
+    const { detailProps, source, openSession } = await bench({ questions })
+    await source.loadContest({ workspace })
+    render(<ContestDetailPage {...detailProps} />)
     expect(await screen.findByText('已暂停')).toBeTruthy()
     expect(screen.getByText(/共享步数 12/)).toBeTruthy()
     expect(screen.getByText(/调度记录：no new evidence/)).toBeTruthy()
@@ -234,7 +268,7 @@ describe('contest platform page', () => {
   })
 
   it('discovers Cyber Arena challenges, starts orchestration, and opens native Sessions', async () => {
-    const { props, discover, start, openSession } = await bench()
+    const { props, detailProps, discover, start, openSession, openContest } = await bench()
     render(<ContestPlatformPage {...props} />)
     fireEvent.change(screen.getByLabelText('总调度器工作区'), { target: { value: workspace } })
 
@@ -243,6 +277,10 @@ describe('contest platform page', () => {
     expect((await screen.findByText('Warmup Web')).textContent).toBe('Warmup Web')
     expect(discover).toHaveBeenCalledWith({ workspace, platformId: 'cyber-arena' })
     fireEvent.click(screen.getByRole('button', { name: '启动比赛' }))
+    await screen.findByRole('button', { name: '查看比赛调度' })
+    expect(screen.queryByText('题目与攻击专家')).toBeNull()
+    expect(openContest).toHaveBeenCalledWith(expect.objectContaining({ workspace, platformName: 'Cyber Arena' }))
+    render(<ContestDetailPage {...detailProps} />)
     expect((await screen.findByText('题目与攻击专家')).textContent).toBe('题目与攻击专家')
     expect(start).toHaveBeenCalledWith({
       workspace,

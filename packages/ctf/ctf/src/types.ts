@@ -253,11 +253,16 @@ export interface ZeContestQuestionStatus {
   readonly title: string
   readonly workspace: string
   readonly sessionId?: string
-  readonly status: 'pending' | 'reviewing' | 'review_failed' | ZeQuestionStatus
+  readonly status: 'pending' | 'reviewing' | 'review_failed' | 'stopping' | ZeQuestionStatus
   readonly submittedFlags: number
   readonly summary?: string
   readonly error?: string
   readonly budget?: ZeQuestionBudget
+  readonly environment?: {
+    readonly status: string
+    readonly targets: string[]
+    readonly error?: string
+  }
 }
 
 /** Complete contest status returned to the coordinator model. */
@@ -270,10 +275,24 @@ export interface ZeContestStatusView {
 
 /** Complete browser-facing contest platform snapshot. */
 export interface ZeContestDashboard extends ZeContestStatusView {
+  /** False when only retained state is loaded and no runtime scheduler has resumed it. */
+  readonly schedulerActive?: boolean
   readonly platformId: string
   readonly workspace: string
   readonly manifestPath: string
   readonly coordinatorSessionId: string
+}
+
+/** Credential-free navigation record for a registered coordinator workspace. */
+export interface ZeContestSummary {
+  readonly platformId: string
+  readonly platformName: string
+  readonly workspace: string
+  readonly contestId: string
+  readonly title: string
+  readonly status: ZeContestState['status']
+  readonly questionCount: number
+  readonly completedCount: number
 }
 
 /** Complete scheduling limits, using milliseconds for durations. */

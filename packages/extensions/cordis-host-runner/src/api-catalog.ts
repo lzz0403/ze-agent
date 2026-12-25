@@ -6431,6 +6431,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Validated result of the workspace or platform operation.',
       },
       {
+        signature: '@Remote(\'listContests\') async remoteListContests(): Promise<ZeContestSummary[]>',
+        description: 'List contests in registered workspaces without activating Sessions or contacting a platform.',
+        parameters: [],
+        returns: 'Credential-free navigation records for this Host\'s owner-only competition UI.',
+      },
+      {
         signature: '@Remote(\'discoverContest\') async remoteDiscoverContest(request: ZeContestDiscoverRequest, signal?: AbortSignal): Promise<ZeContestPlatformPreview>',
         description: 'Discover the current attempt without creating any native Sessions.',
         parameters: [{ name: 'request', description: 'Validated owner-side request.' }, { name: 'signal', description: 'Optional cancellation of this operation.' }],
@@ -13934,7 +13940,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ZeContestDashboard',
-    declaration: 'export interface ZeContestDashboard extends ZeContestStatusView {\n    readonly platformId: string;\n    readonly workspace: string;\n    readonly manifestPath: string;\n    readonly coordinatorSessionId: string;\n}',
+    declaration: 'export interface ZeContestDashboard extends ZeContestStatusView {\n    readonly schedulerActive?: boolean;\n    readonly platformId: string;\n    readonly workspace: string;\n    readonly manifestPath: string;\n    readonly coordinatorSessionId: string;\n}',
   },
   {
     name: 'ZeContestDiscoverRequest',
@@ -13970,7 +13976,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ZeContestQuestionStatus',
-    declaration: 'export interface ZeContestQuestionStatus {\n    readonly questionId: string;\n    readonly title: string;\n    readonly workspace: string;\n    readonly sessionId?: string;\n    readonly status: \'pending\' | \'reviewing\' | \'review_failed\' | ZeQuestionStatus;\n    readonly submittedFlags: number;\n    readonly summary?: string;\n    readonly error?: string;\n    readonly budget?: ZeQuestionBudget;\n}',
+    declaration: 'export interface ZeContestQuestionStatus {\n    readonly questionId: string;\n    readonly title: string;\n    readonly workspace: string;\n    readonly sessionId?: string;\n    readonly status: \'pending\' | \'reviewing\' | \'review_failed\' | \'stopping\' | ZeQuestionStatus;\n    readonly submittedFlags: number;\n    readonly summary?: string;\n    readonly error?: string;\n    readonly budget?: ZeQuestionBudget;\n    readonly environment?: {\n        readonly status: string;\n        readonly targets: string[];\n        readonly error?: string;\n    };\n}',
   },
   {
     name: 'ZeContestReadRequest',
@@ -13991,6 +13997,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ZeContestStatusView',
     declaration: 'export interface ZeContestStatusView {\n    readonly contestId: string;\n    readonly title: string;\n    readonly status: ZeContestState[\'status\'];\n    readonly questions: ZeContestQuestionStatus[];\n}',
+  },
+  {
+    name: 'ZeContestSummary',
+    declaration: 'export interface ZeContestSummary {\n    readonly platformId: string;\n    readonly platformName: string;\n    readonly workspace: string;\n    readonly contestId: string;\n    readonly title: string;\n    readonly status: ZeContestState[\'status\'];\n    readonly questionCount: number;\n    readonly completedCount: number;\n}',
   },
   {
     name: 'ZeFlagResult',

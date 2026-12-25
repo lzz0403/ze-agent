@@ -49,6 +49,7 @@ import {
 import type {
   ZeContestManifest,
   ZeChallengeFile,
+  ZeChallengeStartResult,
   ZeContestDiscoverRequest,
   ZeContestDashboard,
   ZeContestPlatform,
@@ -61,6 +62,7 @@ import type {
   ZeContestState,
   ZeContestStatusView,
   ZeContestStartRequest,
+  ZeContestSummary,
   ZeFlagResult,
   ZePlatformConnection,
   ZeQuestionDefinition,
@@ -450,9 +452,17 @@ const CONTEST_STATUS_OUTPUT = jsonOutput({
           title: { type: 'string', required: true },
           workspace: { type: 'string', required: true },
           sessionId: { type: 'string' },
-          status: { type: 'string', required: true, enum: ['pending', 'running', 'completed', 'failed', 'paused', 'reviewing', 'review_failed'] },
+          status: { type: 'string', required: true, enum: ['pending', 'running', 'completed', 'failed', 'paused', 'reviewing', 'review_failed', 'stopping'] },
           submittedFlags: { type: 'integer', required: true },
           budget: BUDGET_OUTPUT,
+          environment: {
+            type: 'object', additionalProperties: false,
+            properties: {
+              status: { type: 'string', required: true },
+              targets: { type: 'array', required: true, items: { type: 'string' } },
+              error: { type: 'string' },
+            },
+          },
           summary: { type: 'string' },
           error: { type: 'string' },
         },
@@ -1076,7 +1086,10 @@ export class ZeCtfService extends TypertRemoteService {
   }
 
   private platformPolicy(workspace: string, contest: ZeContestState, policy: SchedulerPolicy): SchedulerPolicy {
+    const retained = contest.manifest.questions.map(question => question.metadata?.environmentLimit)
+      .filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
     const limit = this.platform(contest.manifest.platform ?? 'manifest').concurrencyLimit?.(workspace)
+      ?? (retained.length === 0 ? undefined : Math.min(...retained))
     return limit === undefined ? policy : { ...policy, concurrency: Math.min(policy.concurrency, limit) }
   }
 
@@ -1175,11 +1188,17 @@ export class ZeCtfService extends TypertRemoteService {
     const state = await maybeReadQuestionState(question.workspace)
     if (state !== undefined) {
       if (platform.closeChallenge !== undefined) {
-        await platform.closeChallenge(state, AbortSignal.timeout(30_000))
+        await updateQuestionState(question.workspace, current => ({ ...current, question: { ...current.question,
+          metadata: { ...current.question.metadata, containerStatus: 'closing' } }, updatedAt: new Date().toISOString() }))
+        try { await platform.closeChallenge(state, AbortSignal.timeout(30_000)) } catch (error) {
+          await this.recordEnvironmentError(question.workspace, error)
+          throw error
+        }
         await updateQuestionState(question.workspace, (current) => {
           const { target: _oldTarget, ...definition } = current.question
+          const { containerError: _oldError, ...metadata } = definition.metadata ?? {}
           return { ...current, question: { ...definition, metadata: {
-            ...definition.metadata, containerStatus: 'closed', containerAddresses: [],
+            ...metadata, containerStatus: 'closed', containerAddresses: [],
           } }, updatedAt: new Date().toISOString() }
         })
       }
@@ -1286,16 +1305,23 @@ export class ZeCtfService extends TypertRemoteService {
     if (platform.startChallenge === undefined) {
       throw new ZeCtfError(`CTF platform "${current.question.platform}" cannot start challenge environments`, 'ZE_CTF_PLATFORM_NOT_FOUND')
     }
-    const result = await platform.startChallenge(current, signal)
+    await updateQuestionState(workspace, state => ({ ...state, question: { ...state.question,
+      metadata: { ...state.question.metadata, containerStatus: 'starting' } }, updatedAt: new Date().toISOString() }), signal)
+    let result: ZeChallengeStartResult
+    try { result = await platform.startChallenge(current, signal) } catch (error) {
+      await this.recordEnvironmentError(workspace, error)
+      throw error
+    }
     await updateQuestionState(workspace, (state) => {
       const { target: _previousTarget, ...question } = state.question
+      const { containerError: _oldError, ...metadata } = question.metadata ?? {}
       return {
         ...state,
         question: {
           ...question,
           ...result.target === undefined ? {} : { target: result.target },
           metadata: {
-            ...state.question.metadata,
+            ...metadata,
             containerStatus: result.containerStatus,
             ...result.targets === undefined ? {} : { containerAddresses: [...result.targets] },
           },
@@ -1304,6 +1330,13 @@ export class ZeCtfService extends TypertRemoteService {
       }
     }, signal)
     return result
+  }
+
+  /** Retain a visible transport or cleanup failure without exposing unknown foreign error details. */
+  private async recordEnvironmentError(workspace: string, error: unknown): Promise<void> {
+    const message = error instanceof ZeCtfError ? error.message : 'Environment operation failed or was cancelled; check platform state before retrying.'
+    await updateQuestionState(workspace, state => ({ ...state, question: { ...state.question,
+      metadata: { ...state.question.metadata, containerError: message } }, updatedAt: new Date().toISOString() }))
   }
 
   /**
@@ -1319,14 +1352,19 @@ export class ZeCtfService extends TypertRemoteService {
     if (platform.closeChallenge === undefined) {
       throw new ZeCtfError(`CTF platform "${current.question.platform}" cannot close challenge environments`, 'ZE_CTF_PLATFORM_NOT_FOUND')
     }
-    const result = await platform.closeChallenge(current, signal)
+    let result: { readonly message: string }
+    try { result = await platform.closeChallenge(current, signal) } catch (error) {
+      await this.recordEnvironmentError(workspace, error)
+      throw error
+    }
     await updateQuestionState(workspace, (state) => {
       const { target: _previousTarget, ...question } = state.question
+      const { containerError: _oldError, ...metadata } = question.metadata ?? {}
       return {
         ...state,
         question: {
           ...question,
-          metadata: { ...state.question.metadata, containerStatus: 'closed', containerAddresses: [] },
+          metadata: { ...metadata, containerStatus: 'closed', containerAddresses: [] },
         },
         updatedAt: new Date().toISOString(),
       }
@@ -1499,6 +1537,30 @@ export class ZeCtfService extends TypertRemoteService {
         ...platform.connectionFields === undefined ? {} : { connectionFields: platform.connectionFields },
       }))
       .sort((left, right) => left.name.localeCompare(right.name))
+  }
+
+  /**
+   * List contests in registered workspaces without activating Sessions or contacting a platform.
+   * @returns Credential-free navigation records for this Host's owner-only competition UI.
+   */
+  @Remote('listContests')
+  async remoteListContests(): Promise<ZeContestSummary[]> {
+    try {
+      const contests: ZeContestSummary[] = []
+      for (const workspace of this.ctx.workspaceRegistry.list()) {
+        const state = await maybeReadContestState(workspace.path)
+        if (state === undefined) continue
+        const status = await this.contestStatusFromState(state)
+        const platformId = state.manifest.platform ?? 'manifest'
+        contests.push({
+          platformId, platformName: this.platform(platformId).name, workspace: workspace.path,
+          contestId: status.contestId, title: status.title, status: status.status,
+          questionCount: status.questions.length,
+          completedCount: status.questions.filter(question => question.status === 'completed').length,
+        })
+      }
+      return contests
+    } catch (error) { this.throwRemoteError(error) }
   }
 
   /**
@@ -1738,7 +1800,7 @@ export class ZeCtfService extends TypertRemoteService {
           ...launch?.expertSessionId === undefined ? {} : { sessionId: launch.expertSessionId },
           status: budget?.status === 'reviewing' || budget?.status === 'review_failed' ? budget.status
             : budget?.status === 'completed' ? 'completed'
-              : budget?.status === 'paused' || budget?.status === 'stopping' ? 'paused' : launch?.status === 'failed' ? 'failed' : 'pending',
+              : budget?.status === 'stopping' ? 'stopping' : budget?.status === 'paused' ? 'paused' : launch?.status === 'failed' ? 'failed' : 'pending',
           submittedFlags: 0,
           ...budget === undefined ? {} : { budget: this.budgetView(budget, scheduler?.policy ?? this.schedulerPolicy) },
           ...launch?.error === undefined ? {} : { error: launch.error },
@@ -1751,11 +1813,17 @@ export class ZeCtfService extends TypertRemoteService {
         workspace,
         sessionId: state.expertSessionId,
         status: budget?.status === 'reviewing' || budget?.status === 'review_failed' ? budget.status
-          : budget?.status === 'queued' ? 'pending' : budget?.status === 'stopping' || budget?.status === 'paused' ? 'paused' : state.status,
+          : budget?.status === 'queued' ? 'pending' : budget?.status === 'stopping' ? 'stopping' : budget?.status === 'paused' ? 'paused' : state.status,
         submittedFlags: state.flags.length,
         ...budget === undefined ? {} : { budget: this.budgetView(budget, scheduler?.policy ?? this.schedulerPolicy) },
         ...state.summary === undefined ? {} : { summary: state.summary },
         ...state.error === undefined ? {} : { error: state.error },
+        ...typeof state.question.metadata?.containerStatus !== 'string' ? {} : { environment: {
+          status: state.question.metadata.containerStatus,
+          targets: Array.isArray(state.question.metadata.containerAddresses)
+            ? state.question.metadata.containerAddresses.filter((value): value is string => typeof value === 'string') : [],
+          ...typeof state.question.metadata.containerError !== 'string' ? {} : { error: state.question.metadata.containerError },
+        } },
       })
     }
     const scheduling = scheduler?.snapshot()
@@ -1788,6 +1856,7 @@ export class ZeCtfService extends TypertRemoteService {
   /** Add browser navigation identities to the model-facing status view. */
   private async contestDashboard(workspace: string, contest: ZeContestState): Promise<ZeContestDashboard> {
     return {
+      schedulerActive: this.schedulers.has(contest.coordinatorSessionId),
       platformId: contest.manifest.platform ?? 'manifest',
       workspace,
       manifestPath: contest.manifestPath,

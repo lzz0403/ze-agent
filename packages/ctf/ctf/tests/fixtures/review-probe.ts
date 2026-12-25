@@ -51,6 +51,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   await ctx.zeCtf.remoteStartContest({ workspace: config.root, source: { kind: 'inline', manifest: {
     contest: { id: 'review-runtime', title: 'Review runtime fixture' }, platform: 'review-fixture',
     questions: ['long', 'quick'].map(id => ({ id, title: `Fixture ${id}`, description: `Local ${id} fixture`,
-      workspace: join(config.root, id), metadata: { difficulty: id === 'long' ? 'easy' : 'medium' } })),
+      workspace: join(config.root, id), metadata: { difficulty: id === 'long' ? 'easy' : 'medium', environmentLimit: 1 } })),
   } } })
 }

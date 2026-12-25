@@ -145,6 +145,46 @@ describe('CTF² remote competition adapter', () => {
     expect(result.manifest.questions[0]?.description).toMatchSnapshot()
   })
 
+  it('sends the missing start request over HTTP and observes deletion finishing before returning', async () => {
+    const f = fixture()
+    f.competition.entry.entered = true
+    let state = 'none'
+    let readsAfterDelete = 0
+    const requests: string[] = []
+    const server = createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      const path = request.url?.split('?')[0]
+      let data: object
+      if (path?.endsWith('/environment/start/')) { state = 'running'; data = { status: state, access_ready: true, access_url: 'http://fixture.invalid' } }
+      else if (path?.endsWith('/environment/')) {
+        if (request.method === 'DELETE') { state = 'deleting'; data = { removed: true } }
+        else {
+          if (state === 'deleting' && ++readsAfterDelete > 1) state = 'none'
+          data = { status: state, access_ready: false }
+        }
+      } else data = path?.endsWith('/agent/me/') ? f.identity
+        : path?.endsWith(`/competitions/${competitionId}/`) ? f.competition
+          : path?.endsWith('/challenges/') ? { total: 1, items: [f.detail] } : f.detail
+      response.setHeader('Content-Type', 'application/json')
+      response.end(JSON.stringify({ success: true, data }))
+    })
+    await new Promise<void>((done) => { server.listen(0, '127.0.0.1', done) })
+    try {
+      const address = server.address()
+      if (address === null || typeof address === 'string') throw new Error('Fixture has no TCP port')
+      const platform = new Ctf2Platform({ pollIntervalMs: 100 }, fetch, async () => {})
+      await platform.discover(workspace, { ...connection, baseUrl: `http://127.0.0.1:${address.port}` }, signal())
+      const question = await f.question()
+      expect(await platform.startChallenge(question, signal())).toMatchObject({ ready: true, target: 'http://fixture.invalid' })
+      await platform.closeChallenge(question, signal())
+      expect(readsAfterDelete).toBe(2)
+      expect(requests.filter(item => item.includes('/environment/start/'))).toEqual([`POST ${challengePath}environment/start/`])
+      expect(state).toBe('none')
+    } finally {
+      await new Promise<void>((done, reject) => { server.close((error) => { if (error === undefined) done(); else reject(error) }) })
+    }
+  })
+
   it('auto-selects one running competition and reuses the in-memory binding for refresh', async () => {
     const f = fixture()
     await f.discover({ ...connection, competitionId: '' })
@@ -171,7 +211,7 @@ describe('CTF² remote competition adapter', () => {
     expect(f.calls.filter(call => call.url.endsWith('/environment/start/'))).toHaveLength(1)
     expect(f.calls.filter(call => call.url.endsWith('/environment/extend/'))).toHaveLength(1)
     expect(f.calls.filter(call => call.url.endsWith('/join/'))).toHaveLength(1)
-    expect((await f.platform.closeChallenge(question, signal())).message).toContain('deletion accepted')
+    expect((await f.platform.closeChallenge(question, signal())).message).toContain('deletion confirmed')
     await expect(f.platform.closeChallenge(question, signal())).resolves.toBeDefined()
   })
 
@@ -179,8 +219,48 @@ describe('CTF² remote competition adapter', () => {
     const f = fixture()
     const question = await f.question()
     f.identity.quotas.active_environments = 1
+    f.setEnvironment({ status: 'none', access_ready: false })
     await expect(f.platform.startChallenge(question, signal())).rejects.toMatchObject({ code: 'ZE_CTF_ENVIRONMENT_LIMIT' })
     expect(f.calls.some(call => call.url.endsWith('/environment/start/'))).toBe(false)
+    expect(f.calls.some(call => call.init?.method === 'DELETE')).toBe(false)
+    expect(f.wait).not.toHaveBeenCalled()
+  })
+
+  it('starts an environment when DAS returns a successful empty allocation instead of a 404', async () => {
+    const f = fixture()
+    const question = await f.question()
+    f.setEnvironment({ status: 'none', access_ready: false, access_urls: [] })
+    expect(await f.platform.startChallenge(question, signal())).toMatchObject({ ready: true, target: 'nc target.example.com 1337' })
+    expect(f.calls.filter(call => call.url.endsWith('/environment/start/'))).toHaveLength(1)
+    expect(f.wait).toHaveBeenCalledOnce()
+  })
+
+  it('waits for asynchronous deletion before acknowledging that the scheduling slot can be released', async () => {
+    const f = fixture()
+    const question = await f.question()
+    f.setEnvironment({ status: 'deleting', access_ready: false })
+    const route = f.route.getMockImplementation()!
+    f.route.mockImplementation(async (input, init) => String(input).endsWith('/environment/') && init?.method === 'DELETE'
+      ? json({ removed: true }) : await route(input, init))
+    f.wait.mockImplementationOnce(async () => { f.setEnvironment({ status: 'none', access_ready: false }) })
+    expect((await f.platform.closeChallenge(question, signal())).message).toContain('deletion confirmed')
+    expect(f.wait).toHaveBeenCalledOnce()
+    expect(f.calls.filter(call => call.url.endsWith('/environment/') && call.init?.method === 'DELETE')).toHaveLength(1)
+  })
+
+  it('retains occupancy until a deleted allocation also disappears from the account quota list', async () => {
+    const f = fixture()
+    const question = await f.question()
+    let held = true
+    const route = f.route.getMockImplementation()!
+    f.route.mockImplementation(async (input, init) => String(input).endsWith('/agent/me/')
+      ? json({ ...f.identity, quotas: { ...f.identity.quotas, active_environments: held ? 1 : 0,
+        active_environment_items: held ? [{ challenge_id: challengeId, competition_id: competitionId, stage_id: stageId }] : [] } })
+      : await route(input, init))
+    f.wait.mockImplementationOnce(async () => { held = false })
+    await f.platform.closeChallenge(question, signal())
+    expect(f.wait).toHaveBeenCalledOnce()
+    expect(held).toBe(false)
   })
 
   it('joins an attachment-only challenge without allocating an environment', async () => {

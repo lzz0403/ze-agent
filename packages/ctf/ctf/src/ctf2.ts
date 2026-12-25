@@ -29,6 +29,9 @@ type Settings = {
 }
 type Binding = z.output<typeof questionBindingSchema>
 
+/** These states carry no usable allocation and require an explicit start request. */
+function absentEnvironment(status: string): boolean { return ['none', 'stopped', 'deleted'].includes(status) }
+
 /** Reject URL credentials and route every authenticated call through the Agent API. */
 function apiBase(value: string): string {
   let url: URL
@@ -211,7 +214,7 @@ export class Ctf2Platform implements ZeContestPlatform {
     try { environment = await this.request(settings, `${path}environment/`, 'GET', environmentSchema, signal) } catch (error) {
       if (!(error instanceof ZeCtfError) || error.code !== 'ZE_CTF_CHALLENGE_NOT_STARTED') throw error
     }
-    if (environment === undefined || environment.status === 'stopped' || environment.status === 'deleted') {
+    if (environment === undefined || absentEnvironment(environment.status)) {
       const identity = await this.request(settings, 'agent/me/', 'GET', identitySchema, signal)
       if (identity.quotas.active_environments >= identity.quotas.max_environments) {
         throw new ZeCtfError('CTF² environment quota is occupied; close your other challenge environment or wait for its expiry', 'ZE_CTF_ENVIRONMENT_LIMIT')
@@ -248,7 +251,23 @@ export class Ctf2Platform implements ZeContestPlatform {
     } catch (error) {
       if (!(error instanceof ZeCtfError) || error.code !== 'ZE_CTF_CHALLENGE_NOT_STARTED') throw error
     }
-    return { message: 'CTF² environment deletion accepted; its quota is released when platform cleanup finishes.' }
+    const deadline = Date.now() + this.options.environmentWaitMs
+    for (;;) {
+      let current: z.output<typeof environmentSchema> | undefined
+      try { current = await this.request(settings, `${path}environment/`, 'GET', environmentSchema, signal) } catch (error) {
+        if (!(error instanceof ZeCtfError) || error.code !== 'ZE_CTF_CHALLENGE_NOT_STARTED') throw error
+      }
+      if (current === undefined || absentEnvironment(current.status)) {
+        const identity = await this.request(settings, 'agent/me/', 'GET', identitySchema, signal)
+        const held = identity.quotas.active_environment_items?.some(item => item.challenge_id === binding.challengeId
+          && item.competition_id === binding.competitionId)
+        if (held !== true) return { message: 'CTF² environment deletion confirmed; the next challenge may acquire its slot.' }
+      }
+      if (Date.now() >= deadline) {
+        throw new ZeCtfError('CTF² environment cleanup is still pending; the question keeps its scheduling slot. Check its environment before retrying.', 'ZE_CTF_PLATFORM_REQUEST_FAILED')
+      }
+      await this.wait(Math.min(this.options.pollIntervalMs, deadline - Date.now()), signal)
+    }
   }
 
   async listFiles(question: ZeQuestionState, signal: AbortSignal): Promise<readonly ZeChallengeFile[]> {

@@ -4,6 +4,8 @@ English | [中文](ctf.zh.md)
 
 The [CTF service](../../packages/ctf/ctf/README.md) owns platform discovery, challenge workspaces, durable budget accounting, and coordinator review leases. The [contest page](../../packages/client/ui-ctf/README.md) sends owner-authorized settings and recovery requests. Platform adapters own remote challenge lifecycle and submission semantics; native DSH owns Session persistence and execution.
 
+Owner-only contest listing returns `ZeContestSummary` records from registered coordinator workspaces without activating Sessions. Each workspace has an independent native detail page. `ZeContestDashboard.schedulerActive` distinguishes a resumed scheduler from retained state. `ZeContestQuestionStatus` includes `stopping` while resources retain a scheduling slot, plus optional environment status, target addresses, and operation errors. See the [navigation decision](../../.agents/notes/implemented/architecture/2026-12-25-ctf-contest-pages.md).
+
 ## Threshold and decision ownership
 
 Time, shared native steps, idle experts, missing progress, and deep-review intervals request coordinator inspection. Waiting freezes new question steps and active-time accounting while retaining the environment. A named lease accepts an explicit decision only from its owning coordinator. Reported evidence is bounded; expert transcripts are not copied into reviews.
@@ -177,6 +179,12 @@ async contestStatus(agent: Agent): Promise<ZeContestStatusView>
  * @returns Validated result of the workspace or platform operation.
  */
 @Remote('listPlatforms') remoteListPlatforms(): ZeContestPlatformOption[]
+
+/**
+ * List contests in registered workspaces without activating Sessions or contacting a platform.
+ * @returns Credential-free navigation records for this Host's owner-only competition UI.
+ */
+@Remote('listContests') async remoteListContests(): Promise<ZeContestSummary[]>
 
 /**
  * Discover the current attempt without creating any native Sessions.

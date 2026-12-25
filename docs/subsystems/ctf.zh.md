@@ -4,6 +4,8 @@
 
 [CTF 服务](../../packages/ctf/ctf/README.zh.md) 持有平台发现、题目工作区、持久化预算和主 Agent 复审租约。[比赛页面](../../packages/client/ui-ctf/README.zh.md) 发送所有者授权的配置及恢复请求，平台适配器负责远端题目生命周期和提交语义，原生 DSH 持有 Session 持久化与执行。
 
+仅限所有者调用的比赛列表从已注册总调度工作区返回 `ZeContestSummary`，不激活 Session。每个工作区对应独立的原生详情页。`ZeContestDashboard.schedulerActive` 区分已恢复的调度器与仅载入的保存状态。`ZeContestQuestionStatus` 包含资源仍占用调度名额时的 `stopping` 状态，以及可选的靶机状态、目标地址和操作错误。详见[导航决策](../../.agents/notes/implemented/architecture/2026-12-25-ctf-contest-pages.zh.md)。
+
 ## 阈值和决策职责
 
 时间、共享原生步数、专家空闲、缺少进展和深度复审间隔触发主 Agent 检查。等待期间阻止题目新执行步并冻结运行时间，保留环境。带标识的租约只接受所属主 Agent 明确决策。上报证据有界，不向复审复制专家完整历史。
@@ -177,6 +179,12 @@ async contestStatus(agent: Agent): Promise<ZeContestStatusView>
  * @returns Validated result of the workspace or platform operation.
  */
 @Remote('listPlatforms') remoteListPlatforms(): ZeContestPlatformOption[]
+
+/**
+ * List contests in registered workspaces without activating Sessions or contacting a platform.
+ * @returns Credential-free navigation records for this Host's owner-only competition UI.
+ */
+@Remote('listContests') async remoteListContests(): Promise<ZeContestSummary[]>
 
 /**
  * Discover the current attempt without creating any native Sessions.

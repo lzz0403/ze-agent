@@ -38,6 +38,7 @@ export interface ContestPlatformInjected {
 }
 
 interface ContestSourceDependencies {
+  readonly opened?: (dashboard: ZeContestDashboard) => void
   readonly review: (request: ZeContestReviewRequest) => Promise<RemoteResult<ZeContestDashboard>>
   readonly readScheduler: (request: ZeContestReadRequest) => Promise<RemoteResult<ZeSchedulerSettings>>
   readonly saveScheduler: (request: ZeSchedulerSettingsRequest) => Promise<RemoteResult<ZeSchedulerSettings>>
@@ -83,6 +84,7 @@ export function createContestSource(deps: ContestSourceDependencies): Omit<Conte
     publish(result.value === null
       ? { ...settled, status: 'empty', action: null }
       : { ...settled, status: 'ready', action: null, dashboard: result.value })
+    if (result.value !== null && (action === 'start' || action === 'load')) deps.opened?.(result.value)
   }
   const loadPlatforms = async (): Promise<void> => {
     const current = ++epoch

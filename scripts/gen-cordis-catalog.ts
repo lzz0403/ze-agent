@@ -372,6 +372,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   ZeContestReadRequest: 'ctf.md',
   ZeContestReviewRequest: 'ctf.md',
   ZeContestDashboard: 'ctf.md',
+  ZeContestSummary: 'ctf.md',
   ZeSchedulerSettings: 'ctf.md',
   ZeSchedulerSettingsRequest: 'ctf.md',
 

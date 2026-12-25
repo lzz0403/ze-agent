@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-25-ctf-contest-pages.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-12-25-ctf-contest-pages.md
+/agent-note-ctf-contests-have-workspace-owned-navigation:
+  en: 59d698fe86a7a5b6
+  zh: 4544dcb6aea57830
+/agent-note-ctf-contests-have-workspace-owned-navigation/problem:
+  en: fd9df40ae4ea13a5
+  zh: 414d3cc1658edd70
+/agent-note-ctf-contests-have-workspace-owned-navigation/decision:
+  en: befdc117e8cde96f
+  zh: f1b28f6b3ed724c2
+/agent-note-ctf-contests-have-workspace-owned-navigation/alternatives-considered:
+  en: c2f1614301bed72f
+  zh: ddece2c346fbf07d
+/agent-note-ctf-contests-have-workspace-owned-navigation/consequences:
+  en: 1f0bd001f5490241
+  zh: caac8a7d1a49d0b8

@@ -12,6 +12,7 @@
     { "path": "../../core/session" },
     { "path": "../../util/brand" },
     { "path": "../connection/tsconfig.client.json" },
+    { "path": "../config" },
     { "path": "../locale/tsconfig.client.json" },
     { "path": "../store" },
     { "path": "../ui-layout" },

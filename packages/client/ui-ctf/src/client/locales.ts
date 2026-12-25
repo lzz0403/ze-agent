@@ -5,6 +5,16 @@ export const NS = 'ze-contest'
  * Chinese contest page copy.
  */
 export const zh = {
+  statusAwaitingResume: '待恢复',
+  resumeRequired: '当前显示已保存的比赛进度。请返回比赛平台，重新同步接入并启动比赛以恢复调度；已有对话和工作区仍可查看',
+  statusStopping: '正在释放资源',
+  environmentStatus: '靶机状态：{value}',
+  backToPlatforms: '返回比赛平台',
+  myContests: '已有比赛',
+  noContests: '尚未创建比赛，连接平台后启动即可',
+  catalogFailed: '比赛列表读取失败，请刷新重试',
+  contestProgress: '已完成 {completed} / {total} 题',
+  openContest: '查看比赛调度',
   settingsSaved: '已保存并应用',
   settingsInvalid: '请填写有效整数，保证最小步数 ≤ 初始步数 ≤ 最大步数；深度复审间隔为 1–30 分钟',
   settingsFailed: '调度配置读取或保存失败，请检查字段、工作区和 Host 日志后重试',
@@ -107,6 +117,16 @@ export type ContestLocaleKey = keyof typeof zh
  * English contest page copy.
  */
 export const en = {
+  statusAwaitingResume: 'Awaiting resume',
+  resumeRequired: 'Showing saved contest progress. Return to contest platforms, sync the connection, and start the contest to resume scheduling. Existing conversations and workspaces remain available.',
+  statusStopping: 'Releasing resources',
+  environmentStatus: 'Environment: {value}',
+  backToPlatforms: 'Back to contest platforms',
+  myContests: 'Existing contests',
+  noContests: 'No contests yet. Connect a platform and start a contest.',
+  catalogFailed: 'The contest list could not be loaded. Refresh to retry.',
+  contestProgress: '{completed} / {total} challenges completed',
+  openContest: 'View contest scheduling',
   settingsSaved: 'Saved and applied',
   settingsInvalid: 'Enter valid integers with minimum steps ≤ initial steps ≤ maximum steps; deep review must be 1–30 minutes.',
   settingsFailed: 'Scheduling settings could not be loaded or saved. Check the fields, workspace, and Host log, then retry.',
