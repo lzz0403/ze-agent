@@ -14,6 +14,8 @@ The [Host scheduler](../../../../packages/ctf/ctf/src/scheduler.ts) owns durable
 
 Review waiting does not consume question active time. Early step review retains remaining phase time; expired windows receive another configured phase after approval. Parents and children share wall time and native steps; provider attempts remain separate diagnostics. Review failure retains resources and occupancy until retry or explicit operator release. Explicit emergency caps remain optional.
 
+After verified completion, durable scheduler state prevents new execution steps. Shared owner-stop events cancel background work before settlement checks and environment release. Completion retains visible Sessions instead of conflating execution shutdown with Workspace archival.
+
 ## Alternatives considered
 
 - Fixed request caps stop fast loops too early and measure retries rather than useful work.

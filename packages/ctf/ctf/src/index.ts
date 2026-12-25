@@ -1146,7 +1146,7 @@ export class ZeCtfService extends TypertRemoteService {
     })
   }
 
-  /** Archive closes wake admission; draining and activity checks prove old work has settled. */
+  /** Resolve the native Agent without changing its retained conversation. */
   private async resolveLiveAgent(id: string): Promise<Agent> {
     const live = this.ctx.agents.get(brandString<Agent['id']>(id))
     if (live !== undefined) return live
@@ -1158,7 +1158,11 @@ export class ZeCtfService extends TypertRemoteService {
   private async stopQuestionTree(question: ScheduledQuestion, platform: ZeContestPlatform): Promise<void> {
     const ids = Object.entries(question.sessions).filter(([, generation]) => generation === question.generation).map(([id]) => brandString<Agent['id']>(id))
     const agents = ids.flatMap((id) => { const agent = this.ctx.agents.get(id); return agent === undefined ? [] : [agent] })
-    for (const id of ids) await this.ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
+    for (const id of ids) {
+      if (question.nextStatus === 'completed' || question.status === 'completed') {
+        await this.ctx.parallel('workspace/session-stop', { sessionId: id })
+      } else await this.ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
+    }
     for (const agent of agents) agent.cancel({ kind: 'user' })
     await this.ctx.subagents.drainDescendants(agents)
     await Promise.all(agents.map(agent => agent.whenIdle()))

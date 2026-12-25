@@ -125,6 +125,24 @@ it('runs real native experts through time review, continuation, evidence inspect
           expect(events).toContainEqual({ event: 'close', question: 'long', decision: 'pause' })
           expect(events).toContainEqual({ event: 'start', question: 'long' })
           expect(requests).toContain('inspect_review_evidence')
+          const visible = z.object({ global: z.object({ archivedSessionIds: z.array(z.string()) }) })
+            .parse(JSON.parse(await readFile(join(home, 'storages', 'workspace.json'), 'utf8')))
+          expect(visible.global.archivedSessionIds).not.toContain(quick.root)
+          const match = /dsh web:\s+(http:\/\/[^\s]+)/.exec(output)
+          if (match?.[1] === undefined) throw new Error('Native Web URL is missing')
+          const url = new URL(match[1])
+          const bootstrap = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000) })
+          const cookie = bootstrap.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
+          const response = await fetch(new URL('/api/session/events', url), {
+            method: 'POST', signal: AbortSignal.timeout(10_000), headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ type: 'client-request', rpcId: 'completed-history', method: 'session/events',
+              payload: { args: { request: { address: { kind: 'session', sessionId: quick.root }, maxMessages: 50 } } } }),
+          })
+          expect(response.status).toBe(200)
+          const history = z.object({ result: z.object({ ok: z.literal(true), value: z.object({
+            records: z.array(z.object({ event: z.object({ type: z.string() }) })),
+          }) }) }).parse(await response.json())
+          expect(history.result.value.records.some(record => record.event.type === 'assistant/message')).toBe(true)
           finished = true; break
         }
       } catch (error) {

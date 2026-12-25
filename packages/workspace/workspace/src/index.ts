@@ -158,17 +158,18 @@ declare module '@deepseek-ai/cordis' {
       next: () => Promise<readonly SessionActivity[]>,
     ): Promise<readonly SessionActivity[]>
     /**
-     * Stop a session's running work because the caller archived it with
-     * `stopActivity`; the archive set is durable when this dispatches. Each
+     * Stop a session's running work after its caller closes input admission.
+     * Archiving first persists the archive set; scoped schedulers may instead
+     * hold a durable execution fence while retaining visible history. Each
      * provider stops its own families — cancelling a turn, its subagent
      * descendants, owned jobs, or active schedules — through the same cancel
      * paths the user's own stop actions use, so the session log ends every
      * open turn regularly and a later unarchive can continue the
      * conversation. Listeners issue their stop requests without waiting for
      * running work to settle; a listener may await its own durability
-     * barrier. A rejection is logged by the registry and does not undo the
-     * archive.
-     * @param request - the session being archived.
+     * barrier. The caller owns rejection handling; archiving logs failures
+     * without undoing its durable archive.
+     * @param request - the session whose admitted work must stop.
      * @mode parallel
      */
     'workspace/session-stop'(request: SessionActivityRequest): Promise<void> | void

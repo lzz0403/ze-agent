@@ -7348,9 +7348,9 @@ export const EVENT_API: readonly EventApiEntry[] = [
     name: 'workspace/session-stop',
     mode: 'parallel',
     signature: '\'workspace/session-stop\'(request: SessionActivityRequest): Promise<void> | void',
-    summary: 'Stop a session\'s running work because the caller archived it with `stopActivity`; the archive set is durable when this dispatches.',
-    description: 'Stop a session\'s running work because the caller archived it with `stopActivity`; the archive set is durable when this dispatches. Each provider stops its own families — cancelling a turn, its subagent descendants, owned jobs, or active schedules — through the same cancel paths the user\'s own stop actions use, so the session log ends every open turn regularly and a later unarchive can continue the conversation. Listeners issue their stop requests without waiting for running work to settle; a listener may await its own durability barrier. A rejection is logged by the registry and does not undo the archive.',
-    parameters: [{ name: 'request', description: 'the session being archived.' }],
+    summary: 'Stop a session\'s running work after its caller closes input admission.',
+    description: 'Stop a session\'s running work after its caller closes input admission. Archiving first persists the archive set; scoped schedulers may instead hold a durable execution fence while retaining visible history. Each provider stops its own families — cancelling a turn, its subagent descendants, owned jobs, or active schedules — through the same cancel paths the user\'s own stop actions use, so the session log ends every open turn regularly and a later unarchive can continue the conversation. Listeners issue their stop requests without waiting for running work to settle; a listener may await its own durability barrier. The caller owns rejection handling; archiving logs failures without undoing its durable archive.',
+    parameters: [{ name: 'request', description: 'the session whose admitted work must stop.' }],
   },
   {
     name: 'workspace/session-unarchiving',
